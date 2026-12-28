@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::herd_log::{Appended, Followed, HerdLog, LogError};
 use crate::host_loop::requests::{self, Request, Unanswered, WriteIds};
-use crate::joined::{Follows, write_replacing};
+use crate::joined::{Follows, shepherd_in_file, write_replacing};
 use crate::lock::{self, Lock};
 use crate::shepherd_mail::{self, Message, State};
 
@@ -47,6 +47,13 @@ pub struct Route {
     pub dir: PathBuf,
     /// The others aren't asked for, not even by name.
     pub asks: Arc<Asks>,
+    /// Whether the herds are followed ones, which this machine's `config.toml`
+    /// may give another shepherd than their files name. The machine publishing
+    /// one knows only its file, so its messages are claimed by that name.
+    pub followed: bool,
+    /// Another folder of the same authority's claims, which no watch uses now:
+    /// what is left there is taken over.
+    pub left: Option<PathBuf>,
 }
 
 /// Where to claim now; `None` while that can't be told.
@@ -123,9 +130,16 @@ impl Printed {
 }
 
 impl Inbox {
+    #[cfg(test)]
     pub fn new(connect: Arc<Connect>, dir: PathBuf) -> Self {
         let asks: Arc<Asks> = Arc::new(|_: &str| true);
-        let route = Route { connect, dir, asks };
+        let route = Route {
+            connect,
+            dir,
+            asks,
+            followed: false,
+            left: None,
+        };
         Inbox::routed(move || Ok(Some(route.clone())))
     }
 
@@ -174,11 +188,15 @@ impl Desk {
         }
         if self.claims.is_none() {
             // Most machines serve no authority, so nothing is written until there is something to claim.
-            let left = claims_file(&self.route.dir, shepherd).exists();
+            let kept = |dir: &PathBuf| claims_file(dir, shepherd).exists();
+            let left = kept(&self.route.dir) || self.route.left.as_ref().is_some_and(kept);
             if !left && self.waiting.lock().unwrap().values().all(Vec::is_empty) {
                 return Ok(None);
             }
             self.claims = Claims::open(&self.route.dir, shepherd)?;
+        }
+        if let (Some(claims), Some(left)) = (&mut self.claims, &self.route.left) {
+            claims.take_over(left)?;
         }
         let Some(claims) = &self.claims else {
             return Ok(None);
@@ -195,7 +213,7 @@ impl Desk {
             return Ok(None);
         };
         claims.add(new, &connection.device)?;
-        claims.ask(&connection, &herds, &*asks)
+        claims.ask(&connection, &herds, &*asks, self.route.followed)
     }
 
     fn unclaimed(&self, claims: &Claims, herds: &[String]) -> Vec<(String, Message)> {
@@ -273,13 +291,7 @@ impl Claims {
             return Ok(None);
         };
         let file = claims_file(dir, shepherd);
-        let unprinted = match std::fs::read_to_string(&file) {
-            Ok(text) => {
-                serde_json::from_str(&text).with_context(|| format!("read {}", file.display()))?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
-        };
+        let unprinted = kept_in(&file)?;
         Ok(Some(Claims {
             shepherd: shepherd.to_string(),
             file,
@@ -288,6 +300,26 @@ impl Claims {
             refused: HashSet::new(),
             next_try: None,
         }))
+    }
+
+    /// Moves here the claims an earlier watch left in the folder `left`. One
+    /// that another watch still holds there is left to it.
+    fn take_over(&mut self, left: &Path) -> Result<()> {
+        let file = claims_file(left, &self.shepherd);
+        if !file.exists() {
+            return Ok(());
+        }
+        let Some(held) = Claims::open(left, &self.shepherd)? else {
+            return Ok(());
+        };
+        let mut unprinted = self.unprinted.lock().unwrap();
+        for claim in std::mem::take(&mut *held.unprinted.lock().unwrap()) {
+            if !unprinted.iter().any(|c| c.key() == claim.key()) {
+                unprinted.push(claim);
+            }
+        }
+        store(&self.file, &unprinted)?;
+        std::fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))
     }
 
     /// Keeps a claim of each of `new` before any is sent, so one granted to a watch that ends first is still printed.
@@ -314,12 +346,14 @@ impl Claims {
     /// the order they were sent, each after what came before it in the thread
     /// of `herds`, the shepherd's. A claim that can't be settled ends the
     /// round, which waits out only one answer, and goes last in the next. One
-    /// of a herd `asks` leaves out stays as it is.
+    /// of a herd `asks` leaves out stays as it is. A `followed` herd's goes
+    /// under the shepherd its file names, as [`Route::followed`] says.
     fn ask(
         &mut self,
         connection: &Connection,
         herds: &[String],
         asks: &Asks,
+        followed: bool,
     ) -> Result<Option<Claimed>> {
         let mut granted = vec![];
         let mut dropped = vec![];
@@ -327,9 +361,21 @@ impl Claims {
         let mut unprinted = self.unprinted.lock().unwrap();
         let asked = |c: &&mut Claim| !c.granted && asks(&c.herd);
         for claim in unprinted.iter_mut().filter(asked) {
+            let shepherd = match followed {
+                false => Ok(self.shepherd.clone()),
+                true => (connection.log.snapshot(&claim.herd))
+                    .map(|on| shepherd_in_file(&on.state["herd"]["definition"])),
+            };
+            let shepherd = match shepherd {
+                Ok(shepherd) => shepherd,
+                Err(e) => {
+                    unsettled = Some((claim.key(), e.into()));
+                    break;
+                }
+            };
             let request = Request::ShepherdClaim {
                 message: claim.message.seq,
-                shepherd: self.shepherd.clone(),
+                shepherd,
             };
             let answer = requests::send(
                 &*connection.log,
@@ -463,6 +509,15 @@ fn thread(connection: &Connection, herds: &[String]) -> Vec<(String, Value)> {
 
 fn claims_file(dir: &Path, shepherd: &str) -> PathBuf {
     dir.join(format!("{shepherd}.json"))
+}
+
+/// The claims in `file`, none without it.
+fn kept_in(file: &Path) -> Result<Vec<Claim>> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text).with_context(|| format!("read {}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+    }
 }
 
 /// Writes the claims not printed yet of `claims` to `file`.
@@ -797,6 +852,8 @@ mod tests {
                 connect: Arc::new(connect),
                 dir: dir.join(if to_serve { "own" } else { "remote" }),
                 asks: Arc::new(move |herd: &str| to_serve || herd == "alpha"),
+                followed: false,
+                left: None,
             }))
         });
         let herds = ["alpha", "delta"];
@@ -894,6 +951,60 @@ mod tests {
 
     /// What `inbox` claims of `herds` until `enough` of the lines so far, or
     /// for 20 seconds, whatever fails meanwhile.
+    #[test]
+    fn a_followed_herds_message_is_claimed_as_the_shepherd_its_file_names() {
+        let served = Served::on_a_cloud();
+        let (alpha, beta) = (served.sent("alpha", "one"), served.sent("beta", "two"));
+        for followed in [false, true] {
+            let route = (served.inbox("laptop").route)().unwrap().unwrap();
+            let inbox = Inbox::routed(move || {
+                Ok(Some(Route {
+                    followed,
+                    ..route.clone()
+                }))
+            });
+            // Both given to ann here, by config.toml alone.
+            let herds = ["alpha", "beta"];
+            let mut lines = served.answering(|| claimed(&inbox, "shepherd-ann", &herds, true));
+            // Less what came before in the thread, if they weren't claimed at once.
+            lines.retain(|line| line.starts_with("phone message"));
+            let expected = [line("alpha", alpha, "one"), line("beta", beta, "two")];
+            match followed {
+                false => assert_eq!(lines, Vec::<String>::new()),
+                true => assert_eq!(lines, expected),
+            }
+        }
+    }
+
+    #[test]
+    fn claims_left_in_the_folder_of_another_setting_are_printed_once_no_watch_holds_them() {
+        let served = Served::new();
+        let seq = served.sent("alpha", "feed it");
+        let route = (served.inbox("desk").route)().unwrap().unwrap();
+        let left = route.dir.join("shared");
+        let before = Route {
+            dir: left.clone(),
+            ..route.clone()
+        };
+        let before = Inbox::routed(move || Ok(Some(before.clone())));
+        // Granted to a watch that ends before it is printed.
+        let lines = served.answering(|| claimed(&before, "shepherd", &["alpha"], false));
+        assert_eq!(lines, [line("alpha", seq, "feed it")]);
+        let now = Route {
+            left: Some(left.clone()),
+            ..route
+        };
+        let after = Inbox::routed(move || Ok(Some(now.clone())));
+
+        served.answering(|| {
+            assert!(claimed(&after, "shepherd", &["alpha"], true).is_empty());
+            drop(before);
+            let lines = claimed_until(&after, &["alpha"], |lines| !lines.is_empty());
+            assert_eq!(lines, [line("alpha", seq, "feed it")]);
+        });
+        assert!(!claims_file(&left, "shepherd").exists());
+    }
+
     fn claimed_until(
         inbox: &Inbox,
         herds: &[&str],

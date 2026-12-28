@@ -30,7 +30,7 @@ pub fn member(
         (false, None) => "worker".into(),
     };
     let mut lines = vec![Line::raw(format!("{status} {time}").trim_end().to_string())];
-    match mail.why_blocked(&member.name) {
+    match mail.why_blocked(&member.key()) {
         Some(Why::Reason(reason)) => lines.push(Line::raw(reason.clone())),
         Some(Why::Tail(tail)) => {
             lines.extend(tail.iter().map(|l| Line::styled(l.clone(), theme.label())));
@@ -63,7 +63,7 @@ pub fn member(
         Some(tab) => format!("pane {tab}/{}", member.pane),
         None => format!("pane {}", member.pane),
     }));
-    let (report, stop) = mail.latest(&member.name);
+    let (report, stop) = mail.latest(&member.key());
     if let Some(entry) = stop
         && let Body::Stop(s) = &entry.body
     {
@@ -260,6 +260,7 @@ mod tests {
         let worker = Member {
             name: "grill-1".into(),
             created: "2026-11-01T00:00:00Z".into(),
+            followed: false,
             status: AgentStatus::Idle,
             gone: false,
             session_mismatch: false,

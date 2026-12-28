@@ -3635,7 +3635,7 @@ pub fn unfollowed_shepherd_check(herd: &str) -> Check {
         ),
         format!(
             "remove it from config.toml; for a herd of this machine's own, run \
-             loopherd herd set {herd} shepherd=<name>"
+             loopherd herd set {herd} shepherd <name>"
         ),
     )
 }

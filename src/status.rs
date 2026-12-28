@@ -17,7 +17,7 @@ use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
 use crate::report::Mailboxes;
-use crate::sharing::Tag;
+use crate::sharing::{Kinds, Tag};
 use crate::shepherds::Shepherds;
 use crate::stall;
 pub use crate::subagents::Subagents;
@@ -293,7 +293,7 @@ pub fn status(
 }
 
 /// [`status`] as a lead sees it: herd `herd` alone, with its retired members
-/// for `all`, and no shepherds or strays, which belong to no herd. `kind`
+/// for `all`, and no shepherds or strays, which belong to no herd. `kinds`
 /// tells its tag.
 #[allow(clippy::too_many_arguments)]
 pub fn herd_status(
@@ -307,7 +307,7 @@ pub fn herd_status(
     subagents: Option<&Subagents>,
     lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
-    kind: &dyn Fn(&str) -> Option<Tag>,
+    kinds: Option<&Kinds>,
 ) -> Result<Output> {
     let options = Options { all, strays: false };
     let mut shown = shown(
@@ -323,7 +323,7 @@ pub fn herd_status(
         away,
         None,
     )?;
-    shown.tag(kind);
+    shown.tag_by(kinds);
     shown.output(format, Some(herd))
 }
 
@@ -353,6 +353,20 @@ impl Shown {
         for herd in &mut self.view.herds {
             herd.sharing = of(&herd.name);
         }
+    }
+
+    /// Tags each herd with its kind, warning of those that can't be told.
+    pub fn tag_by(&mut self, kinds: Option<&Kinds>) {
+        if let Some(kinds) = kinds {
+            self.tag(&|herd| kinds.of(herd));
+            self.warn(kinds.problem());
+        }
+    }
+
+    /// Adds `problem` to what is told beside the listing.
+    pub fn warn(&mut self, problem: Option<String>) {
+        let told: Vec<String> = self.problem.take().into_iter().chain(problem).collect();
+        self.problem = (!told.is_empty()).then(|| told.join("\n"));
     }
 
     pub fn output(self, format: Format, only: Option<&str>) -> Result<Output> {
@@ -1460,7 +1474,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
-            &|_| None,
+            None,
         )
         .unwrap();
         let json = herd_status(
@@ -1474,7 +1488,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
-            &|_| None,
+            None,
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
 

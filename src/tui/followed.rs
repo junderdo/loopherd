@@ -77,12 +77,14 @@ impl Followed {
     /// Adds the followed herds to `read` and `mail`, of this machine's own.
     pub fn add_to(&self, read: &mut Read, mail: &mut Mail, options: Options) {
         let Snapshot {
-            herds,
-            retired,
+            mut herds,
+            mut retired,
             mail: theirs,
             problem,
             ..
         } = self.0.snapshot.lock().unwrap().clone();
+        let members = herds.iter_mut().flat_map(|h| &mut h.members);
+        members.chain(&mut retired).for_each(|m| m.followed = true);
         let view = &mut read.view;
         let shown = |h: &Herd| options.all || !h.members.is_empty() || h.paused.is_some();
         view.herds.extend(herds.into_iter().filter(shown));
@@ -90,7 +92,7 @@ impl Followed {
         if let Some(own) = &mut view.retired {
             own.extend(retired);
         }
-        mail.add(theirs);
+        mail.add_followed(theirs);
         if let Some(problem) = problem {
             let own = read.problem.take().map(|own| own + "\n");
             read.problem = Some(own.unwrap_or_default() + &problem);

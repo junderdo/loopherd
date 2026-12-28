@@ -765,7 +765,7 @@ fn status(ctx: &mut Ctx, all: bool, json: bool, color: bool, sink: &mut dyn Sink
         }),
         &crate::watch::WatchLocks::in_state(&ctx.paths.state),
         &crate::away::read(ctx.elsewhere, &*ctx.ledger, Some(herd)),
-        &|herd| crate::sharing::Kinds::read(ctx.paths.config_dir(), &ctx.paths.state)?.of(herd),
+        crate::sharing::Kinds::read(ctx.paths.config_dir(), &ctx.paths.state).as_ref(),
     )?;
     if !out.stdout.is_empty() {
         sink.out(out.stdout.trim_end_matches('\n'));
@@ -8250,7 +8250,7 @@ mod tests {
             None,
             &crate::watch::WatchLocks::in_state(&world.paths.state),
             &crate::away::HerdsAway::default(),
-            &|_| None,
+            None,
         )
         .unwrap();
         assert_eq!((code, status.out.join("\n") + "\n"), (0, direct.stdout));

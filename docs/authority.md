@@ -268,9 +268,14 @@ On a machine with herds of its own, a command that names no herd does this:
 
 `herds` and `status` tag each herd `private`, `shared` or `followed from
 <device>`, and `view` tags the followed ones; a machine with no authority
-prints no tag. In `--json`,
+prints no tag. On the old `[authority] url` form only the authority knows
+which herds are shared: while it can't be reached they show with no tag, and a
+warning names them. In `--json`,
 `status` gives each herd `sharing` (`private`, `shared` or `followed`), a
 shared or followed one `authority`, and a followed one `followed_from`.
+Where a private or shared herd and a followed one each have a member of one
+name, `reports` names each `<herd>/<member>`, and so do `view`'s events and what
+waits on you.
 
 **With the authority down**, private and shared herds show in full, and
 followed ones as last synced, each with `stale since <T>`. `status` and
@@ -304,7 +309,12 @@ for followed herds only: `doctor` warns of one for any other herd, whose
 shepherd its own file names. A running watch lets go of a followed herd that is
 moved to another shepherd. The other shepherd's watch takes up one moved in
 `config.toml` within seconds, and one moved in the herd's own file once that
-watch is next started.
+watch is next started. While `config.toml` can't be read, each followed herd
+stays with the shepherd a watch here last read it gives it, and the watch warns.
+
+The machine that publishes the herd knows only the shepherd its file names, so
+a phone message to `alpha` is claimed and answered under that name, whichever
+of this machine's shepherds does it.
 
 **Two herds with one name.** `init` and `herd rename` refuse a followed
 herd's name. If a followed herd and a herd file here still come to share one,
@@ -503,7 +513,9 @@ loopherd herd set cards keeper '"alice"'
 
 A private herd's `keeper` counts for nothing, as nobody else sees the herd:
 this machine's shepherd acts on it, and `loopherd herds` warns of a `keeper`
-that names someone else.
+that names someone else. On the old `[authority] url` form the watch goes by
+what the authority last said of the herd; until it has once said, the herd is
+left to its `keeper`, with a warning.
 
 `loopherd herds` shows `keeper alice` under that herd, and warns of a
 keeper who is no one on the authority or was removed; until that's fixed,

@@ -4012,14 +4012,40 @@ fn one_watch_wakes_on_private_shared_and_followed_herds() {
     assert!(out.contains("my-1 question"), "{out}");
     report_of(&desktop, "lh-1", "question", "back?");
     std::thread::scope(|scope| {
-        let watching = scope.spawn(|| watch(&["--timeout", "45"]));
-        std::thread::sleep(Duration::from_secs(3));
+        let mut watching = laptop
+            .loopherd(&["watch", "--timeout", "100"])
+            .env("HERDR_PANE_ID", "w1:p-shepherd")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = BufReader::new(watching.stderr.take().unwrap());
+        let (say, said) = std::sync::mpsc::channel();
+        let reading = scope.spawn(move || {
+            let lines = stderr.lines().map(|line| line.unwrap());
+            lines
+                .inspect(|line| drop(say.send(line.clone())))
+                .collect::<Vec<_>>()
+        });
+        // However slowly this system refuses a connection to a closed port.
+        let unwatched = "the followed herds go unwatched until the authority answers";
+        let until = Instant::now() + Duration::from_secs(60);
+        while !(said.recv_timeout(until.saturating_duration_since(Instant::now())))
+            .is_ok_and(|line| line.contains(unwatched))
+        {
+            if Instant::now() >= until || watching.try_wait().unwrap().is_some() {
+                let _ = watching.kill();
+                panic!("no warning: {:?}", reading.join().unwrap());
+            }
+        }
         let listen = url.trim_start_matches("https://");
         let (_served, _) = serve_on(&desktop, listen);
-        let (out, err, code) = watching.join().unwrap();
+        let out = watching.wait_with_output().unwrap();
+        let (out, code) = (String::from_utf8_lossy(&out.stdout), out.status.code());
+        let err = reading.join().unwrap().join("\n");
         assert_eq!(code, Some(0), "{out}{err}");
         assert!(out.contains("lh-1 question"), "{out}");
-        let unwatched = "the followed herds go unwatched until the authority answers";
         assert_eq!(err.matches(unwatched).count(), 1, "{err}");
     });
 }
@@ -4178,4 +4204,85 @@ fn a_shared_herds_unanswered_phone_message_holds_up_none_to_a_followed_herd() {
 
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("what needs me in alpha?"), "{out}{err}");
+}
+
+#[test]
+fn a_message_to_a_followed_herd_config_toml_gives_another_shepherd_is_theirs_to_answer() {
+    let desktop = desktop_with_a_herd();
+    let (served, url) = serve(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "[shepherds]\nalpha = \"ann\"\n", "");
+    let listen = listen_address(&url);
+    drop(served);
+    let message = serde_json::json!({
+        "kind": "shepherd.message", "from": "dana", "at": "2026-12-21T10:00:00Z",
+        "about": "alpha", "text": "what needs me in alpha?",
+    });
+    let id = "authority:shepherd-message-alpha";
+    let seq = logged_unserved_in("alpha", &desktop, id, message);
+    let (_served, _) = serve_on(&desktop, listen);
+
+    let (out, err, code) = watch_as(&laptop, "shepherd-ann", &["--timeout", "40"]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("what needs me in alpha?"), "{out}{err}");
+    let reply_as = |shepherd: &str| {
+        let to = format!("alpha/{seq}");
+        let out = laptop
+            .loopherd(&["shepherd", "reply", &to, "nothing"])
+            .env("HERDR_PANE_ID", format!("w1:p-{shepherd}"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        (said, out.status.success())
+    };
+    let (err, replied) = reply_as("shepherd");
+    assert!(!replied, "{err}");
+    assert!(
+        err.contains("alpha is shepherd-ann's, not shepherd's"),
+        "{err}"
+    );
+    let (err, replied) = reply_as("shepherd-ann");
+    assert!(replied, "{err}");
+}
+
+#[test]
+fn on_the_old_authority_form_a_private_herd_is_acted_on_and_untold_kinds_named_while_its_down() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let (_, err, code) = desktop.run(&["pair", "--person", "alice"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+    let kept = format!(
+        "repo = {:?}\nkeeper = \"alice\"\n[template.card]\nparams = [\"n\"]\nname = \"x-{{n}}\"\n\
+         prompt = \"go\"\nmerged = \"true\"\n[queue]\ntemplate = \"card\"\nsource = \"echo 9\"\nmax = 2\n",
+        laptop.config()
+    );
+    std::fs::write(laptop.config().join("herds/mine.toml"), &kept).unwrap();
+    let ledger = laptop.state().join("ledger.json");
+    let mut members = read_json(&ledger);
+    members["my-1"]["template"] = "card".into();
+    members["my-1"]["params"] = serde_json::json!({"n": "1"});
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    let old_form = format!("host = \"laptop\"\n[authority]\nurl = {url:?}\n");
+    std::fs::write(laptop.config().join("config.toml"), old_form).unwrap();
+    // Asks the authority about each herd here, and reads its people.
+    let (herds, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!(code, Some(0), "{herds}{err}");
+    drop(served);
+
+    let start = Instant::now();
+    let mut said = String::new();
+    while !said.contains("my-1 merged") {
+        assert!(start.elapsed() < Duration::from_secs(60), "{said}");
+        let (out, err, _) = watch_as(&laptop, "shepherd", &["--timeout", "10"]);
+        said += &(out + &err);
+    }
+
+    assert!(said.lines().any(|line| line == "my-1 merged"), "{said}");
+    let untold = "can't tell whether this machine shares mine, zeta: ";
+    let (_, err, _) = laptop.run_loopherd(&["status"], "");
+    assert!(err.contains(untold), "{err}");
+    let (out, _, _) = laptop.run_loopherd(&["herds"], "");
+    assert!(out.contains(untold), "{out}");
 }

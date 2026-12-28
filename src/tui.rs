@@ -416,7 +416,7 @@ impl Target<'_> {
     fn key(&self) -> Key {
         match self {
             Target::Shepherd(s) => Key::Shepherd(s.name.clone()),
-            Target::Member(m) => Key::Member(m.name.clone()),
+            Target::Member(m) => Key::Member(m.key()),
             Target::Stray(s) => Key::Stray(s.pane.clone()),
         }
     }
@@ -731,7 +731,7 @@ impl App {
             .take(2)
             .map(|e| {
                 let fresh = self.fresh_events.contains(&e.id());
-                ticker::line(e.name, e.entry, fresh, text.width, self.theme)
+                ticker::line(&e.shown, e.entry, fresh, text.width, self.theme)
             })
             .collect();
         Paragraph::new(lines).render(text, out);
@@ -958,7 +958,7 @@ impl App {
                 ),
             },
             Target::Member(m) => {
-                let time = time(self.since.of(&m.name, now));
+                let time = time(self.since.of(&m.key(), now));
                 Detail {
                     title: m.name.clone(),
                     lines: detail::member(m, &self.mail, &self.gates, &time, self.theme),
@@ -1049,7 +1049,7 @@ impl App {
 
     /// The herd whose section holds the selected row.
     fn selected_herd(&self) -> Option<String> {
-        let Some(Key::Member(name)) = &self.selected_key else {
+        let Some(Key::Member(key)) = &self.selected_key else {
             return None;
         };
         let read = self.read.as_ref()?;
@@ -1057,7 +1057,7 @@ impl App {
             .view
             .herds
             .iter()
-            .find(|h| h.members.iter().any(|m| &m.name == name))?;
+            .find(|h| h.members.iter().any(|m| m.key() == *key))?;
         Some(herd.name.clone())
     }
 
@@ -1227,7 +1227,7 @@ impl App {
                 members
                     .iter()
                     .map(|m| {
-                        let (context, limit) = self.mail.context_use(&m.name)?;
+                        let (context, limit) = self.mail.context_use(&m.key())?;
                         Some(self.theme.gauge(context, limit))
                     })
                     .collect()
@@ -1261,7 +1261,7 @@ impl App {
                             2,
                             pr.map(|pr| format!("#{}", pr.number)).unwrap_or_default(),
                         );
-                        cells.insert(2, time(self.since.of(&m.name, now)));
+                        cells.insert(2, time(self.since.of(&m.key(), now)));
                         if gauged {
                             let gauge = gauge.as_ref().map(|g| g.content.to_string());
                             cells.insert(GAUGE, gauge.unwrap_or_default());
@@ -1336,7 +1336,7 @@ impl App {
                         Modifier::DIM.into(),
                     ),
                     false => {
-                        let time = self.since.of(&member.name, now);
+                        let time = self.since.of(&member.key(), now);
                         let time_style = match time.map(|t| staleness(member, t)) {
                             Some(Staleness::Stale) => self.theme.stale(),
                             Some(Staleness::Overdue) => self.theme.overdue(),
@@ -4526,6 +4526,78 @@ max = 3
             "{shown}"
         );
         assert!(!app.panes().contains(&"w1:pfar".to_string()));
+    }
+
+    #[test]
+    fn a_followed_member_named_as_one_here_keeps_its_own_report_selection_and_time() {
+        let now = Instant::now();
+        let options = Options::default();
+        let mut theirs = MemLedger::default();
+        theirs.0.insert("pr-1".into(), entry("pr-1", Some("zulu")));
+        let mail = quiet_mail(&theirs);
+        post(mail.path(), "pr-1", question("their question?"));
+        let theirs = MemAuthority::new(theirs);
+        let read = serve_in(Request::Read(options), &herdr(), theirs, &dirs(mail.path()));
+        let Response::Read(_, Ok(read)) = read else {
+            panic!("the followed herd can't be read");
+        };
+        let mut herds = read.0.view.herds.clone();
+        herds[0].sharing = Some(Tag::followed("desk", "https://desk:7443"));
+        let followed = Followed::showing(followed::Snapshot {
+            herds,
+            mail: Mail::read(&FileMailboxes::at(mail.path()), mail.path(), &read.0.view),
+            ..Default::default()
+        });
+        let mut own = MemLedger::default();
+        own.0.insert("pr-1".into(), entry("pr-1", Some("alpha")));
+        let own_mail = quiet_mail(&own);
+        post(own_mail.path(), "pr-1", question("my own question?"));
+        let dirs = Dirs {
+            followed: Some(followed.clone()),
+            ..dirs(own_mail.path())
+        };
+        let mut app = App {
+            followed: Some(followed),
+            ..App::new(options, truecolor())
+        };
+        let mine = |status| {
+            FakeHerdr::new(&[("w1", "main")]).with_raw_agent(agent(
+                Some("pr-1"),
+                "w1:ppr-1",
+                status,
+            ))
+        };
+        let read = |app: &mut App, status, at| {
+            app.invalidate();
+            let request = app.tick(at).unwrap();
+            let authority = MemAuthority::new(own.clone());
+            let response = serve_in(request, &mine(status), authority, &dirs);
+            app.apply(response, at).unwrap();
+        };
+        let later = now + Duration::from_secs(10);
+        read(&mut app, AgentStatus::Idle, now);
+        read(&mut app, AgentStatus::Working, later);
+
+        let much_later = later + Duration::from_secs(7200);
+        let shown = |app: &App| text(&render_at(app, much_later, 130, 45)).join("\n");
+        let own_row = shown(&app);
+        assert_eq!(own_row.matches("for 2h").count(), 2, "{own_row}");
+        assert!(own_row.contains("alpha/pr-1 question"), "{own_row}");
+        assert!(own_row.contains("zulu/pr-1 question"), "{own_row}");
+        assert_eq!(own_row.matches("my own question?").count(), 2, "{own_row}");
+        assert_eq!(own_row.matches("their question?").count(), 1, "{own_row}");
+
+        app.press(KeyCode::Down, much_later);
+        assert_eq!(app.selected_herd().as_deref(), Some("zulu"));
+        let their_row = shown(&app);
+        assert_eq!(
+            their_row.matches("their question?").count(),
+            2,
+            "{their_row}"
+        );
+        read(&mut app, AgentStatus::Working, much_later);
+        assert_eq!(app.selected_herd().as_deref(), Some("zulu"));
+        assert_eq!(app.press(KeyCode::Enter, much_later), None);
     }
 
     #[test]

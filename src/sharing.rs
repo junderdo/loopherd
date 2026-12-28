@@ -1,14 +1,15 @@
 //! Which kind each herd on a machine paired with an authority is: private,
 //! shared or followed (D508).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Serialize, Serializer};
 
 use crate::addressed::OwnHerds;
 use crate::authority::EmbeddedAuthority;
+use crate::away::Unreached;
 use crate::config::AuthoritySetting;
 use crate::herd::{Paths, Shepherded};
 use crate::joined::Place;
@@ -81,6 +82,16 @@ pub struct Kinds {
     place: Place,
     /// On the old `[authority] url`, what asks that authority which it shares.
     hosted: Option<Arc<OwnHerds>>,
+    untold: Mutex<Untold>,
+}
+
+/// The herds whose kind that authority couldn't tell.
+#[derive(Default)]
+struct Untold {
+    herds: BTreeSet<String>,
+    why: String,
+    /// It can't be reached, so no other herd is asked about: each could take as long to fail.
+    unreached: bool,
 }
 
 impl Kinds {
@@ -105,7 +116,12 @@ impl Kinds {
             true => place.hosting(Default::default()),
             false => place,
         };
-        Some(Kinds { url, place, hosted })
+        Some(Kinds {
+            url,
+            place,
+            hosted,
+            untold: Mutex::default(),
+        })
     }
 
     /// The shepherd over each herd this machine follows, by [`Place::shepherds`].
@@ -133,6 +149,35 @@ impl Kinds {
         followed.collect()
     }
 
+    /// Whether `own`'s authority says this machine publishes `herd`, noting one it can't tell.
+    fn shared_on(&self, own: &OwnHerds, herd: &str) -> Option<bool> {
+        let mut untold = self.untold.lock().unwrap();
+        if !untold.unreached {
+            match own.shares(herd) {
+                Ok(shared) => return Some(shared),
+                Err(e) => {
+                    untold.unreached = e.is::<Unreached>();
+                    untold.why = format!("{e:#}");
+                }
+            }
+        }
+        untold.herds.insert(herd.into());
+        None
+    }
+
+    /// The herds [`Kinds::of`] couldn't tell the kind of, and why, as one warning.
+    pub fn problem(&self) -> Option<String> {
+        let untold = self.untold.lock().unwrap();
+        let herds: Vec<&str> = untold.herds.iter().map(String::as_str).collect();
+        (!herds.is_empty()).then(|| {
+            format!(
+                "warning: can't tell whether this machine shares {}: {}",
+                herds.join(", "),
+                untold.why
+            )
+        })
+    }
+
     /// `herd`'s, `None` while the authority can't say whether this machine,
     /// on the old `[authority] url`, publishes it.
     pub fn of(&self, herd: &str) -> Option<Tag> {
@@ -141,7 +186,7 @@ impl Kinds {
             return Some(Tag::followed(&publisher, &self.url));
         }
         let shares = match &self.hosted {
-            Some(own) => own.shares(herd).ok()?,
+            Some(own) => self.shared_on(own, herd)?,
             None => self.place.shares(herd),
         };
         Some(match shares {
@@ -154,5 +199,52 @@ impl Kinds {
                 authority: None,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn on_the_old_form_an_unreachable_authority_is_asked_once_a_listing_and_the_herds_named() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = tcp.unwrap().read(&mut [0; 1]);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("authority")).unwrap();
+        let pairing = serde_json::json!({
+            "url": url, "device": "desk", "token": "t", "pin": "00".repeat(32),
+        });
+        let client = dir.path().join("authority/client.json");
+        std::fs::write(client, pairing.to_string()).unwrap();
+        let old_form = format!("[authority]\nurl = \"{url}\"\n");
+        std::fs::write(dir.path().join("config.toml"), old_form).unwrap();
+        let kinds = Kinds::read(dir.path(), dir.path()).unwrap();
+        assert_eq!(kinds.problem(), None);
+
+        assert_eq!(kinds.of("alpha"), None);
+        let once = asked.load(Ordering::SeqCst);
+        // Past how long `OwnHerds` keeps a failure, as after each slow one.
+        std::thread::sleep(Duration::from_millis(5200));
+        assert_eq!(kinds.of("beta"), None);
+
+        assert!(once > 0);
+        assert_eq!(asked.load(Ordering::SeqCst), once);
+        let problem = kinds.problem().unwrap();
+        let said = "warning: can't tell whether this machine shares alpha, beta: ";
+        assert!(problem.starts_with(said), "{problem}");
     }
 }

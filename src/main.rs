@@ -2496,6 +2496,20 @@ fn run_shepherd_reply(
     if joined_url().is_some() && !place.takes(herd) && !place.shares(herd) {
         bail!("refused: this machine doesn't follow herd {herd}");
     }
+    // The machine publishing a followed herd knows only the shepherd its file names.
+    let shepherd = match joined_url().is_some() && !place.shares(herd) {
+        true => {
+            let on_authority = pairing.log.snapshot(herd);
+            let on_authority = on_authority.with_context(|| format!("read herd {herd}"))?;
+            let definition = &on_authority.state["herd"]["definition"];
+            let over = place.shepherd_over(herd, definition);
+            if over != shepherd {
+                bail!("refused: {herd} is {over}'s, not {shepherd}'s");
+            }
+            joined::shepherd_in_file(definition)
+        }
+        false => shepherd,
+    };
     let request = Request::ShepherdReply {
         message: *seq,
         shepherd,
@@ -2571,7 +2585,7 @@ fn run_joined_status(options: Options, json: bool) -> Result<i32> {
     let format = status_format(json);
     let mut read = joined::read_status(&mut authority, options, format)?;
     if let Some(shown) = &mut read.shown {
-        tag(shown, sharing::Kinds::from_env().as_ref());
+        shown.tag_by(sharing::Kinds::from_env().as_ref());
     }
     Ok(print_status(read.output(&authority, format)?))
 }
@@ -2725,13 +2739,17 @@ fn watch_followed(
             .ok()
             .flatten()
     });
-    let inbox = shepherd_inbox::Inbox::new(
-        std::sync::Arc::new(|| {
+    let route = shepherd_inbox::Route {
+        connect: std::sync::Arc::new(|| {
             let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
             serve::joined(&config).map(connection)
         }),
-        authority.place().message_claims.clone(),
-    );
+        dir: authority.place().message_claims.clone(),
+        asks: std::sync::Arc::new(|_: &str| true),
+        followed: true,
+        left: None,
+    };
+    let inbox = shepherd_inbox::Inbox::routed(move || Ok(Some(route.clone())));
     let mut unclaimed = None;
     let mut claim = || {
         let (name, own) = shepherd.as_ref()?;
@@ -2791,6 +2809,8 @@ fn refuse_out_of_scope(
 /// a thread, since the authority may take long to answer, or not answer.
 struct FollowedWatch {
     news: std::sync::mpsc::Receiver<FollowedNews>,
+    /// Has the thread, which ends its watch once woken, watch again.
+    again: std::sync::mpsc::Sender<()>,
     open: Arc<std::sync::atomic::AtomicBool>,
     /// Why they aren't read now, as last warned.
     unread: Option<String>,
@@ -2819,6 +2839,7 @@ impl FollowedWatch {
         let mut ours = ours.filter_map(|(herd, _)| place.state(herd));
         let open = Arc::new(AtomicBool::new(ours.any(|state| joined::has_work(&state))));
         let (send, news) = std::sync::mpsc::channel();
+        let (again, dropped) = std::sync::mpsc::channel();
         let (shepherd, still_open) = (shepherd.to_string(), open.clone());
         let watch = move || {
             let beside = Alongside {
@@ -2828,10 +2849,14 @@ impl FollowedWatch {
             let reached = || drop(send.send(FollowedNews::Reached));
             loop {
                 let news = match watch_followed(&herds, None, Some(&beside), &reached) {
-                    // The watch prints it and ends, and the next one reads on from there.
+                    // The watch prints it and ends, and the next one reads on
+                    // from there, unless it drops it as no longer its own.
                     Ok(FollowedEnd::Woke(wake)) => {
-                        let _ = send.send(FollowedNews::Woke(wake));
-                        return;
+                        let sent = send.send(FollowedNews::Woke(wake)).is_ok();
+                        if !sent || dropped.recv().is_err() {
+                            return;
+                        }
+                        continue;
                     }
                     Ok(FollowedEnd::TimedOut | FollowedEnd::Rescoped) => continue,
                     Err(e) => FollowedNews::Unread(format!("{e:#}")),
@@ -2849,6 +2874,7 @@ impl FollowedWatch {
             .context("start watching the followed herds")?;
         Ok(FollowedWatch {
             news,
+            again,
             open,
             unread: None,
         })
@@ -2867,6 +2893,11 @@ impl watch::Beside for FollowedWatch {
                     watch::warn_once(&mut self.unread, Some(why), warn);
                 }
                 FollowedNews::Woke(mut woke) => {
+                    if woke.wake.moved() {
+                        drop(woke);
+                        let _ = self.again.send(());
+                        continue;
+                    }
                     let (lines, messages) = woke.wake.take_lines();
                     return Some(watch::BesideWake {
                         lines,
@@ -3654,14 +3685,8 @@ fn own_status(
             }),
         }),
     )?;
-    tag(&mut shown, kinds.as_ref());
+    shown.tag_by(kinds.as_ref());
     Ok(shown)
-}
-
-fn tag(shown: &mut status::Shown, kinds: Option<&sharing::Kinds>) {
-    if let Some(kinds) = kinds {
-        shown.tag(&|herd| kinds.of(herd));
-    }
 }
 
 /// `status` of `own`'s herds and the followed ones, as one listing.
@@ -3685,7 +3710,7 @@ fn status_of_both(own: &EmbeddedAuthority, options: Options, json: bool) -> Resu
             if let Some(theirs) = read.shown.take() {
                 mine.merge(theirs);
             }
-            tag(&mut mine, sharing::Kinds::from_env().as_ref());
+            mine.tag_by(sharing::Kinds::from_env().as_ref());
             read.shown = Some(mine);
             read.output(&followed, format)?
         }
@@ -3906,7 +3931,7 @@ fn followed_snapshot(last: tui::followed::Snapshot) -> tui::followed::Snapshot {
     let Some(mut shown) = read.shown else {
         return Snapshot { problem, ..last };
     };
-    tag(&mut shown, sharing::Kinds::from_env().as_ref());
+    shown.tag_by(sharing::Kinds::from_env().as_ref());
     let place = authority.place();
     Snapshot {
         mail: tui::mail::Mail::read(authority.mailboxes(), &place.mailboxes, &shown.view),
@@ -4982,8 +5007,9 @@ fn run_reports(
         since,
         tail,
     };
-    let read = authority.mailboxes().reports(ledger, &filter)?;
-    print_reports(read, &ledger.entries()?);
+    let mut read = authority.mailboxes().reports(ledger, &filter)?;
+    read.name_members(&ledger.entries()?, &Default::default());
+    print_reports(read);
     Ok(0)
 }
 
@@ -4991,31 +5017,32 @@ fn run_reports(
 fn reports_of_both(own: &EmbeddedAuthority, mine: &Filter, theirs: &Filter) -> Result<i32> {
     // Synced before either is read, since reading marks read what is still to print.
     let followed = joined_read();
-    let mut starters = own.ledger().entries()?;
+    let members = own.ledger().entries()?;
     let mut read = own.mailboxes().reports(own.ledger(), mine)?;
     let more = followed.and_then(|followed| {
-        starters.extend(followed.ledger().entries()?);
-        followed.mailboxes().reports(followed.ledger(), theirs)
+        let their_members = followed.ledger().entries()?;
+        let mut more = followed.mailboxes().reports(followed.ledger(), theirs)?;
+        more.name_members(&their_members, &members);
+        Ok((more, their_members))
     });
     let code = match more {
-        Ok(more) => {
+        Ok((more, their_members)) => {
+            read.name_members(&members, &their_members);
             read.merge(more, mine);
             0
         }
         Err(e) => {
             eprintln!("loopherd reports: {e:#}");
+            read.name_members(&members, &Default::default());
             1
         }
     };
-    print_reports(read, &starters);
+    print_reports(read);
     Ok(code)
 }
 
-fn print_reports(
-    read: report::Read,
-    members: &std::collections::BTreeMap<String, ledger::AgentRecord>,
-) {
-    for line in read.lines_naming_starters(members) {
+fn print_reports(read: report::Read) {
+    for line in read.lines {
         println!("{line}");
     }
     for warning in read.warnings {
@@ -5138,11 +5165,20 @@ fn run_watch(
         })
         .ok();
     let own_herds = own_herds(herd_paths.config_dir(), &state);
+    // Herds left to a keeper who may not count, warned of once each.
+    let unsure = std::cell::RefCell::new(std::collections::HashSet::new());
     let kept_by = |herd: &str| -> Option<String> {
         let setting = herd::keeper(&herd_paths, herd).ok()?;
         let keeper = roster.as_ref()?.keeper(setting.as_deref());
         let elsewhere = keeper.elsewhere()?;
-        (!own_herds.keeps_private(herd)).then(|| elsewhere.to_string())
+        let private = own_herds.keeps_private(herd);
+        if private.is_none() && unsure.borrow_mut().insert(herd.to_string()) {
+            eprintln!(
+                "loopherd watch: warning: the authority hasn't said whether {herd} is shared, so \
+                 it is left to its keeper {elsewhere} until it does"
+            );
+        }
+        (private != Some(true)).then(|| elsewhere.to_string())
     };
     let shepherd = || {
         let cwd = std::env::current_dir().context("the current directory")?;
@@ -5222,32 +5258,46 @@ fn own_route(
     let Ok(publishes_to) = config::publishing_authority(&config.join("config.toml")) else {
         return Ok(None);
     };
-    let (connect, dir, asks): (std::sync::Arc<shepherd_inbox::Connect>, _, _) = match publishes_to {
+    type Connect = std::sync::Arc<shepherd_inbox::Connect>;
+    let (connect, dir, left, asks): (Connect, _, _, _) = match publishes_to {
         None => {
             let config = config.to_path_buf();
             let asks: std::sync::Arc<shepherd_inbox::Asks> = std::sync::Arc::new(|_: &str| true);
             (
                 std::sync::Arc::new(move || serve::local(&config).map(connection)),
                 state.join("authority").join("message-claims").join("own"),
+                None,
                 asks,
             )
         }
         Some(_) => {
             let place = joined::Place::of(state, config, Some(&serve::joined(config)?.key));
+            // One on the old `[authority] url` follows no herd, whatever it leaves unsaid.
+            let follows = config::joined_authority(&config.join("config.toml"))?.is_some()
+                && place.follows_any();
+            let shared = place.message_claims.join("shared");
             let (config, own) = (config.to_path_buf(), own.clone());
+            // The followed herds' watch holds the claims there as long as one goes unanswered.
+            let (dir, left) = match follows {
+                true => (shared, None),
+                false => (place.message_claims, Some(shared)),
+            };
             (
                 std::sync::Arc::new(move || serve::joined(&config).map(connection)),
-                // The followed herds' watch holds the claims there as long as one goes unanswered.
-                match place.follows_any() {
-                    true => place.message_claims.join("shared"),
-                    false => place.message_claims,
-                },
+                dir,
+                left,
                 // Asked in the watch's own thread, which reports members too.
                 std::sync::Arc::new(move |herd: &str| own.shares_so_far(herd)),
             )
         }
     };
-    Ok(Some(shepherd_inbox::Route { connect, dir, asks }))
+    Ok(Some(shepherd_inbox::Route {
+        connect,
+        dir,
+        asks,
+        followed: false,
+        left,
+    }))
 }
 
 /// Whether the machine configured in `config` publishes herds to a remote authority.
@@ -7804,7 +7854,11 @@ fn own_listing(
     };
     let kinds = sharing::Kinds::read_for(authority);
     let kind = |herd: &str| kinds.as_ref()?.of(herd);
-    herd::listing(paths, authority.paused(), &settings, &holder, &kind)
+    let mut listing = herd::listing(paths, authority.paused(), &settings, &holder, &kind)?;
+    listing
+        .notes
+        .extend(kinds.as_ref().and_then(|kinds| kinds.problem()));
+    Ok(listing)
 }
 
 fn print_herds(listing: herd::Listing, paths: &Paths) -> Result<i32> {
@@ -7861,6 +7915,20 @@ mod tests {
         assert_ne!(shares.dir, private.dir);
         assert!((shares.asks)("alpha") && !(shares.asks)("beta"));
         assert_eq!((shares.connect)().unwrap().device, "desk");
+        assert!(shares.dir.ends_with("shared"));
+
+        // Following none, on either form, its claims are where they were
+        // before any herd was followed, with what another setting left.
+        let alone = config("follow = []\n[shared]\nalpha = true\n");
+        assert_eq!(alone.left, Some(shares.dir));
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[authority]\nurl = \"{url}\"\n"),
+        )
+        .unwrap();
+        let own = super::own_herds(dir.path(), dir.path());
+        let old_form = own_route(dir.path(), dir.path(), &own).unwrap().unwrap();
+        assert_eq!((old_form.dir, old_form.left), (alone.dir, alone.left));
     }
 
     #[test]

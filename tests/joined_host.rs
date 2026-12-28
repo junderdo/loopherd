@@ -1676,6 +1676,61 @@ fn a_followed_herds_shepherd_is_its_files_unless_config_toml_names_another() {
         "{out}"
     );
     assert!(!out.contains("[shepherds] alpha"), "{out}");
+    let fix = "loopherd herd set mine shepherd <name>";
+    assert!(out.contains(fix), "{out}");
+    let fix = fix.replace("<name>", "ann");
+    let args: Vec<&str> = fix.split(' ').skip(1).collect();
+    succeeded(&laptop.run(&args, ""));
+}
+
+#[cfg(unix)] // as for the reports of all three kinds below
+#[test]
+fn a_private_and_a_followed_member_of_one_name_are_told_apart_in_status_and_reports() {
+    let mut theirs = desktop_member("pr-1");
+    theirs["pr-1"]["started_by"] = json!({"person": "p1", "name": "bob"});
+    theirs["pr-1"]["host"] = json!("desk");
+    let laptop = with_a_private_member(theirs, "pr-1")
+        .synced()
+        .published_by("desk", false);
+
+    let (out, err, _) = said(&laptop.run(&["status", "--json"], ""));
+    let status: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {err}"));
+    let host = |herd: &str| {
+        let mut herds = status["herds"].as_array().unwrap().iter();
+        let found = herds.find(|h| h["name"] == herd);
+        found.unwrap_or_else(|| panic!("no {herd}: {out}"))["members"][0]["host"].clone()
+    };
+    assert_eq!(host("alpha"), "desk", "{out}");
+    assert_eq!(host("mine"), Value::Null, "{out}");
+
+    let key: [u8; 32] = Sha256::digest(URL).into();
+    let prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let copied = laptop.state().join("authority/mailboxes").join(prefix);
+    for (dir, text) in [
+        (laptop.state().join("reports"), "mine-asks"),
+        (copied, "theirs-asks"),
+    ] {
+        let file = dir.join("pr-1/mailbox.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let entry = json!({"at": "2026-12-20T01:00:00Z", "kind": "question", "text": text});
+        fs::write(file, format!("{entry}\n")).unwrap();
+    }
+    hide_token(&laptop);
+    let (out, err, _) = said(&laptop.run(&["reports", "--all"], ""));
+    let line = |text: &str| {
+        let at = out
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {out}{err}"));
+        let before = &out[..at];
+        let start = before.rfind("pr-1").unwrap();
+        let start = out[..start].rfind('\n').map_or(0, |n| n + 1);
+        out[start..at].to_string()
+    };
+    assert!(line("mine-asks").starts_with("mine/pr-1 question"), "{out}");
+    assert!(
+        line("theirs-asks").starts_with("alpha/pr-1 (by bob) question"),
+        "{out}"
+    );
 }
 
 #[cfg(unix)] // no sandbox hides the token on Windows, so nothing reads the last sync

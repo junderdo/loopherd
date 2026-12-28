@@ -3013,6 +3013,8 @@ fn c() {}
         // Which herds this host follows, by the folds under its state dir, for a join.
         ("main.rs", "run_authority"),
         ("main.rs", "run_doctor"),
+        // What the authority last said of this host's own herds.
+        ("addressed.rs", "told_file"),
         // As above, for the shepherds over them.
         ("herd.rs", "shepherds"),
         // The LFS lock ledger, shared by every herd on this host (D299).
