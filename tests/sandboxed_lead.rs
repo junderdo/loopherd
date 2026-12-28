@@ -663,6 +663,8 @@ fn install_hook_remove_that_cannot_write_the_settings_names_scripts_install_remo
     fs::create_dir_all(&dir).unwrap();
     let settings = dir.join("settings.json");
     assert!(install_hook(home.path(), &settings).status.success());
+    let skill = dir.join(".agents/skills/loopherd");
+    assert!(skill.exists());
     let installed = fs::read_to_string(&settings).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
 
@@ -675,6 +677,6 @@ fn install_hook_remove_that_cannot_write_the_settings_names_scripts_install_remo
     assert!(err.contains(&dir.display().to_string()), "{err}");
     assert!(err.contains("settings.json"), "{err}");
     // The skill went, so the settings are what refused.
-    assert!(!home.path().join(".agents/skills/loopherd").exists());
+    assert!(!skill.exists());
     assert_eq!(fs::read_to_string(&settings).unwrap(), installed);
 }
