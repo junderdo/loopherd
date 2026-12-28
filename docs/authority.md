@@ -1057,7 +1057,8 @@ authority counts only once it has held still for two seconds. Until then:
   at its next try. A file you put back under that name before that try counts as
   the same herd, edited, and stays published. Once the host has begun to
   publish the removal, it finishes it, even after a failure, and a file you make
-  under that name is a new herd and private.
+  under that name is a new herd and private. Only a host restarted before any of
+  the removal reached the authority forgets that it had begun.
 - `herd share` refuses.
 
 ### What the host does
