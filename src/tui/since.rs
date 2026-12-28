@@ -33,9 +33,9 @@ impl Since {
         Since {
             members: members
                 .map(|m| {
-                    let mut seen = held(self.members.get(&m.name), ageless_label(m), now);
+                    let mut seen = held(self.members.get(&m.key()), ageless_label(m), now);
                     seen.since = seen.since.filter(|_| m.retired.is_none());
-                    (m.name.clone(), seen)
+                    (m.key(), seen)
                 })
                 .collect(),
             shepherds: shepherds
@@ -50,7 +50,7 @@ impl Since {
         }
     }
 
-    /// How long `member` has been in its status, if a change was observed.
+    /// How long the member keyed `member` has been in its status, if a change was observed.
     pub fn of(&self, member: &str, now: Instant) -> Option<Duration> {
         self.members.get(member)?.time(now)
     }
@@ -138,6 +138,7 @@ mod tests {
         Member {
             name: name.into(),
             created: "2026-11-01T00:00:00Z".into(),
+            followed: false,
             status,
             gone,
             session_mismatch: false,
@@ -335,6 +336,7 @@ mod tests {
                 tasks: Default::default(),
                 waiting: vec![],
                 stale_since: None,
+                sharing: None,
             }],
             retired: Some(vec![member("r", status, false)]),
             ..snapshot(vec![])

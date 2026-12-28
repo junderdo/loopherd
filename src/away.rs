@@ -127,6 +127,11 @@ impl Away {
     }
 }
 
+/// What a listing says of a herd last synced at `since`, while the authority can't be reached.
+pub fn stale_text(since: &str) -> String {
+    format!("stale since {since}")
+}
+
 impl HerdsAway {
     pub fn insert(&mut self, herd: &str, away: Away) {
         self.herds.insert(herd.to_string(), away);

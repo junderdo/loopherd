@@ -31,6 +31,7 @@ use serde_json::json;
 use crate::herd_log::{HerdLog, LogError};
 #[cfg(test)]
 pub(crate) use client::Certificate;
+pub use client::LookupFailed;
 pub(crate) use client::RemoteLog;
 use deadline::DeadlineStream;
 use identity::Identity;

@@ -16,7 +16,10 @@ use crate::watch::WatchLocks;
 
 /// Where a read finds the shepherds, and how it checks them.
 pub struct Shepherds<'a> {
-    pub herds: &'a dyn Herds,
+    /// This machine's own herd files; `None` where only followed herds are read.
+    pub herds: Option<&'a dyn Herds>,
+    /// The shepherd over each herd this machine follows.
+    pub followed: &'a BTreeMap<String, String>,
     /// `None` on a machine that can't check them, as one joined to another's
     /// authority can't (D351), so each reads `unknown`.
     pub checks: Option<Checks<'a>>,
@@ -29,7 +32,7 @@ pub struct Checks<'a> {
 }
 
 impl Shepherds<'_> {
-    /// Each shepherd a readable herd file belongs to, the default first, then
+    /// Each shepherd a readable herd file, or a followed herd, belongs to, the default first, then
     /// by name. `agents` is the caller's own read of herdr, `None` when it failed.
     pub fn read(&self, herdr: &dyn Herdr, agents: Option<&[Agent]>) -> Vec<Shepherd> {
         let socket = OnceCell::new();
@@ -49,12 +52,18 @@ impl Shepherds<'_> {
     /// reads this every poll. `shepherd` sorts before every `shepherd-<name>`.
     fn scopes(&self) -> BTreeMap<String, Vec<String>> {
         let mut scopes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for herd in self.herds.names().unwrap_or_default() {
-            if let Some(key) = crate::herd::shepherd_key_in(self.herds, &herd) {
-                let name = shepherd_named(key.as_deref());
-                scopes.entry(name).or_default().push(herd);
+        if let Some(files) = self.herds {
+            for herd in files.names().unwrap_or_default() {
+                if let Some(key) = crate::herd::shepherd_key_in(files, &herd) {
+                    let name = shepherd_named(key.as_deref());
+                    scopes.entry(name).or_default().push(herd);
+                }
             }
         }
+        for (herd, name) in self.followed {
+            scopes.entry(name.clone()).or_default().push(herd.clone());
+        }
+        scopes.values_mut().for_each(|herds| herds.sort());
         scopes
     }
 

@@ -42,6 +42,10 @@ pub struct ConfigFile {
     /// joined; one defined here and not listed is private (D508).
     #[serde(default)]
     pub shared: BTreeMap<String, Share>,
+    /// The shepherd here over a herd this machine follows, by herd, over its
+    /// herd file's `shepherd`; `shepherd` is the default one (D508).
+    #[serde(default)]
+    pub shepherds: BTreeMap<String, String>,
     /// A herd's repo on this machine, by herd, where it isn't the herd's `repo`.
     #[serde(default)]
     pub repos: BTreeMap<String, String>,
@@ -1010,6 +1014,9 @@ fn check(text: &str) -> Result<ConfigFile> {
     }
     check_limit("shepherd.context_limit", shepherd)?;
     check_quiet(file.shepherd.as_ref().and_then(|s| s.self_restart_quiet))?;
+    for (herd, shepherd) in &file.shepherds {
+        context::named_shepherd(shepherd).with_context(|| format!("shepherds.{herd}"))?;
+    }
     if let Some((herd, max)) = file.max.iter().find(|(_, max)| **max < 1) {
         bail!("max.{herd} must be at least 1, got {max}");
     }

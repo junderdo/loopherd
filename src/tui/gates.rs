@@ -202,7 +202,8 @@ impl Gates {
     }
 
     fn lane_of(&self, member: &Member) -> Option<&[Run]> {
-        let herd = self.herds.get(&member.name)?;
+        // Only this machine's own herds' gates are read, by their members' names.
+        let herd = self.herds.get(&member.key())?;
         self.lanes.get(herd).map(Vec::as_slice)
     }
 

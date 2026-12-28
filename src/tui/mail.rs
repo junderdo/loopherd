@@ -7,14 +7,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::context::Turn;
-use crate::herd_view::{Member, View};
+use crate::herd_view::{Member, View, followed_key};
 use crate::herdr::{AgentStatus, Herdr};
 use crate::pane_event::{block_reason, retracted};
 use crate::report::{
     Body, Entry, MailboxFile, Mailboxes, Unreadable, current_run, local, unreadable_fix,
 };
 
-#[derive(Debug, Default)]
+/// Each map is by [`Member::key`].
+#[derive(Debug, Clone, Default)]
 pub struct Mail {
     boxes: BTreeMap<String, Vec<Entry>>,
     /// Why each blocked member is blocked, as far as the read could tell.
@@ -78,6 +79,16 @@ impl Mail {
             }
         }
         mail
+    }
+
+    /// Adds `more`, the followed herds', read by name alone.
+    pub fn add_followed(&mut self, more: Mail) {
+        let boxes = more.boxes.into_iter();
+        self.boxes
+            .extend(boxes.map(|(name, entries)| (followed_key(&name), entries)));
+        let blocks = more.blocks.into_iter();
+        self.blocks
+            .extend(blocks.map(|(name, why)| (followed_key(&name), why)));
     }
 
     /// Reads the last lines of each blocked member's pane that has no
@@ -148,7 +159,7 @@ impl Mail {
         if member.lead {
             return None;
         }
-        current_run(self.boxes.get(&member.name)?, &member.created)
+        current_run(self.boxes.get(&member.key())?, &member.created)
             .rev()
             .find_map(|e| match &e.body {
                 Body::Done { text } => crate::github::first_pr_link(text),
@@ -179,9 +190,11 @@ impl Mail {
     /// stops that left work in flight or unknown, and retracted `gone`s. Equal stamps sort by
     /// member name, then newest-written first within a member.
     pub fn events<'a>(&'a self, view: &'a View) -> Vec<Event<'a>> {
+        let names = Names::of(view);
         let mut events: Vec<_> = active(view)
             .flat_map(|m| {
-                let entries = self.boxes.get(&m.name).map_or(&[][..], Vec::as_slice);
+                let (key, shown_as) = (m.key(), names.shown(m));
+                let entries = self.boxes.get(&key).map_or(&[][..], Vec::as_slice);
                 let shown = |index: usize, entry: &Entry| match &entry.body {
                     Body::Start { .. }
                     | Body::Moved {}
@@ -196,14 +209,15 @@ impl Mail {
                     .iter()
                     .enumerate()
                     .filter(move |&(index, entry)| shown(index, entry))
-                    .map(|(index, entry)| Event {
-                        name: m.name.as_str(),
+                    .map(move |(index, entry)| Event {
+                        key: key.clone(),
+                        shown: shown_as.clone(),
                         index,
                         entry,
                     })
             })
             .collect();
-        events.sort_by(|a, b| (&b.entry.at, a.name, b.index).cmp(&(&a.entry.at, b.name, a.index)));
+        events.sort_by(|a, b| (&b.entry.at, &a.key, b.index).cmp(&(&a.entry.at, &b.key, a.index)));
         events
     }
 
@@ -245,7 +259,9 @@ fn unreadable(name: &str, path: &Path, e: &anyhow::Error) -> String {
 
 /// A mailbox entry as the ticker shows it.
 pub struct Event<'a> {
-    pub name: &'a str,
+    /// Its member's [`Member::key`], and what the ticker calls it.
+    pub key: String,
+    pub shown: String,
     /// Its place in the member's mailbox, which tells apart entries with equal stamps.
     pub index: usize,
     pub entry: &'a Entry,
@@ -255,7 +271,7 @@ impl Event<'_> {
     /// Unique across reads even when stamps tie; the stamp tells apart a
     /// recreated mailbox's entries from the old file's at the same index.
     pub fn id(&self) -> (String, usize, String) {
-        (self.name.to_string(), self.index, self.entry.at.clone())
+        (self.key.clone(), self.index, self.entry.at.clone())
     }
 }
 
@@ -269,14 +285,51 @@ pub struct Waiting {
     pub items: Vec<String>,
 }
 
+/// What to call each member where its herd isn't shown: `<herd>/<member>`
+/// when this machine's own and a followed herd each have one so named.
+struct Names<'a>(BTreeMap<&'a str, Vec<(&'a str, bool)>>);
+
+impl<'a> Names<'a> {
+    fn of(view: &'a View) -> Names<'a> {
+        let mut herds: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
+        for herd in &view.herds {
+            for m in &herd.members {
+                let named = herds.entry(&m.name).or_default();
+                named.push((&herd.name, m.followed));
+            }
+        }
+        for m in &view.ungrouped {
+            herds.entry(&m.name).or_default().push(("", m.followed));
+        }
+        Names(herds)
+    }
+
+    fn shown(&self, member: &Member) -> String {
+        let named = self
+            .0
+            .get(member.name.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        let herd = named
+            .iter()
+            .find(|(_, followed)| *followed == member.followed);
+        match herd {
+            Some((herd, _)) if named.len() > 1 && !herd.is_empty() => {
+                format!("{herd}/{}", member.name)
+            }
+            _ => member.name.clone(),
+        }
+    }
+}
+
 pub fn waiting(view: &View, mail: &Mail) -> Waiting {
+    let names = Names::of(view);
     let asking: Vec<_> = active(view)
-        .filter(|m| mail.asking(&m.name))
-        .map(|m| format!("{} question", m.name))
+        .filter(|m| mail.asking(&m.key()))
+        .map(|m| format!("{} question", names.shown(m)))
         .collect();
     let blocked: Vec<_> = active(view)
         .filter(|m| m.status == AgentStatus::Blocked)
-        .map(|m| format!("{} blocked", m.name))
+        .map(|m| format!("{} blocked", names.shown(m)))
         .collect();
     Waiting {
         questions: asking.len(),

@@ -37,6 +37,18 @@ impl Roster {
         }
     }
 
+    /// As [`Roster::read`], with the people of the authority `config_dir` joined
+    /// even while it shares no herd there, if they are known.
+    pub fn joined(config_dir: &Path) -> Result<Roster> {
+        let joined = crate::config::joined_authority(&config_dir.join("config.toml"));
+        let people =
+            (joined.ok().flatten()).and_then(|url| crate::serve::people_of(config_dir, &url).ok());
+        match people {
+            Some(RemotePeople { people, you, .. }) => Ok(Roster { people, own: you }),
+            None => Roster::read(config_dir),
+        }
+    }
+
     /// The people in `config_dir`'s own `authority/devices.json`.
     pub fn local(config_dir: &Path) -> Result<Roster> {
         Roster::of(&Trust::at(config_dir.join("authority")))

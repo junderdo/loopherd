@@ -21,12 +21,20 @@ pub struct Options {
     pub strays: bool,
 }
 
+/// The [`Member::key`] of a followed herd's member `name`; no name has a `/`.
+pub fn followed_key(name: &str) -> String {
+    format!("followed/{name}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Member {
     pub name: String,
     /// When its current run was spawned (RFC 3339), its ledger `created`.
     #[serde(skip)]
     pub created: String,
+    /// In a herd this machine follows, whose members may be named as its own are.
+    #[serde(skip)]
+    pub followed: bool,
     pub status: AgentStatus,
     /// Not retired, yet no live agent matches it.
     pub gone: bool,
@@ -94,6 +102,15 @@ pub struct Member {
 }
 
 impl Member {
+    /// What tells it from every other member shown, as its name alone doesn't
+    /// where a followed herd's is named as one of this machine's own.
+    pub fn key(&self) -> String {
+        match self.followed {
+            true => followed_key(&self.name),
+            false => self.name.clone(),
+        }
+    }
+
     fn counts_toward_queue(&self) -> bool {
         self.holds_slot && !self.attended && !self.gone
     }
@@ -212,6 +229,9 @@ pub struct Herd {
     /// can't be reached; filled by the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_since: Option<String>,
+    /// Its kind, on a machine with an authority; filled by the caller.
+    #[serde(flatten)]
+    pub sharing: Option<crate::sharing::Tag>,
 }
 
 /// A step the herd's host left for a member until its host comes back.
@@ -395,6 +415,7 @@ pub fn view(
                 tasks: QueueTasks::default(),
                 waiting: vec![],
                 stale_since: None,
+                sharing: None,
             })
             .collect(),
         ungrouped: sorted(ungrouped),
@@ -516,6 +537,7 @@ pub(crate) fn member(
     Member {
         name: record.name.clone(),
         created: record.created.clone(),
+        followed: false,
         status: live.map_or(AgentStatus::Unknown, |a| a.status),
         gone: !record.retired && agents.is_some() && live.is_none(),
         session_mismatch: mismatched.is_some(),

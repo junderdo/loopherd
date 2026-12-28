@@ -1410,17 +1410,58 @@ pub struct Read {
 }
 
 impl Read {
-    /// The lines with each member that records who started it named `<member> (by <person>)`.
-    pub fn lines_naming_starters(&self, members: &BTreeMap<String, AgentRecord>) -> Vec<String> {
-        (self.entries.iter())
-            .flat_map(
-                |(name, entry)| match members.get(name).and_then(|m| m.started_by.as_ref()) {
-                    Some(started_by) => render(&format!("{name} (by {})", started_by.name), entry),
-                    None => render(name, entry),
-                },
-            )
-            .collect()
+    /// Adds `more`, read elsewhere with a filter like `filter`, ordered and cut as one read is.
+    pub fn merge(&mut self, more: Read, filter: &Filter) {
+        self.entries.extend(more.entries);
+        self.warnings.extend(more.warnings);
+        match filter.all {
+            true => {
+                self.entries.sort_by(|(_, a), (_, b)| a.at.cmp(&b.at));
+                if let Some(tail) = filter.tail {
+                    let cut = self.entries.len().saturating_sub(tail.get());
+                    self.entries.drain(..cut);
+                }
+            }
+            false => questions_first(&mut self.entries),
+        }
+        self.render();
     }
+
+    fn render(&mut self) {
+        let lines = self.entries.iter().flat_map(|(name, e)| render(name, e));
+        self.lines = lines.collect();
+    }
+
+    /// Names each of `members`, whose reports these are, for its line: one
+    /// that records who started it `<member> (by <person>)`, and one named as
+    /// one of `others`, listed beside it, `<herd>/<member>`.
+    pub fn name_members(
+        &mut self,
+        members: &BTreeMap<String, AgentRecord>,
+        others: &BTreeMap<String, AgentRecord>,
+    ) {
+        for (name, _) in &mut self.entries {
+            let Some(member) = members.get(name) else {
+                continue;
+            };
+            let herd = member.herd.as_ref().filter(|_| others.contains_key(name));
+            if let Some(herd) = herd {
+                *name = format!("{herd}/{name}");
+            }
+            if let Some(started_by) = &member.started_by {
+                name.push_str(&format!(" (by {})", started_by.name));
+            }
+        }
+        self.render();
+    }
+}
+
+/// Unread reports in the order they are shown: questions first, then by time.
+fn questions_first(entries: &mut [(String, Entry)]) {
+    entries.sort_by(|(_, a), (_, b)| {
+        let question = |e: &Entry| e.report().is_some_and(|(k, _)| k == Kind::Question);
+        (!question(a), &a.at).cmp(&(!question(b), &b.at))
+    });
 }
 
 pub struct Filter<'a> {
@@ -1524,10 +1565,7 @@ fn reports_with(
             found.drain(..found.len().saturating_sub(tail.get()));
         }
     } else {
-        found.sort_by(|(_, a), (_, b)| {
-            let question = |e: &Entry| e.report().is_some_and(|(k, _)| k == Kind::Question);
-            (!question(a), &a.at).cmp(&(!question(b), &b.at))
-        });
+        questions_first(&mut found);
     }
     let read = Read {
         lines: found
@@ -2792,10 +2830,11 @@ mod tests {
             "2026-11-01T11:00:00Z",
         );
 
-        let read = reports(&ledger, dir.path(), &UNREAD).unwrap();
+        let mut read = reports(&ledger, dir.path(), &UNREAD).unwrap();
+        read.name_members(&ledger.entries().unwrap(), &BTreeMap::new());
 
         assert_eq!(
-            read.lines_naming_starters(&ledger.entries().unwrap()),
+            read.lines,
             [
                 "lh-1 (by alice) done 2026-11-01 10:00 UTC PR #9",
                 "lh-2 note 2026-11-01 11:00 UTC hi",

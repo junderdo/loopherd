@@ -396,6 +396,7 @@ mod tests {
         let idle = Member {
             name: "a".into(),
             created: "2026-11-01T00:00:00Z".into(),
+            followed: false,
             status: AgentStatus::Idle,
             gone: false,
             session_mismatch: false,

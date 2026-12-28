@@ -17,6 +17,7 @@ use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
 use crate::report::Mailboxes;
+use crate::sharing::{Kinds, Tag};
 use crate::shepherds::Shepherds;
 use crate::stall;
 pub use crate::subagents::Subagents;
@@ -183,6 +184,7 @@ fn add_pauses(herds: &mut Vec<Herd>, pauses: Vec<(String, pause::Reading)>) -> V
                     tasks: QueueTasks::default(),
                     waiting: vec![],
                     stale_since: None,
+                    sharing: None,
                 },
             ),
         }
@@ -248,6 +250,7 @@ fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: 
                     tasks,
                     waiting: vec![],
                     stale_since: None,
+                    sharing: None,
                 },
             ),
         }
@@ -259,6 +262,7 @@ fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: 
 /// reply is malformed. The mailboxes in `subagents` mark stalled members,
 /// and list running subagents in the JSON.
 /// Each of `shepherds` is listed above the herds.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn status(
     herdr: &dyn Herdr,
@@ -272,7 +276,7 @@ pub fn status(
     away: &HerdsAway,
     shepherds: Option<&Shepherds>,
 ) -> Result<Output> {
-    status_of(
+    let shown = shown(
         herdr,
         ledger,
         pauses,
@@ -284,11 +288,13 @@ pub fn status(
         lead_watches,
         away,
         shepherds,
-    )
+    )?;
+    shown.output(format, None)
 }
 
 /// [`status`] as a lead sees it: herd `herd` alone, with its retired members
-/// for `all`, and no shepherds or strays, which belong to no herd.
+/// for `all`, and no shepherds or strays, which belong to no herd. `kinds`
+/// tells its tag.
 #[allow(clippy::too_many_arguments)]
 pub fn herd_status(
     herdr: &dyn Herdr,
@@ -301,9 +307,10 @@ pub fn herd_status(
     subagents: Option<&Subagents>,
     lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
+    kinds: Option<&Kinds>,
 ) -> Result<Output> {
     let options = Options { all, strays: false };
-    status_of(
+    let mut shown = shown(
         herdr,
         ledger,
         pauses,
@@ -315,11 +322,82 @@ pub fn herd_status(
         lead_watches,
         away,
         None,
-    )
+    )?;
+    shown.tag_by(kinds);
+    shown.output(format, Some(herd))
 }
 
+/// What `status` shows, before it is printed, so two machines' herds can be shown as one.
+#[derive(Debug)]
+pub struct Shown {
+    pub view: View,
+    pub problem: Option<String>,
+    pub code: i32,
+}
+
+impl Shown {
+    /// Adds the herds and members of `more`, read from other stores of this
+    /// machine, keeping the shepherds and strays this read found.
+    pub fn merge(&mut self, more: Shown) {
+        let (view, more) = (&mut self.view, more.view);
+        view.herds.extend(more.herds);
+        view.herds.sort_by(|a, b| a.name.cmp(&b.name));
+        view.ungrouped.extend(more.ungrouped);
+        if let Some(retired) = more.retired {
+            view.retired.get_or_insert_default().extend(retired);
+        }
+    }
+
+    /// Tags each herd with the kind `of` tells.
+    pub fn tag(&mut self, of: &dyn Fn(&str) -> Option<Tag>) {
+        for herd in &mut self.view.herds {
+            herd.sharing = of(&herd.name);
+        }
+    }
+
+    /// Tags each herd with its kind, warning of those that can't be told.
+    pub fn tag_by(&mut self, kinds: Option<&Kinds>) {
+        if let Some(kinds) = kinds {
+            self.tag(&|herd| kinds.of(herd));
+            self.warn(kinds.problem());
+        }
+    }
+
+    /// Adds `problem` to what is told beside the listing.
+    pub fn warn(&mut self, problem: Option<String>) {
+        let told: Vec<String> = self.problem.take().into_iter().chain(problem).collect();
+        self.problem = (!told.is_empty()).then(|| told.join("\n"));
+    }
+
+    pub fn output(self, format: Format, only: Option<&str>) -> Result<Output> {
+        let Shown {
+            view,
+            problem,
+            code,
+        } = self;
+        let stdout = match (format, only) {
+            (Format::Text { color }, _) => text(&view, color, only.is_none()),
+            (Format::Json, None) => serde_json::to_string_pretty(&view)? + "\n",
+            (Format::Json, Some(_)) => {
+                let mut json = serde_json::to_value(&view)?;
+                if let Some(fields) = json.as_object_mut() {
+                    fields.remove("strays");
+                    fields.remove("shepherds");
+                }
+                serde_json::to_string_pretty(&json)? + "\n"
+            }
+        };
+        Ok(Output {
+            stdout,
+            stderr: problem.map(|p| p + "\n").unwrap_or_default(),
+            code,
+        })
+    }
+}
+
+/// [`status`], or with `only` [`herd_status`], before it is printed.
 #[allow(clippy::too_many_arguments)]
-fn status_of(
+pub fn shown(
     herdr: &dyn Herdr,
     ledger: &dyn Ledger,
     pauses: &pause::Pauses,
@@ -331,7 +409,7 @@ fn status_of(
     lead_watches: &dyn LeadWatches,
     away: &HerdsAway,
     shepherds: Option<&Shepherds>,
-) -> Result<Output> {
+) -> Result<Shown> {
     let mailboxes = subagents.map(|s| (s, format == Format::Json));
     let Read {
         mut view,
@@ -370,21 +448,9 @@ fn status_of(
     if let Some(queues) = queues {
         add_tasks(&mut view.herds, queues, ledger, only);
     }
-    let stdout = match (format, only) {
-        (Format::Text { color }, _) => text(&view, color, only.is_none()),
-        (Format::Json, None) => serde_json::to_string_pretty(&view)? + "\n",
-        (Format::Json, Some(_)) => {
-            let mut json = serde_json::to_value(&view)?;
-            if let Some(fields) = json.as_object_mut() {
-                fields.remove("strays");
-                fields.remove("shepherds");
-            }
-            serde_json::to_string_pretty(&json)? + "\n"
-        }
-    };
-    Ok(Output {
-        stdout,
-        stderr: problem.map(|p| p + "\n").unwrap_or_default(),
+    Ok(Shown {
+        view,
+        problem,
         code,
     })
 }
@@ -664,11 +730,14 @@ pub fn sections(view: &View) -> Vec<(String, &[Member])> {
         .iter()
         .map(|h| {
             let mut header = h.name.clone();
+            if let Some(tag) = &h.sharing {
+                header += &format!("  {}", tag.text());
+            }
             if h.members.is_empty() && h.paused.is_none() && h.tasks.0.is_none() {
                 header += " (retired only)";
             }
             if let Some(since) = &h.stale_since {
-                header += &format!("  stale since {since}");
+                header += &format!("  {}", crate::away::stale_text(since));
             }
             if let Some(pause) = &h.paused {
                 header += &format!("  {pause}");
@@ -1405,6 +1474,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         )
         .unwrap();
         let json = herd_status(
@@ -1418,6 +1488,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
             &no_watches(),
             &HerdsAway::default(),
+            None,
         );
         let json: serde_json::Value = serde_json::from_str(&json.unwrap().stdout).unwrap();
 
@@ -3835,7 +3906,8 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             &no_watches(),
             &HerdsAway::default(),
             Some(&Shepherds {
-                herds: &*paths.definitions,
+                herds: Some(&*paths.definitions),
+                followed: &Default::default(),
                 checks: procs.map(|procs| crate::shepherds::Checks {
                     record: crate::authority::Authority::shepherd(&authority),
                     procs,

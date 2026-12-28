@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -25,7 +26,7 @@ use crate::away::{Away, HerdsAway};
 use crate::gate_runs::GateRun;
 use crate::handoff::SetAside;
 use crate::herd::FileHerds;
-use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
+use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError, Snapshot};
 use crate::herd_state;
 use crate::herd_view::Options;
 use crate::herdr::{self, Agent, AgentStatus, Herdr};
@@ -41,7 +42,7 @@ use crate::serve::TokenHidden;
 use crate::shepherd_inbox::{Claimed, Printed};
 use crate::shepherd_mail;
 use crate::shepherd_resume::FileShepherd;
-use crate::status::{Format, Output};
+use crate::status::{Format, Output, Shown};
 use crate::watch::{LeadWatches, NoStarts, WatchLocks};
 
 /// The herd's host keeps this; a joined machine only reads it.
@@ -125,6 +126,10 @@ pub struct Place {
     definitions: Option<Arc<FileHerds>>,
     /// `config.toml`'s `follow`: the only herds followed, `None` for every one.
     follow: Option<Arc<BTreeSet<String>>>,
+    /// The `[shepherds]` a watch here last read, for while `config.toml` can't be.
+    last_shepherds: PathBuf,
+    /// `config.toml`'s `[shepherds]`, by herd.
+    shepherds: Arc<BTreeMap<String, String>>,
     /// `config.toml`'s `[shared]`: those of the herds defined here that this machine publishes.
     shared: Arc<BTreeSet<String>>,
     /// Whether `config.toml` could be read for `follow` and `[shared]`.
@@ -184,8 +189,10 @@ impl Place {
             refused: authority.join("refused").join(prefix),
             synced: authority.join("synced").join(prefix),
             message_claims: authority.join("message-claims").join(prefix),
+            last_shepherds: authority.join("shepherds").join(prefix),
             definitions: None,
             follow: None,
+            shepherds: Arc::default(),
             shared: Arc::default(),
             follow_known: true,
             known: true,
@@ -216,12 +223,33 @@ impl Place {
         Place {
             definitions: Some(Arc::new(FileHerds::new(config))),
             follow_known: file.is_ok(),
+            shepherds: match &file {
+                Ok(file) => Arc::new(file.shepherds.clone()),
+                Err(_) => (self.kept_shepherds()).map_or(self.shepherds.clone(), Arc::new),
+            },
             shared: (file.as_ref())
                 .map(|file| Arc::new(file.shared.keys().cloned().collect()))
                 .unwrap_or_default(),
             follow: file.ok().and_then(|file| file.follow).map(Arc::new),
             ..self
         }
+    }
+
+    /// `[shepherds]` as [`Place::keep_shepherds`] last kept it.
+    fn kept_shepherds(&self) -> Option<BTreeMap<String, String>> {
+        serde_json::from_str(&fs::read_to_string(&self.last_shepherds).ok()?).ok()
+    }
+
+    /// Keeps `[shepherds]` as `config.toml` has it now, so that while the file
+    /// can't be read each followed herd stays with the shepherd it had.
+    fn keep_shepherds(&self) -> Result<()> {
+        if !self.follow_known || self.kept_shepherds().as_ref() == Some(&*self.shepherds) {
+            return Ok(());
+        }
+        write_replacing(
+            &self.last_shepherds,
+            &serde_json::to_string(&*self.shepherds)?,
+        )
     }
 
     /// This place with every herd defined here private, as on another authority.
@@ -398,11 +426,63 @@ impl Place {
             .map_or(vec![], |saved| saved.into_keys().collect())
     }
 
+    /// The shepherd over each followed herd, as last synced.
+    pub fn shepherds(&self) -> BTreeMap<String, String> {
+        let saved = self.saved().unwrap_or_default().into_iter();
+        let defined = saved.filter(|(_, synced)| !synced.removed());
+        defined
+            .map(|(herd, synced)| {
+                let shepherd = self.shepherd_over(&herd, &synced.state["herd"]["definition"]);
+                (herd, shepherd)
+            })
+            .collect()
+    }
+
+    /// The shepherd over followed `herd`, whose herd file is `definition`:
+    /// `[shepherds]`'s here, else the file's own, else the default (D508).
+    pub fn shepherd_over(&self, herd: &str, definition: &Value) -> String {
+        let named = self.shepherds.get(herd);
+        if let Some(named) = named.and_then(|name| crate::context::named_shepherd(name).ok()) {
+            return named;
+        }
+        shepherd_in_file(definition)
+    }
+
+    /// The `[shepherds]` herds that this machine doesn't follow, whose
+    /// entries do nothing. `listed` are the authority's herds, `None` while
+    /// it can't be asked: then one it may have counts as followed.
+    pub fn unfollowed_shepherds(&self, listed: Option<&[String]>) -> Vec<String> {
+        let on_authority = |herd: &String| listed.is_none_or(|listed| listed.contains(herd));
+        let herds = self.shepherds.keys();
+        // One not synced yet is followed from the next sync on.
+        let unfollowed = herds.filter(|herd| !(self.takes(herd) && on_authority(herd)));
+        unfollowed.cloned().collect()
+    }
+
     /// The followed herd with a member `name`, as last synced.
     pub fn herd_of(&self, name: &str) -> Result<Option<String>> {
         let has = |synced: &Synced| !synced.state["ledger"][name].is_null();
         let mut saved = self.saved()?.into_iter();
         Ok(saved.find(|(_, synced)| has(synced)).map(|(herd, _)| herd))
+    }
+
+    /// Followed `herd`'s state, as last synced.
+    pub fn state(&self, herd: &str) -> Option<Value> {
+        self.load(herd).map(|synced| synced.state)
+    }
+
+    /// Followed `herd`'s file, as last synced.
+    pub fn definition(&self, herd: &str) -> Option<String> {
+        let state = self.state(herd)?;
+        state["herd"]["definition"].as_str().map(str::to_string)
+    }
+
+    /// The device that publishes `herd`, as last synced, or the host of the
+    /// authority at `url` for one its own `serve` publishes.
+    pub fn publisher(&self, herd: &str, url: &str) -> String {
+        let synced = self.load(herd);
+        let device = synced.as_ref().and_then(Synced::publishing_device);
+        device.unwrap_or_else(|| url_host(url)).to_string()
     }
 
     /// Whether followed herd `herd` has a member `name`, as last synced.
@@ -817,6 +897,36 @@ impl JoinedAuthority {
         }
     }
 
+    /// Syncs, or reads the herds as last synced while that fails; fails itself
+    /// only when there are none saved to read.
+    pub fn sync_or_saved(&mut self) -> Result<Freshness> {
+        let failed = match self.sync() {
+            Ok(warning) => {
+                return Ok(Freshness {
+                    stale_since: None,
+                    warning,
+                    failed: false,
+                });
+            }
+            Err(e) => e,
+        };
+        let since = match self.read_saved() {
+            Ok(Some(since)) => since,
+            Ok(None) => return Err(failed),
+            Err(unsaved) => bail!("{failed:#}\nread the herds last synced: {unsaved:#}"),
+        };
+        let hidden = failed.downcast_ref::<TokenHidden>();
+        Ok(Freshness {
+            // A sandboxed member reads no newer copy, so that is no failure.
+            failed: hidden.is_none(),
+            warning: Some(match hidden {
+                Some(hidden) => last_synced(hidden, &since),
+                None => format!("{failed:#}"),
+            }),
+            stale_since: Some(since),
+        })
+    }
+
     /// Reads every herd's fold as last saved, for when the authority can't
     /// be reached; returns when they were synced, `None` when they never were.
     /// Writes nothing, since a sandbox may keep this process from it.
@@ -886,6 +996,41 @@ impl JoinedAuthority {
         self.gates = folded.gates;
         Ok(())
     }
+}
+
+/// The log of an authority that can't even be looked up, whose every read says why.
+pub struct Unreached(pub String);
+
+impl HerdLog for Unreached {
+    fn append(&self, _: &str, _: &str, _: Value) -> Result<Appended, LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+
+    fn read_after(&self, _: &str, _: u64) -> Result<Vec<Event>, LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+
+    fn snapshot(&self, _: &str) -> Result<Snapshot, LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+
+    fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+}
+
+/// How current the herds [`JoinedAuthority::sync_or_saved`] read are.
+pub struct Freshness {
+    /// When they were last synced, while the authority can't be reached.
+    pub stale_since: Option<String>,
+    /// A line for the reader.
+    pub warning: Option<String>,
+    /// Whether the authority couldn't be reached.
+    pub failed: bool,
 }
 
 /// What a reader is told of herds shown as last synced at `synced`, not as they are now.
@@ -1146,6 +1291,16 @@ pub fn url_host(url: &str) -> &str {
         .rsplit_once(':')
         .map_or(host_port, |(host, _)| host);
     host.trim_start_matches('[').trim_end_matches(']')
+}
+
+/// The shepherd that the herd file `definition` names, else the default:
+/// the one by which the machine publishing the herd knows it.
+pub fn shepherd_in_file(definition: &Value) -> String {
+    let file = definition
+        .as_str()
+        .and_then(|text| toml::from_str(text).ok());
+    let key = file.and_then(|table| crate::herd::shepherd_in(&table));
+    crate::context::shepherd_named(key.flatten().as_deref())
 }
 
 /// Writes `text` to `path` through a `.new` file of its own beside it, so a
@@ -1777,54 +1932,78 @@ impl Herdr for PaneStates<'_> {
     }
 }
 
-/// Syncs with the authority, then shows its herds. The last refused write,
-/// and each outbox write held by a refusal, are shown either way, since a
-/// cap that refused it may refuse the sync too.
+/// [`read_status`], printed.
+#[cfg(test)]
 pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format) -> Result<Output> {
-    let mut out = match authority.sync() {
-        Ok(warning) => {
-            let out = herds_status(authority, options, format, authority.away())?;
-            let warning = warning.map(|w| w + "\n").unwrap_or_default();
-            Output {
-                stderr: warning + &out.stderr,
-                ..out
-            }
+    read_status(authority, options, format)?.output(authority, format)
+}
+
+/// What a joined `status` shows, before it is printed.
+pub struct ReadStatus {
+    /// `None` when no herd was ever synced.
+    pub shown: Option<Shown>,
+    pub stderr: String,
+    pub code: i32,
+    refused: Option<Refused>,
+}
+
+impl ReadStatus {
+    pub fn output(mut self, authority: &JoinedAuthority, format: Format) -> Result<Output> {
+        if let (Format::Json, Some(shown)) = (format, &mut self.shown) {
+            name_hosts(&mut shown.view, &authority.ledger);
         }
-        Err(e) => {
-            let hidden = e.downcast_ref::<TokenHidden>();
-            let mut failed = format!("{e:#}\n");
-            match authority.read_saved() {
-                Ok(Some(since)) => {
-                    if let Some(hidden) = hidden {
-                        failed = last_synced(hidden, &since) + "\n";
-                    }
-                    let away = authority.away().stale(since);
-                    let out = herds_status(authority, options, format, away)?;
-                    Output {
-                        stderr: failed + &out.stderr,
-                        // A sandboxed member reads no newer copy, so that is no failure.
-                        code: i32::from(hidden.is_none()),
-                        ..out
-                    }
-                }
-                Ok(None) => Output {
-                    stdout: String::new(),
-                    stderr: failed,
-                    code: 1,
-                },
-                Err(unsaved) => Output {
-                    stdout: String::new(),
-                    stderr: format!("{failed}read the herds last synced: {unsaved:#}\n"),
-                    code: 1,
-                },
-            }
+        let mut stdout = match self.shown {
+            Some(shown) => shown.output(format, None)?.stdout,
+            None => String::new(),
+        };
+        if format == Format::Json {
+            stdout = with_refused(&stdout, self.refused.as_ref())?;
         }
-    };
-    let refused = authority.place.load_refused();
-    if format == Format::Json {
-        out.stdout = with_refused(&out.stdout, refused.as_ref())?;
+        Ok(Output {
+            stdout,
+            stderr: self.stderr,
+            code: self.code,
+        })
     }
-    if let Some(refused) = refused {
+}
+
+/// Syncs with the authority, then reads its herds, or the last synced while it
+/// can't be reached, marked stale; that exits 1 when it leaves any herd stale.
+/// The last refused write, and each outbox write held by a refusal, are told
+/// either way, since a cap that refused it may refuse the sync too.
+pub fn read_status(
+    authority: &mut JoinedAuthority,
+    options: Options,
+    format: Format,
+) -> Result<ReadStatus> {
+    let mut out = match authority.sync_or_saved() {
+        Ok(fresh) => {
+            let mut away = authority.away();
+            if let Some(since) = fresh.stale_since {
+                away = away.stale(since);
+            }
+            let shown = herds_status(authority, options, format, away)?;
+            let mut stderr = fresh.warning.map(|w| w + "\n").unwrap_or_default();
+            if let Some(problem) = &shown.problem {
+                stderr.push_str(problem);
+                stderr.push('\n');
+            }
+            ReadStatus {
+                code: shown.code.max(i32::from(fresh.failed)),
+                shown: Some(shown),
+                stderr,
+                refused: None,
+            }
+        }
+        Err(e) => ReadStatus {
+            shown: None,
+            stderr: format!("{e:#}\n"),
+            code: 1,
+            refused: None,
+        },
+    };
+    out.refused = authority.place.load_refused();
+    if let Some(refused) = &out.refused {
         out.stderr.push_str(&refused.line());
     }
     for held in Outbox::following(authority.place.clone(), &authority.state).held() {
@@ -1855,7 +2034,7 @@ fn herds_status(
     options: Options,
     format: Format,
     away: HerdsAway,
-) -> Result<Output> {
+) -> Result<Shown> {
     let pauses = crate::pause::Pauses {
         store: authority.paused(),
         herds: authority.herds(),
@@ -1865,13 +2044,14 @@ fn herds_status(
         now: SystemTime::now(),
     };
     let ledger = authority.shown_ledger();
-    let mut out = crate::status::status(
+    let mut shown = crate::status::shown(
         &PaneStates::of(&ledger),
         &ledger,
         &pauses,
         None,
         options,
         format,
+        None,
         Some(&subagents),
         &OwnLeadWatches {
             authority,
@@ -1879,39 +2059,33 @@ fn herds_status(
         },
         &away,
         Some(&crate::shepherds::Shepherds {
-            herds: authority.herds(),
+            herds: None,
+            followed: &authority.place.shepherds(),
             checks: None,
         }),
     )?;
-    if format == Format::Json {
-        out.stdout = with_hosts(&out.stdout, &authority.ledger)?;
-    }
-    Ok(out)
+    let view = &mut shown.view;
+    let members = view.herds.iter_mut().flat_map(|h| &mut h.members);
+    let members = members.chain(&mut view.ungrouped);
+    let members = members.chain(view.retired.iter_mut().flatten());
+    members.for_each(|member| member.followed = true);
+    Ok(shown)
 }
 
-/// `status`'s JSON with `host` on each member whose record in `ledger` names
-/// one, this machine's own included, which [`JoinedAuthority::shown_ledger`]
+/// Gives each followed member of `view` the `host` its record in `ledger`
+/// names, this machine's own included, which [`JoinedAuthority::shown_ledger`]
 /// leaves out so their states show.
-fn with_hosts(stdout: &str, ledger: &FoldLedger) -> Result<String> {
-    let mut shown: Value = serde_json::from_str(stdout)?;
-    let name_hosts = |members: &mut Value| {
-        for member in members.as_array_mut().into_iter().flatten() {
-            let record = member["name"].as_str().and_then(|n| ledger.entries.get(n));
-            if let Some(host) = record.and_then(|record| record.host.as_deref()) {
-                member["host"] = json!(host);
-            }
-        }
-    };
-    let herds = shown.get_mut("herds").and_then(Value::as_array_mut);
-    for herd in herds.into_iter().flatten() {
-        name_hosts(&mut herd["members"]);
-    }
-    for group in ["ungrouped", "retired"] {
-        if let Some(members) = shown.get_mut(group) {
-            name_hosts(members);
+fn name_hosts(view: &mut crate::herd_view::View, ledger: &FoldLedger) {
+    let members = view.herds.iter_mut().flat_map(|h| &mut h.members);
+    let members = members.chain(&mut view.ungrouped);
+    for member in members.chain(view.retired.iter_mut().flatten()) {
+        let record = ledger.entries.get(&member.name);
+        if let Some(host) = record.and_then(|record| record.host.as_ref())
+            && member.followed
+        {
+            member.host = Some(host.clone());
         }
     }
-    Ok(serde_json::to_string_pretty(&shown)? + "\n")
 }
 
 /// The watches of this machine's own leads. Their locks are host-local
@@ -1937,13 +2111,110 @@ pub type Follows = dyn Fn(&str, u64) -> Box<dyn Follow> + Send + Sync;
 #[must_use = "what woke it stays unread until mark_read"]
 pub struct Wake {
     pub lines: Vec<String>,
+    /// How many of `lines`, the last, are the phone's messages.
+    told: usize,
     read: BTreeMap<String, u64>,
     cursors: WatchCursors,
     no_starts: Option<NoStarts>,
     messages: Option<Printed>,
+    /// Its scope, and each herd's state as the watch last had it.
+    scope: Box<(Scope, BTreeMap<String, Value>)>,
+}
+
+/// Which followed herds are a watch's, by its shepherd's and `config.toml` as last read.
+struct Scope {
+    place: Place,
+    config: Option<PathBuf>,
+    shepherd: Option<String>,
+    /// The herds it was narrowed to, unless empty.
+    named: Vec<String>,
+    herds: BTreeSet<String>,
+    /// What was last said of `config.toml` or the copy of its `[shepherds]`.
+    told: Option<String>,
+}
+
+impl Scope {
+    /// Its herds among those folded to `folds`.
+    fn among(&self, folds: &BTreeMap<String, Value>) -> BTreeSet<String> {
+        let its = |herd: &String, state: &Value| {
+            let over = || self.place.shepherd_over(herd, &state["herd"]["definition"]);
+            (self.named.is_empty() || self.named.contains(herd))
+                && self.place.follows(herd)
+                && self.shepherd.as_ref().is_none_or(|name| over() == *name)
+        };
+        let its = folds.iter().filter(|(herd, state)| its(herd, state));
+        its.map(|(herd, _)| herd.clone()).collect()
+    }
+
+    /// Whether its herds changed since they were last told, once `config.toml` is read again.
+    fn moved(&mut self, folds: &BTreeMap<String, Value>) -> bool {
+        self.read_config();
+        self.among(folds) != self.herds
+    }
+
+    /// While `config.toml` can't be read, each herd keeps the shepherd it had.
+    fn read_config(&mut self) {
+        let Some(config) = &self.config else {
+            return;
+        };
+        self.place = self.place.clone().configured(config);
+        let problem = match self.place.follow_known {
+            true => (self.place.keep_shepherds().err()).map(|e| {
+                format!(
+                    "warning: {e:#}; until this can be kept, a watch started while config.toml \
+                     is broken may read a herd [shepherds] gives another shepherd"
+                )
+            }),
+            false => Some(
+                "warning: config.toml can't be read, so each followed herd stays with the \
+                 shepherd it last had; `loopherd doctor` says what is wrong"
+                    .into(),
+            ),
+        };
+        crate::watch::warn_once(&mut self.told, problem, &mut |why| {
+            eprintln!("loopherd watch: {why}")
+        });
+    }
 }
 
 impl Wake {
+    /// Whether a herd was given to or taken from its watch since it woke, so
+    /// that another watch may tell of it too. Then it is to be dropped unread.
+    pub fn moved(&mut self) -> bool {
+        let (scope, folds) = &mut *self.scope;
+        scope.moved(folds)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        lines: Vec<String>,
+        told: Vec<String>,
+        read: BTreeMap<String, u64>,
+        cursors: WatchCursors,
+        no_starts: Option<NoStarts>,
+        messages: Option<Printed>,
+        mut scope: Scope,
+        folds: BTreeMap<String, Value>,
+    ) -> Box<Wake> {
+        scope.herds = scope.among(&folds);
+        Box::new(Wake {
+            told: told.len(),
+            lines: shepherd_mail::wake(lines, told),
+            read,
+            cursors,
+            no_starts,
+            messages,
+            scope: Box::new((scope, folds)),
+        })
+    }
+
+    /// Takes its lines out: the herds', then the phone's messages, which print last.
+    pub fn take_lines(&mut self) -> (Vec<String>, Vec<String>) {
+        let mut lines = std::mem::take(&mut self.lines);
+        let messages = lines.split_off(lines.len() - self.told);
+        (lines, messages)
+    }
+
     /// Moves the watcher's own cursor past what woke it, the desktop's
     /// untouched, and marks the overdue handoffs it named asked.
     pub fn mark_read(&self, warn: &mut dyn FnMut(&str)) -> Result<()> {
@@ -1965,6 +2236,37 @@ pub struct Watcher<'a> {
     pub here: Option<&'a str>,
     /// The host in the authority's URL, where a record naming no host runs in a herd `serve` publishes.
     pub herd_host: &'a str,
+    /// The shepherd whose herds alone it reads (D336); `None` reads each
+    /// herd it is given, as a lead's does.
+    pub shepherd: Option<&'a str>,
+    /// loopherd's config dir, whose `config.toml` is read again as the watch
+    /// waits, since it may move a herd to another shepherd.
+    pub config: Option<&'a Path>,
+    /// Kept telling whether a herd it reads still has work, as [`has_work`] tells.
+    pub open: Option<&'a AtomicBool>,
+}
+
+/// How a joined watch ended.
+pub enum Ended {
+    Woke(Box<Wake>),
+    TimedOut,
+    /// Which herds are its shepherd's changed, so its caller starts it anew.
+    Rescoped,
+}
+
+/// Whether a herd folded to `state` holds off `all drained`, as one of this
+/// machine's own does: it has a member, and isn't paused with no worker left.
+pub fn has_work(state: &Value) -> bool {
+    let records = state["ledger"]
+        .as_object()
+        .into_iter()
+        .flat_map(|l| l.values());
+    let members: Vec<AgentRecord> = records
+        .filter_map(|record| serde_json::from_value(record.clone()).ok())
+        .filter(|record: &AgentRecord| !record.retired)
+        .collect();
+    let worker = |m: &AgentRecord| !m.is_lead() && !m.slotless();
+    !members.is_empty() && (state["paused"].is_null() || members.iter().any(worker))
 }
 
 /// The overdue handoffs of this machine's own leads, asked whenever the watch has nothing else.
@@ -1973,15 +2275,16 @@ pub type OwnRestarts<'a> = dyn FnMut() -> Option<NoStarts> + 'a;
 /// Claims the messages an owner's phone sent this machine's shepherd (D409), asked as `OwnRestarts` is.
 pub type ClaimMessages<'a> = dyn FnMut() -> Option<Claimed> + 'a;
 
-/// How often a watch with `OwnRestarts` or `ClaimMessages` stops waiting on the log to ask them.
-const RESTART_POLL: Duration = Duration::from_secs(2);
+/// How often a watch stops waiting on the log to ask `OwnRestarts` and
+/// `ClaimMessages`, save what it read, and see which herds are its own.
+const IDLE_POLL: Duration = Duration::from_secs(2);
 
 /// Follows `herds`, every herd on the authority when empty, from the
 /// watcher's cursor, until a member's report, stop, block or gone,
 /// a pane herdr shows blocked or gone, or a finished request wakes it, or
-/// `timeout` passes (`None`). A herd it watches for the first time starts
+/// `timeout` passes, or its shepherd's herds change. A herd it watches for the first time starts
 /// from now, or for a lead from this machine's shepherd's cursor. A watch
-/// that ends with nothing to print moves the cursor past what it read.
+/// with nothing to print moves the cursor past what it read.
 pub fn watch(
     authority: &mut JoinedAuthority,
     follows: Arc<Follows>,
@@ -1990,7 +2293,7 @@ pub fn watch(
     watcher: &Watcher,
     mut restarts: Option<&mut OwnRestarts>,
     mut claims: Option<&mut ClaimMessages>,
-) -> Result<Option<Wake>> {
+) -> Result<Ended> {
     if let Some(warning) = authority.sync()? {
         eprintln!("loopherd watch: {warning}");
     }
@@ -2011,11 +2314,32 @@ pub fn watch(
     let cursors = authority.place().watch_cursors(watcher.lead);
     let shepherds_cursors = authority.place().watch_cursors(None);
     let log = authority.log()?;
-    let heads: BTreeMap<String, u64> = authority
-        .states()
-        .iter()
-        .filter(|(herd, _)| herds.is_empty() || herds.contains(herd))
-        .map(|(herd, synced)| (herd.clone(), synced.cursor))
+    // Each herd's state as of the last event read, by which its shepherd and work are told.
+    let mut folds: BTreeMap<String, Value> = (authority.states().iter())
+        .map(|(herd, synced)| (herd.clone(), synced.state.clone()))
+        .collect();
+    let mut scope = Scope {
+        place: authority.place().clone(),
+        config: watcher.config.map(Path::to_path_buf),
+        shepherd: watcher.shepherd.map(str::to_string),
+        named: herds.to_vec(),
+        herds: BTreeSet::new(),
+        told: None,
+    };
+    scope.read_config();
+    scope.herds = scope.among(&folds);
+    let its_herds = scope.herds.clone();
+    let tell_open = |folds: &BTreeMap<String, Value>| {
+        if let Some(open) = watcher.open {
+            open.store(
+                its_herds.iter().any(|herd| has_work(&folds[herd])),
+                Ordering::Relaxed,
+            );
+        }
+    };
+    tell_open(&folds);
+    let heads: BTreeMap<String, u64> = (its_herds.iter())
+        .map(|herd| (herd.clone(), authority.states()[herd].cursor))
         .collect();
     let (send, received) = mpsc::channel();
     let start = |herd: &str, cursor: u64| {
@@ -2049,6 +2373,8 @@ pub fn watch(
     let mut no_starts: Option<NoStarts> = None;
     let mut told = vec![];
     let mut messages: Option<Printed> = None;
+    let mut saved = read.clone();
+    let mut checked = Instant::now();
     loop {
         if let Some(claimed) = claims.as_mut().and_then(|claim| claim()) {
             told.extend(claimed.lines);
@@ -2062,48 +2388,56 @@ pub fn watch(
         }
         let woken = !lines.is_empty() || !told.is_empty();
         if woken && caught_up.len() == heads.len() {
-            return Ok(Some(Wake {
-                lines: shepherd_mail::wake(lines, told),
-                read,
-                cursors,
-                no_starts,
-                messages,
-            }));
+            // Its new shepherd's watch may have read the herd already, and what
+            // else woke this one is still unread when it starts anew.
+            if scope.moved(&folds) {
+                return Ok(Ended::Rescoped);
+            }
+            return Ok(Ended::Woke(Wake::of(
+                lines, told, read, cursors, no_starts, messages, scope, folds,
+            )));
+        }
+        // By the clock, as a busy herd may never fall silent.
+        if !woken && checked.elapsed() >= IDLE_POLL {
+            checked = Instant::now();
+            if saved != read {
+                cursors.save_all(&read)?;
+                saved = read.clone();
+            }
+            if scope.moved(&folds) {
+                return Ok(Ended::Rescoped);
+            }
         }
         let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let wait = match (left, restarts.is_some() || claims.is_some()) {
-            (Some(left), true) => Some(left.min(RESTART_POLL)),
-            (None, true) => Some(RESTART_POLL),
-            (left, false) => left,
-        };
-        let next = match wait {
-            Some(wait) => received.recv_timeout(wait),
-            None => received.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        let (herd, next) = match next {
+        let wait = left.map_or(IDLE_POLL, |left| left.min(IDLE_POLL));
+        let (herd, next) = match received.recv_timeout(wait) {
             Ok(next) => next,
             Err(RecvTimeoutError::Timeout) if deadline.is_none_or(|d| Instant::now() < d) => {
                 continue;
             }
             Err(_) if !woken => {
                 cursors.save_all(&read)?;
-                return Ok(None);
+                return Ok(Ended::TimedOut);
             }
             Err(_) => {
-                return Ok(Some(Wake {
-                    lines: shepherd_mail::wake(lines, told),
-                    read,
-                    cursors,
-                    no_starts,
-                    messages,
-                }));
+                if scope.moved(&folds) {
+                    return Ok(Ended::Rescoped);
+                }
+                return Ok(Ended::Woke(Wake::of(
+                    lines, told, read, cursors, no_starts, messages, scope, folds,
+                )));
             }
         };
         match next {
             Ok(Followed::Event(event)) => {
                 // The ledger read above already holds every change up to the head.
-                if event.seq > heads[&herd] {
+                let new = event.seq > heads[&herd];
+                if new {
                     leads.apply(&herd, &event.body);
+                    if let Some(state) = folds.get_mut(&herd) {
+                        herd_state::fold(state, &event);
+                    }
+                    tell_open(&folds);
                 }
                 if event.body["kind"] == "ledger.member_set"
                     && let Ok(record) = serde_json::from_value(event.body["record"].clone())
@@ -2141,6 +2475,16 @@ pub fn watch(
                     lines.extend(woken);
                 }
                 read.insert(herd, event.seq);
+                // Its new shepherd's watch reads what follows, from this one's cursor.
+                if new && scope.among(&folds) != scope.herds {
+                    if lines.is_empty() && told.is_empty() {
+                        cursors.save_all(&read)?;
+                        return Ok(Ended::Rescoped);
+                    }
+                    return Ok(Ended::Woke(Wake::of(
+                        lines, told, read, cursors, no_starts, messages, scope, folds,
+                    )));
+                }
             }
             Ok(Followed::CaughtUp(_)) => {
                 caught_up.insert(herd);
@@ -2150,6 +2494,8 @@ pub fn watch(
                 if let Some(warning) = authority.sync()? {
                     eprintln!("loopherd watch: {warning}");
                 }
+                folds.insert(herd.clone(), snapshot.state.clone());
+                tell_open(&folds);
                 let passed = read[&herd].min(snapshot.cursor.saturating_sub(1));
                 lines.extend(missing_lines(
                     authority,
@@ -2389,7 +2735,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::herd_log::{Appended, InProcessLog};
+    use crate::herd_log::InProcessLog;
     use crate::herd_state;
     use crate::report::{Body, Entry, Filter, Kind};
 
@@ -2913,6 +3259,26 @@ mod watch_tests {
     use crate::herd_log::{Follow, Followed, InProcessLog};
     use crate::report::Kind;
 
+    /// [`super::watch`], whose herds no test here moves between shepherds.
+    fn watch(
+        authority: &mut JoinedAuthority,
+        follows: Arc<Follows>,
+        herds: &[String],
+        timeout: Option<Duration>,
+        watcher: &Watcher,
+        restarts: Option<&mut OwnRestarts>,
+        claims: Option<&mut ClaimMessages>,
+    ) -> Result<Option<Wake>> {
+        let ended = super::watch(
+            authority, follows, herds, timeout, watcher, restarts, claims,
+        )?;
+        Ok(match ended {
+            Ended::Woke(wake) => Some(*wake),
+            Ended::TimedOut => None,
+            Ended::Rescoped => panic!("its herds changed"),
+        })
+    }
+
     const PIN: [u8; 32] = [0xcd; 32];
     const QUIET: Duration = Duration::from_millis(100);
 
@@ -3405,6 +3771,9 @@ mod watch_tests {
         lead: None,
         here: Some("laptop"),
         herd_host: "desktop",
+        shepherd: None,
+        config: None,
+        open: None,
     };
 
     #[test]
@@ -3502,6 +3871,9 @@ mod watch_tests {
             lead: None,
             here: Some("phone"),
             herd_host: "desktop",
+            shepherd: None,
+            config: None,
+            open: None,
         };
 
         let mut joined = desktop.joined(state.path());
@@ -3984,6 +4356,236 @@ mod watch_tests {
             changing.join().unwrap();
 
             assert_eq!(wake.unwrap().unwrap().lines[0], expected);
+        }
+    }
+
+    fn defined(shepherd: &str) -> Value {
+        let file = format!("repo = \"/r\"\n{shepherd}");
+        json!({"kind": "herd.defined", "definition": file, "prompts": {}})
+    }
+
+    #[test]
+    fn a_shepherds_watch_reads_only_its_herds_and_stops_as_one_moves_to_another() {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        desktop.append("beta", defined("shepherd = \"ann\"\n"));
+        let state = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        let toml = config.path().join("config.toml");
+        fs::write(&toml, "").unwrap();
+        let ended = |shepherd: &str, herds: &[String]| {
+            let watcher = Watcher {
+                shepherd: Some(shepherd),
+                config: Some(config.path()),
+                ..ON_THE_LAPTOP
+            };
+            let mut joined = desktop.joined(state.path()).configured(config.path());
+            let timeout = Some(Duration::from_millis(500));
+            let follows = desktop.follows();
+            super::watch(&mut joined, follows, herds, timeout, &watcher, None, None).unwrap()
+        };
+        let lines = |ended| match ended {
+            Ended::Woke(wake) => {
+                wake.mark_read(&mut |_| {}).unwrap();
+                wake.lines
+            }
+            Ended::TimedOut => vec![],
+            Ended::Rescoped => vec!["rescoped".into()],
+        };
+        for shepherd in ["shepherd", "shepherd-ann"] {
+            assert!(lines(ended(shepherd, &[])).is_empty());
+        }
+
+        desktop.pane("alpha", "a-1", "blocked");
+        desktop.pane("beta", "b-1", "blocked");
+        assert_eq!(lines(ended("shepherd", &[])), ["a-1 blocked (herd alpha)"]);
+        assert_eq!(
+            lines(ended("shepherd-ann", &[])),
+            ["b-1 blocked (herd beta)"]
+        );
+
+        // `config.toml` wins over the herd's file.
+        fs::write(&toml, "[shepherds]\nalpha = \"ann\"\nbeta = \"shepherd\"\n").unwrap();
+        desktop.pane("alpha", "a-1", "gone");
+        assert!(lines(ended("shepherd", &[])).is_empty());
+        assert_eq!(lines(ended("shepherd-ann", &[])), ["a-1 gone (herd alpha)"]);
+
+        // The herd's own file moves it while its shepherd watches.
+        fs::write(&toml, "").unwrap();
+        let mut moving = desktop.joined(state.path()).configured(config.path());
+        let watcher = Watcher {
+            shepherd: Some("shepherd"),
+            config: Some(config.path()),
+            ..ON_THE_LAPTOP
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(500));
+                desktop.append("alpha", defined("shepherd = \"ann\"\n"));
+                desktop.pane("alpha", "a-2", "blocked");
+            });
+            let timeout = Some(Duration::from_secs(20));
+            let follows = desktop.follows();
+            let ended = super::watch(&mut moving, follows, &[], timeout, &watcher, None, None);
+            assert_eq!(lines(ended.unwrap()), ["rescoped"]);
+        });
+        assert!(lines(ended("shepherd", &[])).is_empty());
+        assert_eq!(
+            lines(ended("shepherd-ann", &[])),
+            ["a-2 blocked (herd alpha)"]
+        );
+    }
+
+    #[test]
+    fn a_watch_stops_as_config_toml_gives_its_herd_another_shepherd() {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        let state = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        fs::write(config.path().join("config.toml"), "").unwrap();
+        let mut joined = desktop.joined(state.path()).configured(config.path());
+        let watcher = Watcher {
+            shepherd: Some("shepherd"),
+            config: Some(config.path()),
+            ..ON_THE_LAPTOP
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(500));
+                let split = "[shepherds]\nalpha = \"ann\"\n";
+                fs::write(config.path().join("config.toml"), split).unwrap();
+            });
+            let timeout = Some(Duration::from_secs(20));
+            let follows = desktop.follows();
+            let ended = super::watch(&mut joined, follows, &[], timeout, &watcher, None, None);
+            assert!(matches!(ended.unwrap(), Ended::Rescoped));
+        });
+    }
+
+    #[test]
+    fn a_shepherds_entry_for_a_herd_not_synced_yet_does_something() {
+        let state = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        fs::create_dir(config.path().join("herds")).unwrap();
+        fs::write(config.path().join("herds/mine.toml"), "repo = \"/r\"\n").unwrap();
+        let toml = "[shepherds]\nbeta = \"ann\"\nmine = \"ann\"\nnever = \"ann\"\n";
+        fs::write(config.path().join("config.toml"), toml).unwrap();
+        let place = Place::of(state.path(), config.path(), Some(&[7; 32]));
+
+        let listed = ["beta".to_string()];
+        assert_eq!(place.unfollowed_shepherds(Some(&listed)), ["mine", "never"]);
+        assert_eq!(place.unfollowed_shepherds(None), ["mine"]);
+    }
+
+    /// Runs `during` as the watch begins to follow a herd, its scope already told.
+    fn as_it_follows(desktop: &Desktop, during: impl Fn() + Send + Sync + 'static) -> Arc<Follows> {
+        let follows = desktop.follows();
+        Arc::new(move |herd: &str, cursor: u64| {
+            during();
+            follows(herd, cursor)
+        })
+    }
+
+    #[test]
+    fn a_watch_about_to_wake_leaves_a_herd_just_moved_to_its_new_shepherd() {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        let state = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        let toml = config.path().join("config.toml");
+        fs::write(&toml, "").unwrap();
+        let watched = |shepherd: &str, follows: Arc<Follows>| {
+            let watcher = Watcher {
+                shepherd: Some(shepherd),
+                config: Some(config.path()),
+                ..ON_THE_LAPTOP
+            };
+            let mut joined = desktop.joined(state.path()).configured(config.path());
+            let timeout = Some(Duration::from_millis(500));
+            super::watch(&mut joined, follows, &[], timeout, &watcher, None, None).unwrap()
+        };
+        for shepherd in ["shepherd", "shepherd-ann"] {
+            assert!(matches!(
+                watched(shepherd, desktop.follows()),
+                Ended::TimedOut
+            ));
+        }
+        desktop.pane("alpha", "a-1", "blocked");
+
+        let split = toml.clone();
+        let moving = as_it_follows(&desktop, move || {
+            fs::write(&split, "[shepherds]\nalpha = \"ann\"\n").unwrap();
+        });
+        assert!(matches!(watched("shepherd", moving), Ended::Rescoped));
+
+        let Ended::Woke(mut wake) = watched("shepherd-ann", desktop.follows()) else {
+            panic!("the event is lost");
+        };
+        assert_eq!(wake.lines, ["a-1 blocked (herd alpha)"]);
+        // Moved again before it is printed.
+        assert!(!wake.moved());
+        fs::write(&toml, "").unwrap();
+        assert!(wake.moved());
+    }
+
+    #[test]
+    fn a_followed_herd_stays_with_its_shepherd_while_config_toml_cant_be_read() {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        let state = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        let toml = config.path().join("config.toml");
+        let split = "[shepherds]\nalpha = \"ann\"\n";
+        fs::write(&toml, split).unwrap();
+        let watched = |shepherd: &str, follows: Arc<Follows>, millis: u64| {
+            let watcher = Watcher {
+                shepherd: Some(shepherd),
+                config: Some(config.path()),
+                ..ON_THE_LAPTOP
+            };
+            let mut joined = desktop.joined(state.path()).configured(config.path());
+            let timeout = Some(Duration::from_millis(millis));
+            super::watch(&mut joined, follows, &[], timeout, &watcher, None, None).unwrap()
+        };
+
+        // Broken as ann's runs, past its next look at the file.
+        let broken = toml.clone();
+        let breaking = as_it_follows(&desktop, move || {
+            fs::write(&broken, format!("{split}[max\n")).unwrap();
+        });
+        assert!(matches!(
+            watched("shepherd-ann", breaking, 2500),
+            Ended::TimedOut
+        ));
+
+        // Then armed anew, both with it broken.
+        desktop.pane("alpha", "a-1", "blocked");
+        assert!(matches!(
+            watched("shepherd", desktop.follows(), 300),
+            Ended::TimedOut
+        ));
+        let Ended::Woke(wake) = watched("shepherd-ann", desktop.follows(), 300) else {
+            panic!("nobody read it");
+        };
+        assert_eq!(wake.lines, ["a-1 blocked (herd alpha)"]);
+    }
+
+    #[test]
+    fn a_herd_has_work_until_paused_with_no_worker_left() {
+        let member = |record: Value| {
+            let name = record["name"].as_str().unwrap().to_string();
+            json!({name: record})
+        };
+        let lead = member(lead_record("lead-alpha", None));
+        let worker = member(worker_record("lh-1"));
+        for (ledger, paused, works) in [
+            (json!({}), Value::Null, false),
+            (lead.clone(), Value::Null, true),
+            (lead, json!({"at": "2026-12-19T10:00:00Z"}), false),
+            (worker, json!({"at": "2026-12-19T10:00:00Z"}), true),
+        ] {
+            let state = json!({"ledger": ledger, "paused": paused});
+            assert_eq!(has_work(&state), works, "{state}");
         }
     }
 
