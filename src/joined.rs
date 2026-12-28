@@ -2195,9 +2195,9 @@ impl Wake {
         messages: Option<Printed>,
         mut scope: Scope,
         folds: BTreeMap<String, Value>,
-    ) -> Wake {
+    ) -> Box<Wake> {
         scope.herds = scope.among(&folds);
-        Wake {
+        Box::new(Wake {
             told: told.len(),
             lines: shepherd_mail::wake(lines, told),
             read,
@@ -2205,7 +2205,7 @@ impl Wake {
             no_starts,
             messages,
             scope: Box::new((scope, folds)),
-        }
+        })
     }
 
     /// Takes its lines out: the herds', then the phone's messages, which print last.
@@ -2248,7 +2248,7 @@ pub struct Watcher<'a> {
 
 /// How a joined watch ended.
 pub enum Ended {
-    Woke(Wake),
+    Woke(Box<Wake>),
     TimedOut,
     /// Which herds are its shepherd's changed, so its caller starts it anew.
     Rescoped,
@@ -3273,7 +3273,7 @@ mod watch_tests {
             authority, follows, herds, timeout, watcher, restarts, claims,
         )?;
         Ok(match ended {
-            Ended::Woke(wake) => Some(wake),
+            Ended::Woke(wake) => Some(*wake),
             Ended::TimedOut => None,
             Ended::Rescoped => panic!("its herds changed"),
         })

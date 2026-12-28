@@ -2783,9 +2783,10 @@ fn watch_followed(
         claims,
     )?;
     Ok(match woke {
-        joined::Ended::Woke(wake) => {
-            FollowedEnd::Woke(Box::new(FollowedWake { wake, _held: held }))
-        }
+        joined::Ended::Woke(wake) => FollowedEnd::Woke(Box::new(FollowedWake {
+            wake: *wake,
+            _held: held,
+        })),
         joined::Ended::TimedOut => FollowedEnd::TimedOut,
         joined::Ended::Rescoped => FollowedEnd::Rescoped,
     })
