@@ -6081,8 +6081,11 @@ fn run_host() -> Result<i32> {
     let _held = host_loop::take_host_lock(&paths.state)?;
     let stop = Arc::new(AtomicBool::new(false));
     stop_signal::catch(stop.clone())?;
+    let mut told = None;
     if hosted.is_some() {
-        serve::joined(config_dir)?;
+        // Said before a feed asks, as it goes by the names this grants meanwhile too.
+        let sharing = sharing_of(&paths, &serve::joined(config_dir)?);
+        told = Some(share::HostFile::write(&sharing)?);
         convert_until_done(&paths, &url, &stop)?;
         if stop.load(Ordering::SeqCst) {
             eprintln!("stopped hosting on {url}");
@@ -6110,7 +6113,10 @@ fn run_host() -> Result<i32> {
     }
     let pairing = serve::joined(config_dir)?;
     let sharing = sharing_of(&paths, &pairing);
-    let _told = share::HostFile::write(&sharing)?;
+    let _told = match told {
+        Some(told) => told.rewrite(&sharing)?,
+        None => share::HostFile::write(&sharing)?,
+    };
     while !stop.load(Ordering::SeqCst) {
         // One that can't be read publishes nothing, and says so as a loop that shares does.
         let shares_none = sharing.now().is_ok_and(|shares| shares.is_empty());
@@ -6369,18 +6375,26 @@ impl Conversion<'_> {
         let listed = herd_log::HerdLog::herds(&pairing.log)
             .map_err(|e| anyhow!(e))
             .context("ask which herds it publishes")?;
-        let ours = |herd: &str| {
-            host_loop::requests::published_by(&device, &pairing.log, &listed, herd)
+        use host_loop::requests;
+        let whose = |herd: &str| {
+            requests::whose(&device, &pairing.log, &listed, herd)
                 .map_err(|e| anyhow!(e))
                 .with_context(|| format!("ask who publishes {herd}"))
         };
         let defined = self.paths.definitions.names()?;
         let mut told = OnAuthority::default();
+        let grants = self.grants()?;
         for herd in &defined {
-            match ours(herd)? {
-                true => told.published.push(herd.clone()),
-                false => told.private.push(herd.clone()),
+            match whose(herd)? {
+                requests::Whose::Own => {
+                    told.published.push(herd.clone());
+                    continue;
+                }
+                requests::Whose::Another(_) => grants.doubt(herd)?,
+                // A host before this kept the names of private herds too.
+                requests::Whose::Nobodys => grants.leave_out(herd)?,
             }
+            told.private.push(herd.clone());
         }
         if self.others.0 != pairing.device {
             self.others = (pairing.device.clone(), BTreeSet::new());
@@ -6389,12 +6403,24 @@ impl Conversion<'_> {
             if self.others.1.contains(herd) {
                 continue;
             }
-            match ours(herd)? {
-                true => told.removed.push(herd.clone()),
-                false => drop(self.others.1.insert(herd.clone())),
+            match whose(herd)? {
+                requests::Whose::Own => told.removed.push(herd.clone()),
+                _ => drop(self.others.1.insert(herd.clone())),
             }
         }
         Ok(told)
+    }
+
+    /// The names granted in the herds published on the old form.
+    fn grants(&self) -> Result<grants::Grants> {
+        let gone = || {
+            format!(
+                "{} no longer hosts on {}",
+                config_of(self.paths).display(),
+                self.url
+            )
+        };
+        grants::Grants::of(self.paths)?.with_context(gone)
     }
 
     /// Publishes that each of `herds`, published through `pairing` before, is
@@ -6418,6 +6444,8 @@ impl Conversion<'_> {
         let defined = self.paths.definitions.names()?;
         for herd in herds.iter().filter(|herd| !defined.contains(herd)) {
             let named = herds.join(", ");
+            // A herd made under its name is private, and holds none of its names.
+            self.grants()?.leave_out(herd)?;
             mirror.publish_removed(herd, 1).with_context(|| {
                 format!("publish the removal of herds gone here ({named}), at {herd}")
             })?;

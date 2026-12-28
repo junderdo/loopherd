@@ -1583,19 +1583,40 @@ pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, L
     last_publisher_through(log, herd, u64::MAX)
 }
 
-/// Whether `writer` publishes `herd` already, on an authority that lists the
-/// herds `listed`: it lists the herd, `writer` was the last to publish it, and
-/// it wasn't removed since, as a herd made under its name then is another
+/// Whose a herd of some name is on an authority, to a writer that has one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Whose {
+    /// The writer publishes it already.
+    Own,
+    /// Another writer, the one named, does.
+    Another(String),
+    /// Nobody does, or it was removed since, as a herd made under its name
+    /// then is another.
+    Nobodys,
+}
+
+/// Whose `herd` is to `writer` on an authority that lists the herds `listed`
 /// (D508 item 14). Asks about none by name that isn't listed.
-pub fn published_by(
+pub fn whose(
     writer: &Writer,
     log: &dyn HerdLog,
     listed: &[String],
     herd: &str,
-) -> Result<bool, LogError> {
-    Ok(listed.iter().any(|name| name == herd)
-        && last_publisher(log, herd)?.as_ref() == Some(writer)
-        && !log.snapshot(herd)?.state["herd"].is_null())
+) -> Result<Whose, LogError> {
+    if !listed.iter().any(|name| name == herd) {
+        return Ok(Whose::Nobodys);
+    }
+    let Some(publisher) = last_publisher(log, herd)? else {
+        return Ok(Whose::Nobodys);
+    };
+    if log.snapshot(herd)?.state["herd"].is_null() {
+        return Ok(Whose::Nobodys);
+    }
+    Ok(match publisher {
+        publisher if publisher == *writer => Whose::Own,
+        Writer::Device(device) => Whose::Another(device),
+        Writer::Authority => Whose::Another("the authority itself".into()),
+    })
 }
 
 /// As [`last_publisher`], as of the event `through`.
@@ -6000,10 +6021,11 @@ mod tests {
         let laptop = Writer::Device("laptop".into());
         let listed = ["gamma".to_string()];
         publishes(&log, "laptop-adopt-1");
-        assert!(published_by(&laptop, &log, &listed, "gamma").unwrap());
+        assert_eq!(whose(&laptop, &log, &listed, "gamma").unwrap(), Whose::Own);
         let removed = json!({"kind": "herd.removed"});
         log.append("gamma", "laptop-sync-2", removed).unwrap();
-        assert!(!published_by(&laptop, &log, &listed, "gamma").unwrap());
+        let now = whose(&laptop, &log, &listed, "gamma").unwrap();
+        assert_eq!(now, Whose::Nobodys);
     }
 
     #[test]

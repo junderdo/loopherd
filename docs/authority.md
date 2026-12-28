@@ -1045,7 +1045,11 @@ authority counts only once it has held still for two seconds. Until then:
 
 - It publishes, and runs requests for, only the herds here that the authority
   lists, this machine published last and nobody removed since. Any other is
-  private, whenever you made it and whatever its name, and its feed reserves no names on the authority.
+  private, whenever you made it and whatever its name, and its feed reserves
+  no names on the authority.
+- While the authority can't say which herds those are, feed goes on only in a
+  herd whose grants this machine has a full record of, as a shared herd's does
+  ("Feeding a shared herd" above). Any other stops, a private one too.
 - `herd remove` and `herd rename` refuse a herd published from here, and any
   herd while the authority can't say which those are. Run them after the
   conversion, which keeps the herd shared.

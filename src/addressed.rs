@@ -17,7 +17,7 @@ use crate::feed::{CheckedBy, Reserve, Reserved};
 use crate::grants::{Asks, Grants};
 use crate::herd_log::{Follow, HerdLog, LogError};
 use crate::herd_state;
-use crate::host_loop::requests::{self, Done, Request, WriteIds};
+use crate::host_loop::requests::{self, Done, Request, Whose, WriteIds};
 use crate::serve;
 
 pub struct Addressed {
@@ -212,8 +212,8 @@ struct Hosted {
     /// The herds it lists, or why that can't be told, and whether it is that
     /// the authority can't be reached.
     listed: Result<Vec<String>, (String, bool)>,
-    /// Whether each listed herd asked about is published from here.
-    published: BTreeMap<String, bool>,
+    /// Whose each listed herd asked about is.
+    whose: BTreeMap<String, Whose>,
 }
 
 impl Hosted {
@@ -305,14 +305,14 @@ impl OwnHerds {
     pub fn shares(&self, herd: &str) -> Result<bool> {
         let file = crate::config::read(&self.config.join("config.toml"))?;
         match file.authority {
-            Some(AuthoritySetting::Hosts(url)) => self.hosts(&url, herd),
+            Some(AuthoritySetting::Hosts(url)) => Ok(self.whose(&url, herd)? == Whose::Own),
             Some(AuthoritySetting::Joined(_)) => Ok(file.shared.contains_key(herd)),
             _ => Ok(false),
         }
     }
 
-    /// Whether `herd` is published from here to the authority at `url` already.
-    fn hosts(&self, url: &str, herd: &str) -> Result<bool> {
+    /// Whose `herd` is on the authority at `url`, on the old `[authority] url`.
+    fn whose(&self, url: &str, herd: &str) -> Result<Whose> {
         let mut kept = self.hosted.lock().unwrap();
         let hosted = match kept.take().filter(|kept| kept.fresh(url)) {
             Some(fresh) => fresh,
@@ -320,17 +320,17 @@ impl OwnHerds {
                 url: url.into(),
                 asked: Instant::now(),
                 listed: (self.shared.read("its herds", |on| on.log.herds())).map_err(failure),
-                published: BTreeMap::new(),
+                whose: BTreeMap::new(),
             },
         };
         let hosted = kept.insert(hosted);
-        if let (Ok(listed), None) = (&hosted.listed, hosted.published.get(herd)) {
-            let published = self.shared.read(herd, |on| {
+        if let (Ok(listed), None) = (&hosted.listed, hosted.whose.get(herd)) {
+            let whose = self.shared.read(herd, |on| {
                 let device = requests::Writer::Device(on.device.clone());
-                requests::published_by(&device, &on.log, listed, herd)
+                requests::whose(&device, &on.log, listed, herd)
             });
-            match published {
-                Ok(published) => drop(hosted.published.insert(herd.into(), published)),
+            match whose {
+                Ok(whose) => drop(hosted.whose.insert(herd.into(), whose)),
                 // The next herd's read would fail too, and as slowly.
                 Err(e) if e.is::<Unreached>() => {
                     hosted.asked = Instant::now();
@@ -340,7 +340,7 @@ impl OwnHerds {
             }
         }
         match &hosted.listed {
-            Ok(_) => Ok(hosted.published.get(herd).copied().unwrap_or(false)),
+            Ok(_) => Ok(hosted.whose.get(herd).cloned().unwrap_or(Whose::Nobodys)),
             Err((why, true)) => Err(Unreached(why.clone()).into()),
             Err((why, false)) => bail!("{why}"),
         }
@@ -417,16 +417,19 @@ impl Reserve for OwnHerds {
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
         let file = crate::config::read(&self.config.join("config.toml"))
             .context("feed can't tell where to reserve names")?;
-        // One on the old form says nothing of itself.
-        let (url, host_says) = match file.authority {
-            Some(AuthoritySetting::Hosts(url)) => (url, false),
-            Some(AuthoritySetting::Joined(url)) if file.shared.contains_key(herd) => (url, true),
+        let (url, old_form) = match file.authority {
+            Some(AuthoritySetting::Hosts(url)) => (url, true),
+            Some(AuthoritySetting::Joined(url)) if file.shared.contains_key(herd) => (url, false),
             // Nobody else starts its members.
             _ => return Ok((Reserved::Granted, CheckedBy::Authority)),
         };
         let grants = Grants::new(&self.state, &url);
         let host_runs = crate::host_loop::host_running(&self.state)?;
-        if !host_runs {
+        if old_form {
+            if self.known_down(true).is_none() && self.is_private(&url, herd, &grants)? {
+                return Ok((Reserved::Granted, CheckedBy::Authority));
+            }
+        } else if !host_runs {
             self.refuse_moved(herd, &grants)?;
         }
         let why = match self.known_down(host_runs) {
@@ -439,7 +442,7 @@ impl Reserve for OwnHerds {
                 }
             },
         };
-        if host_runs && host_says && !crate::share::records_grants(&self.state) {
+        if host_runs && !crate::share::records_grants(&self.state) {
             bail!(
                 "names can't be checked on this machine, as the `loopherd host` that runs here \
                  is an older one, which keeps no record of those it grants; restart it, and feed \
@@ -465,6 +468,25 @@ impl OwnHerds {
         lately.map(|(_, why)| why.clone())
     }
 
+    /// Whether `herd` is private on the old `[authority] url`, whose file
+    /// doesn't say: only the authority tells. While it can't, this is false
+    /// and only a full record lets a feed go on (D510 item 7). Fails for a
+    /// herd published from here that another machine publishes now.
+    fn is_private(&self, url: &str, herd: &str, grants: &Grants) -> Result<bool> {
+        match self.whose(url, herd) {
+            Ok(Whose::Own) => Ok(false),
+            Ok(Whose::Another(device)) if grants.has(herd)? => {
+                grants.doubt(herd)?;
+                Err(moved(&device, herd))
+            }
+            Ok(Whose::Another(_) | Whose::Nobodys) => Ok(true),
+            Err(e) => {
+                *self.down.lock().unwrap() = Some((Instant::now(), unasked(&e)));
+                Ok(false)
+            }
+        }
+    }
+
     /// Fails when the authority says another machine publishes `herd` now,
     /// which no `loopherd host` was here to see. One that can't be asked says nothing.
     fn refuse_moved(&self, herd: &str, grants: &Grants) -> Result<()> {
@@ -478,7 +500,7 @@ impl OwnHerds {
             && *device != pairing.device
         {
             grants.doubt(herd)?;
-            bail!("{device} publishes {herd} now, so its names are granted there, not here");
+            return Err(moved(device, herd));
         }
         *unmoved = Some((Instant::now(), herd.into()));
         Ok(())
@@ -492,7 +514,6 @@ impl OwnHerds {
         member: &str,
         card: &str,
     ) -> Result<Result<Reserved, String>> {
-        let unasked = |e: anyhow::Error| format!("the authority couldn't be asked: {e:#}");
         match self.shares(herd) {
             Ok(true) => {}
             Ok(false) => return Ok(Ok(Reserved::Granted)),
@@ -500,15 +521,23 @@ impl OwnHerds {
                 // An unreadable `config.toml` says nothing of who else may start the member.
                 crate::config::read(&self.config.join("config.toml"))
                     .context("feed can't tell where to reserve names")?;
-                return Ok(Err(unasked(e)));
+                return Ok(Err(unasked(&e)));
             }
         }
         match self.shared.send_reserve(herd, member, card) {
-            Err(e) => Ok(Err(unasked(e))),
-            Ok(done) if done.unreached => Ok(Err(unasked(anyhow!(done.message)))),
+            Err(e) => Ok(Err(unasked(&e))),
+            Ok(done) if done.unreached => Ok(Err(unasked(&anyhow!(done.message)))),
             Ok(done) => reserved_as(member, &done).map(Ok),
         }
     }
+}
+
+fn unasked(error: &anyhow::Error) -> String {
+    format!("the authority couldn't be asked: {error:#}")
+}
+
+fn moved(device: &str, herd: &str) -> anyhow::Error {
+    anyhow!("{device} publishes {herd} now, so its names are granted there, not here")
 }
 
 /// Whether no `serve` runs on the log in `dir`, and no other device

@@ -192,6 +192,24 @@ impl Grants {
         self.write(&kept)
     }
 
+    /// Whether anything is kept of `herd`, as once this machine published it.
+    pub fn has(&self, herd: &str) -> Result<bool> {
+        Ok(self.read()?.herds.contains_key(herd))
+    }
+
+    /// Drops what is kept of `herd`, which nobody publishes, so that no name
+    /// of a private herd's holds or is told to another machine.
+    pub fn leave_out(&self, herd: &str) -> Result<()> {
+        if !self.has(herd)? {
+            return Ok(());
+        }
+        let _held = self.lock()?;
+        let mut kept = self.read()?;
+        kept.herds.remove(herd);
+        kept.unsure.remove(herd);
+        self.write(&kept)
+    }
+
     /// Forgets the grants that `events` of `herd`'s log clear. One this feed
     /// took is ended by nothing else in the log.
     pub fn end_cleared(&self, herd: &str, events: &[Event]) -> Result<()> {

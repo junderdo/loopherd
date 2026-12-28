@@ -1890,6 +1890,109 @@ fn a_config_toml_that_is_empty_while_its_rewritten_doesnt_end_the_host() {
     assert_eq!(hosting.0.try_wait().unwrap(), None);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_host_on_the_old_form_keeps_only_published_herds_grants_and_they_hold_past_the_conversion() {
+    use std::os::unix::fs::PermissionsExt;
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    retire_all(&laptop);
+    let repo = laptop.0.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let alpha = format!(
+        "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+         prompt = \"work on pr {{n}}\"\n[queue]\ntemplate = \"pr\"\nsource = \"echo 1\"\n\
+         max = 2\n[worker]\nsandbox = \"off\"\n"
+    );
+    std::fs::write(laptop.config().join("herds/alpha.toml"), alpha).unwrap();
+    fakes::executable(&laptop.bin().join("herdr"), HERDR_THAT_STARTS_WORKERS);
+    // Granted to another machine, and one asks for a name a private herd's member has.
+    drop(served);
+    let now = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
+    let granted =
+        |host: &str, card: &str| serde_json::json!({"card": card, "host": host, "at": now});
+    let mut reservation = granted("tower", "1");
+    reservation["kind"] = "reservation".into();
+    reservation["member"] = "pr-1".into();
+    logged_unserved(&desktop, "alices:reserved-1", reservation);
+    let asked = serde_json::json!({
+        "kind": "request", "verb": "reserve", "member": "secret-7", "card": "7",
+        "actor": {"device": "phone"},
+    });
+    logged_unserved(&desktop, "phone-1", asked);
+    // As a host on the old form keeps its place, so that it reads on from there.
+    let places = laptop.state().join("authority/host");
+    let places = std::fs::read_dir(places).unwrap().next().unwrap().unwrap();
+    let place = places.path().join("alpha.json");
+    std::fs::write(place, r#"{"cursor": 1, "unsent": {}}"#).unwrap();
+    // What a host that kept every herd's names left.
+    let mut secret = granted("alices", "7");
+    secret["taken"] = true.into();
+    secret["unpublished"] = true.into();
+    let grants = laptop.state().join("authority/grants.json");
+    let kept = serde_json::json!({"url": url, "herds": {"beta": {"secret-7": secret}}});
+    std::fs::write(&grants, kept.to_string()).unwrap();
+    let (served, _) = serve_on(&desktop, listen_address(&url));
+    let writable = |mode| {
+        std::fs::set_permissions(laptop.config(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(0o555);
+    if std::fs::File::create(laptop.config().join("probe")).is_ok() {
+        // root writes anywhere
+        writable(0o755);
+        return;
+    }
+    let kept_once = |holds: &dyn Fn(&Value) -> bool| {
+        let start = Instant::now();
+        loop {
+            let kept = read_json(&grants);
+            if holds(&kept) {
+                return kept;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "{kept}\n{}",
+                logged(&desktop, "alpha")
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let feed_skips = || {
+        let (out, err, _) = laptop.run_loopherd(&["feed", "alpha"], "");
+        assert!(
+            out.contains("skipped pr-1: reserved by tower"),
+            "{out}{err}"
+        );
+        assert!(out.contains(" 0 added,"), "{out}{err}");
+    };
+
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (_hosting, _) = hosting_until(&laptop, "publishing alpha on");
+        let kept = kept_once(&|kept| kept["herds"]["alpha"]["secret-7"]["host"] == "phone");
+        assert_eq!(kept["herds"]["alpha"]["pr-1"]["host"], "tower", "{kept}");
+        assert_eq!(kept["herds"].as_object().unwrap().len(), 1, "{kept}");
+        feed_skips();
+
+        writable(0o755);
+        host_saying(&laptop, "sharing herds of this machine's");
+        feed_skips();
+        alpha_is_published(&laptop, &desktop);
+        let kept = kept_once(&|kept| kept["unsure"].is_null());
+        assert_eq!(kept["herds"]["alpha"]["pr-1"]["host"], "tower", "{kept}");
+        // By this machine's own records alone, too.
+        drop(served);
+        feed_skips();
+    }));
+    writable(0o755);
+    ran.unwrap();
+    let log = logged(&desktop, "alpha");
+    assert!(log.contains("reserved secret-7 for phone"), "{log}");
+    assert!(!log.contains("beta"), "{log}");
+    assert!(!log_of(&desktop, "beta").exists());
+}
+
 /// What `desktop`'s log of `herd` holds.
 fn logged(desktop: &Machine, herd: &str) -> String {
     std::fs::read_to_string(log_of(desktop, herd)).unwrap()

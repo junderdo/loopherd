@@ -183,6 +183,15 @@ impl HostFile {
         crate::joined::write_replacing(&path, &serde_json::to_string(&told)?)?;
         Ok(HostFile(path))
     }
+
+    /// Says what the same host shares through now, with no moment in between
+    /// when it says nothing.
+    pub fn rewrite(self, sharing: &Sharing) -> Result<HostFile> {
+        let written = HostFile::write(sharing)?;
+        // Dropped, it would remove what was just written.
+        std::mem::forget(self);
+        Ok(written)
+    }
 }
 
 impl Drop for HostFile {
