@@ -749,8 +749,9 @@ impl Fresh {
         };
         removed.with_context(|| match &self.branch {
             Some(branch) => format!(
-                "its new worktree {} or branch {branch} is left",
-                private_names::path(&self.dir)
+                "its new worktree {} or branch {} is left",
+                private_names::path(&self.dir),
+                private_names::quoted(branch)
             ),
             None => format!(
                 "its new worktree {} is left",
@@ -2956,9 +2957,14 @@ mod tests {
         let path = dir.to_str().unwrap();
         git(&["worktree", "add", "--quiet", "-b", "pr", path]);
         git(&["worktree", "lock", path]);
+        git(&["branch", "topsecret"]);
         std::fs::remove_dir_all(&dir).unwrap();
-        for (branch, or_branch) in [(None, ""), (Some("pr".to_string()), " or branch pr")] {
-            let dir = dir.clone();
+        for (branch, or_branch) in [
+            (None, ""),
+            (Some("pr"), " or branch pr"),
+            (Some("topsecret"), " or branch [private]"),
+        ] {
+            let (dir, branch) = (dir.clone(), branch.map(str::to_string));
 
             let left = private_names::answering(&answer, || {
                 let left = Fresh { dir, branch }.remove(&repo).unwrap_err();
