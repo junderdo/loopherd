@@ -47,6 +47,17 @@ pub fn shepherd_named(key: Option<&str>) -> String {
     }
 }
 
+/// The shepherd a person names as `shepherd`, `shepherd-<name>` or the bare
+/// `<name>` a herd file's key holds.
+pub fn named_shepherd(name: &str) -> Result<String> {
+    if name == SHEPHERD {
+        return Ok(name.into());
+    }
+    let key = name.strip_prefix(SHEPHERD_PREFIX).unwrap_or(name);
+    check_shepherd_key(key)?;
+    Ok(shepherd_named(Some(key)))
+}
+
 /// Fails unless `key` can be a herd file's `shepherd`: `shepherd-<key>` must
 /// be a valid member and herdr name.
 pub fn check_shepherd_key(key: &str) -> Result<()> {

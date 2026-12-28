@@ -68,6 +68,7 @@ mod serve;
 mod session_hook;
 mod setup;
 mod share;
+mod sharing;
 mod shell;
 mod shepherd_claim;
 mod shepherd_inbox;
@@ -122,7 +123,7 @@ use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::authority::{Authority, EmbeddedAuthority, ShepherdRecord};
-use crate::herd::{Paths, SwitchValues, herds};
+use crate::herd::{Paths, SwitchValues};
 use crate::herd_view::Options;
 use crate::herdr::events::SocketSubscriber;
 use crate::herdr::{CliHerdr, Herdr, socket_from_env};
@@ -1974,7 +1975,7 @@ fn private_from_env() -> Result<EmbeddedAuthority> {
 /// Whatever stops the second leaves the first's output out. `sides` says whose
 /// each member `command` names is; it has one of each, or names none.
 fn own_then_followed(
-    mut command: Command,
+    command: Command,
     mut own: EmbeddedAuthority,
     sides: &[Side],
     url: &str,
@@ -1998,14 +1999,12 @@ fn own_then_followed(
         };
         return ("revive", revive());
     }
-    if let Command::Status {
-        all,
-        strays,
-        json: true,
-    } = command
-    {
+    if let Command::Status { all, strays, json } = command {
         let options = Options { all, strays };
-        return ("status", status_json_of_both(&own, options));
+        return ("status", status_of_both(&own, options, json));
+    }
+    if let Command::Herds { settings } = command {
+        return ("herds", herds_of_both(&own, settings, url));
     }
     if let Command::Stats {
         since,
@@ -2017,35 +2016,38 @@ fn own_then_followed(
         let window = usage::Window { since, until };
         return ("stats", stats_json_of_both(own, window));
     }
-    let (name, mine) = match &mut command {
-        Command::Herds { settings } => ("herds", run_herds(&own, settings.clone())),
-        Command::Status { all, strays, .. } => {
-            ("status", run_status(&mut own, *all, *strays, false))
-        }
+    if let Command::Reports {
+        names,
+        all,
+        since,
+        tail,
+        ..
+    } = command
+    {
+        let of = |side: Side| -> Vec<String> {
+            let named = names.iter().zip(sides).filter(|(_, of)| **of == side);
+            named.map(|(name, _)| name.clone()).collect()
+        };
+        let (mine, theirs) = (of(Side::Own), of(Side::Followed));
+        let filter = |names| Filter {
+            names,
+            herd: None,
+            all,
+            since,
+            tail,
+        };
+        return (
+            "reports",
+            reports_of_both(&own, &filter(&mine), &filter(&theirs)),
+        );
+    }
+    let (name, mine) = match &command {
         Command::Stats { since, until, .. } => {
             let window = usage::Window {
                 since: *since,
                 until: *until,
             };
             ("stats", run_stats(Ok(own), None, window, false))
-        }
-        Command::Reports {
-            names,
-            all,
-            since,
-            tail,
-            ..
-        } => {
-            let of = |side: Side| -> Vec<String> {
-                let named = names.iter().zip(sides).filter(|(_, of)| **of == side);
-                named.map(|(name, _)| name.clone()).collect()
-            };
-            let (mine, theirs) = (of(Side::Own), of(Side::Followed));
-            *names = theirs;
-            (
-                "reports",
-                run_reports(&own, mine, None, *all, *since, *tail),
-            )
         }
         _ => unreachable!("only a command that names no herd runs on both"),
     };
@@ -2336,13 +2338,16 @@ fn joined_read() -> Result<joined::JoinedAuthority> {
 
 /// [`joined_read`] before it syncs.
 fn joined_read_unsynced() -> Result<joined::JoinedAuthority> {
-    let hidden = match joined_unsynced() {
+    let log: Result<std::sync::Arc<dyn herd_log::HerdLog>, _> = match joined_unsynced() {
         Ok((authority, _)) => return Ok(authority),
-        Err(e) => e.downcast::<serve::TokenHidden>()?,
+        Err(e) => match e.downcast::<serve::LookupFailed>() {
+            Ok(failed) => Ok(std::sync::Arc::new(joined::Unreached(failed.to_string()))),
+            Err(e) => Err(e.downcast::<serve::TokenHidden>()?),
+        },
     };
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let key = serve::pairing_key(&config)?;
-    let authority = joined::JoinedAuthority::from_env(Err(hidden), &key)?;
+    let authority = joined::JoinedAuthority::from_env(log, &key)?;
     Ok(authority.labelled(serve::host_label(Some(&config))))
 }
 
@@ -2507,11 +2512,27 @@ fn run_shepherd_reply(
 }
 
 fn run_joined_herds(url: &str) -> Result<i32> {
-    let authority = joined_read()?;
-    let names = authority.herds().names()?;
-    if names.is_empty() {
+    let listing = followed_listing(url)?;
+    if listing.herds.is_empty() {
         println!("no herds on {url}");
     }
+    let code = listing.code;
+    for line in listing.lines() {
+        println!("{line}");
+    }
+    Ok(code)
+}
+
+/// The herds this machine follows on `url`, or the last synced while it can't
+/// be reached, each saying since when.
+fn followed_listing(url: &str) -> Result<herd::Listing> {
+    let mut authority = joined_read_unsynced()?;
+    let fresh = authority.sync_or_saved()?;
+    if let Some(warning) = &fresh.warning {
+        eprintln!("loopherd herds: {warning}");
+    }
+    let place = authority.place();
+    let mut herds = vec![];
     // The synced copy `add` reads, so the account shown is the one it fills.
     let here = joined::hosting_from_env(url, joined::Members::Own)
         .and_then(|a| Paths::of(&a))
@@ -2520,43 +2541,42 @@ fn run_joined_herds(url: &str) -> Result<i32> {
                 "loopherd herds: warning: this machine's gh accounts and maxes aren't shown: {e:#}"
             )
         });
-    for herd in names {
+    let shepherds = place.shepherds();
+    for herd in authority.herds().names()? {
         let paused = match authority.paused().read(&herd).pause() {
             Some(pause) => format!("paused {}", pause.when()),
             None => "paused no".into(),
         };
         let text = authority.herds().read(&herd)?;
-        for line in herd::describe_served(&herd, &text, &paused) {
-            println!("{line}");
+        let shepherd = shepherds.get(&herd).map(String::as_str);
+        let mut lines = herd::describe_served(&herd, &text, &paused, shepherd);
+        if let Some(since) = &fresh.stale_since {
+            let stale = format!("{herd}  {}", away::stale_text(since));
+            lines[0] = lines[0].replacen(&herd, &stale, 1);
         }
+        let tag = sharing::Tag::followed(&place.publisher(&herd, url), url);
+        herd::tag_header(&herd, Some(&tag), &mut lines);
         if let Ok(here) = &here {
-            let lines = [
-                herd::gh_account_line(here, &herd),
-                herd::host_max_line(here, &herd),
-            ];
-            for line in lines.into_iter().flatten() {
-                println!("{line}");
-            }
+            lines.extend(herd::gh_account_line(here, &herd));
+            lines.extend(herd::host_max_line(here, &herd));
         }
+        herds.push((herd, lines));
     }
-    Ok(0)
+    Ok(herd::Listing {
+        notes: vec![],
+        herds,
+        code: i32::from(fresh.failed),
+    })
 }
 
 fn run_joined_status(options: Options, json: bool) -> Result<i32> {
-    use std::io::IsTerminal;
     let mut authority = joined_read_unsynced()?;
-    let format = match json {
-        true => Format::Json,
-        false => Format::Text {
-            color: std::io::stdout().is_terminal(),
-        },
-    };
-    let out = joined::status(&mut authority, options, format)?;
-    print!("{}", out.stdout);
-    for line in out.stderr.lines() {
-        eprintln!("loopherd status: {line}");
+    let format = status_format(json);
+    let mut read = joined::read_status(&mut authority, options, format)?;
+    if let Some(shown) = &mut read.shown {
+        tag(shown, sharing::Kinds::from_env().as_ref());
     }
-    Ok(out.code)
+    Ok(print_status(read.output(&authority, format)?))
 }
 
 fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> {
@@ -3407,18 +3427,9 @@ fn run_status(
         };
         return run_op(authority, Some(&client), &op);
     }
-    let format = match json {
-        true => Format::Json,
-        false => Format::Text {
-            color: std::io::stdout().is_terminal(),
-        },
-    };
-    let out = own_status(authority, Options { all, strays }, format)?;
-    print!("{}", out.stdout);
-    for line in out.stderr.lines() {
-        eprintln!("loopherd status: {line}");
-    }
-    Ok(out.code)
+    let format = status_format(json);
+    let shown = own_status(authority, Options { all, strays }, format)?;
+    Ok(print_status(shown.output(format, None)?))
 }
 
 /// What `status` shows of the herds whose stores `authority` holds.
@@ -3426,7 +3437,7 @@ fn own_status(
     authority: &EmbeddedAuthority,
     options: Options,
     format: Format,
-) -> Result<status::Output> {
+) -> Result<status::Shown> {
     let ledger = authority.ledger();
     broker::refuse_unrouted(ledger, "status")?;
     let pauses = pause::Pauses {
@@ -3447,41 +3458,86 @@ fn own_status(
     };
     let elsewhere = elsewhere(authority);
     let elsewhere = elsewhere.as_deref().map(|e| e as &dyn broker::Elsewhere);
-    status::status(
+    let kinds = sharing::Kinds::read_for(authority);
+    let followed = kinds.as_ref().map(|k| k.followed_shepherds());
+    let mut shown = status::shown(
         &CliHerdr,
         ledger,
         &pauses,
         queues.as_ref(),
         options,
         format,
+        None,
         Some(&subagents),
         &authority.watch_locks(),
         &away::read(elsewhere, ledger, None),
         Some(&shepherds::Shepherds {
-            herds: authority.herds(),
+            herds: Some(authority.herds()),
+            followed: &followed.unwrap_or_default(),
             checks: Some(shepherds::Checks {
                 record: authority.shepherd(),
                 procs: &process::ProcFs,
             }),
         }),
-    )
+    )?;
+    tag(&mut shown, kinds.as_ref());
+    Ok(shown)
 }
 
-/// `status --json` of `own`'s herds and the followed ones, as one document.
-fn status_json_of_both(own: &EmbeddedAuthority, options: Options) -> Result<i32> {
-    let mine = own_status(own, options, Format::Json)?;
-    let theirs = joined_read_unsynced()
-        .and_then(|mut followed| joined::status(&mut followed, options, Format::Json))
-        .unwrap_or_else(|e| status::Output {
-            stdout: String::new(),
-            stderr: format!("{e:#}\n"),
+fn tag(shown: &mut status::Shown, kinds: Option<&sharing::Kinds>) {
+    if let Some(kinds) = kinds {
+        shown.tag(&|herd| kinds.of(herd));
+    }
+}
+
+/// `status` of `own`'s herds and the followed ones, as one listing.
+fn status_of_both(own: &EmbeddedAuthority, options: Options, json: bool) -> Result<i32> {
+    let format = status_format(json);
+    // Synced first, so the shepherds over the followed herds are as of now.
+    let followed = joined_read_unsynced().and_then(|mut followed| {
+        let read = joined::read_status(&mut followed, options, format)?;
+        Ok((followed, read))
+    });
+    let mut mine = own_status(own, options, format)?;
+    let said = mine.problem.take().map(|p| p + "\n").unwrap_or_default();
+    let out = match followed {
+        Ok((followed, mut read)) => {
+            mine.code = mine.code.max(read.code);
+            read.code = mine.code;
+            read.stderr = said + &read.stderr;
+            if let Some(theirs) = read.shown.take() {
+                mine.merge(theirs);
+            }
+            tag(&mut mine, sharing::Kinds::from_env().as_ref());
+            read.shown = Some(mine);
+            read.output(&followed, format)?
+        }
+        Err(e) => status::Output {
+            stderr: format!("{said}{e:#}\n"),
             code: 1,
-        });
-    print!("{}", merged_json(&mine.stdout, &theirs.stdout)?);
-    for line in mine.stderr.lines().chain(theirs.stderr.lines()) {
+            ..mine.output(format, None)?
+        },
+    };
+    Ok(print_status(out))
+}
+
+fn status_format(json: bool) -> Format {
+    use std::io::IsTerminal;
+    match json {
+        true => Format::Json,
+        false => Format::Text {
+            color: std::io::stdout().is_terminal(),
+        },
+    }
+}
+
+/// Prints `out` as `status` does, returning its exit code.
+fn print_status(out: status::Output) -> i32 {
+    print!("{}", out.stdout);
+    for line in out.stderr.lines() {
         eprintln!("loopherd status: {line}");
     }
-    Ok(mine.code.max(theirs.code))
+    out.code
 }
 
 /// The JSON object `mine` with `theirs`' lists added to its own and the
@@ -4701,13 +4757,41 @@ fn run_reports(
         tail,
     };
     let read = authority.mailboxes().reports(ledger, &filter)?;
-    for line in read.lines_naming_starters(&ledger.entries()?) {
+    print_reports(read, &ledger.entries()?);
+    Ok(0)
+}
+
+/// `reports` of `own`'s members and the followed herds', as one listing.
+fn reports_of_both(own: &EmbeddedAuthority, mine: &Filter, theirs: &Filter) -> Result<i32> {
+    // Synced before either is read, since reading marks read what is still to print.
+    let followed = joined_read();
+    let mut starters = own.ledger().entries()?;
+    let mut read = own.mailboxes().reports(own.ledger(), mine)?;
+    let more = followed.and_then(|followed| {
+        starters.extend(followed.ledger().entries()?);
+        followed.mailboxes().reports(followed.ledger(), theirs)
+    });
+    let code = match more {
+        Ok(more) => {
+            read.merge(more, mine);
+            0
+        }
+        Err(e) => {
+            eprintln!("loopherd reports: {e:#}");
+            1
+        }
+    };
+    print_reports(read, &starters);
+    Ok(code)
+}
+
+fn print_reports(read: report::Read, members: &std::collections::BTreeMap<String, ledger::AgentRecord>) {
+    for line in read.lines_naming_starters(members) {
         println!("{line}");
     }
     for warning in read.warnings {
         eprintln!("loopherd reports: warning: {warning}");
     }
-    Ok(0)
 }
 
 /// Refuses a `--herd` naming no herd, so a typo isn't read as a quiet herd.
@@ -7014,7 +7098,7 @@ fn run_spawn(authority: &mut EmbeddedAuthority, args: SpawnArgs) -> Result<i32> 
             .context("repo")?,
     };
     let shepherd = own_pane().and_then(|pane| match CliHerdr.agents() {
-        Ok(agents) => shepherd_claim::named_shepherd(&agents, &pane),
+        Ok(agents) => shepherd_claim::shepherd_named_by_herdr(&agents, &pane),
         Err(e) => {
             eprintln!(
                 "loopherd spawn: warning: can't tell whether a named shepherd spawns {0}, so {0} \
@@ -7399,17 +7483,53 @@ fn run_shepherd_claim(
 }
 
 fn run_herds(authority: &EmbeddedAuthority, settings: Option<PathBuf>) -> Result<i32> {
+    let paths = Paths::of(authority).context("herd")?;
+    print_herds(own_listing(authority, &paths, settings)?, &paths)
+}
+
+/// `herds` of `own`'s herds and the ones followed on `url`, as one listing by name.
+fn herds_of_both(own: &EmbeddedAuthority, settings: Option<PathBuf>, url: &str) -> Result<i32> {
+    let paths = Paths::of(own).context("herd")?;
+    let mut listing = own_listing(own, &paths, settings)?;
+    match followed_listing(url) {
+        Ok(theirs) => {
+            listing.herds.extend(theirs.herds);
+            listing.herds.sort_by(|(a, _), (b, _)| a.cmp(b));
+            listing.code = listing.code.max(theirs.code);
+        }
+        Err(e) => {
+            eprintln!("loopherd herds: {e:#}");
+            listing.code = 1;
+        }
+    }
+    print_herds(listing, &paths)
+}
+
+fn own_listing(
+    authority: &EmbeddedAuthority,
+    paths: &Paths,
+    settings: Option<PathBuf>,
+) -> Result<herd::Listing> {
     let settings = match settings {
         Some(settings) => settings,
         None => install_hook::default_settings()?,
     };
-    let paths = Paths::of(authority).context("herd")?;
     let holder = |name: &str| {
         let record = authority.shepherd();
         shepherd_claim::holder(&CliHerdr, &process::ProcFs, record, name, None)
     };
-    let (report, code) = herds(&paths, authority.paused(), &settings, &holder)?;
-    println!("{report}");
+    let kinds = sharing::Kinds::read_for(authority);
+    let kind = |herd: &str| kinds.as_ref()?.of(herd);
+    herd::listing(paths, authority.paused(), &settings, &holder, &kind)
+}
+
+fn print_herds(listing: herd::Listing, paths: &Paths) -> Result<i32> {
+    let (none, code) = (listing.herds.is_empty(), listing.code);
+    let mut lines = listing.lines();
+    if none {
+        lines.push(herd::no_herds(paths));
+    }
+    println!("{}", lines.join("\n"));
     Ok(code)
 }
 

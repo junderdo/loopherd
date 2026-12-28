@@ -212,6 +212,9 @@ pub struct Herd {
     /// can't be reached; filled by the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_since: Option<String>,
+    /// Its kind, on a machine with an authority; filled by the caller.
+    #[serde(flatten)]
+    pub sharing: Option<crate::sharing::Tag>,
 }
 
 /// A step the herd's host left for a member until its host comes back.
@@ -395,6 +398,7 @@ pub fn view(
                 tasks: QueueTasks::default(),
                 waiting: vec![],
                 stale_since: None,
+                sharing: None,
             })
             .collect(),
         ungrouped: sorted(ungrouped),

@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::authority::ShepherdRecord;
-use crate::context::{SHEPHERD, SHEPHERD_PREFIX, check_shepherd_key, shepherd_named};
+use crate::context::{SHEPHERD, SHEPHERD_PREFIX, check_shepherd_key, named_shepherd, shepherd_named};
 use crate::herd::{Paths, Shepherded};
 use crate::herdr::{Agent, Herdr, Renamed};
 use crate::process::{self, Procs};
@@ -65,7 +65,7 @@ fn claim_over(ground: &Ground, request: &Request, herds: &[Shepherded]) -> Resul
         return split_off(ground, request, herds);
     }
     let resolved = match request.name {
-        Some(name) => Ok(given(name)?),
+        Some(name) => Ok(named_shepherd(name)?),
         None => match resolve(ground, herds) {
             Ok(resolved) => resolved,
             Err(e) => return Ok(untested(&e)),
@@ -335,20 +335,10 @@ pub fn watching(ground: &Ground) -> Result<String> {
 }
 
 /// The named shepherd, `shepherd-<name>`, that herdr names the agent in `pane`.
-pub fn named_shepherd(agents: &[Agent], pane: &str) -> Option<String> {
+pub fn shepherd_named_by_herdr(agents: &[Agent], pane: &str) -> Option<String> {
     let name = agents.iter().find(|a| a.pane_id == pane)?.name.as_deref()?;
     let key = name.strip_prefix(SHEPHERD_PREFIX)?;
     check_shepherd_key(key).is_ok().then(|| name.to_string())
-}
-
-/// A `--name`: `shepherd`, `shepherd-<name>`, or the bare `<name>` a herd file's key holds.
-fn given(name: &str) -> Result<String> {
-    if name == SHEPHERD {
-        return Ok(name.into());
-    }
-    let key = name.strip_prefix(SHEPHERD_PREFIX).unwrap_or(name);
-    check_shepherd_key(key)?;
-    Ok(shepherd_named(Some(key)))
 }
 
 /// The session's name, first match wins; else why none can be told.
@@ -369,7 +359,7 @@ fn resolve(ground: &Ground, herds: &[Shepherded]) -> Result<Result<String, Strin
     }
     if let Some(name) = own
         .and_then(|a| a.name.as_deref())
-        .filter(|name| given(name).is_ok_and(|given| given == *name))
+        .filter(|name| named_shepherd(name).is_ok_and(|given| given == *name))
     {
         return Ok(Ok(name.into()));
     }
@@ -1484,7 +1474,7 @@ mod tests {
 
         let named: Vec<Option<String>> = ["w1:p1", "w1:p2", "w1:p3", "w1:p4", "w1:p9"]
             .into_iter()
-            .map(|pane| named_shepherd(&agents, pane))
+            .map(|pane| shepherd_named_by_herdr(&agents, pane))
             .collect();
 
         assert_eq!(

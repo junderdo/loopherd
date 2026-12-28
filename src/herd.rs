@@ -15,6 +15,7 @@ use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Attended, Ledger};
 use crate::requester::Asker;
 use crate::sandbox::{Probe, SandboxMode, UnixSockets};
+use crate::sharing::{Kind, Tag};
 use crate::spawn::{Checkout, MemberOf, Prompt, SHELL_TIMEOUT, SpawnRequest, Spawned, preview};
 use crate::template::Template;
 use crate::worker_sandbox::WorkerSandbox;
@@ -1750,17 +1751,48 @@ pub fn keepers(herds: &dyn crate::authority::Herds) -> Result<Vec<(String, Strin
 /// Where a live shepherd of a name runs, if one does.
 pub type Holder<'a> = &'a dyn Fn(&str) -> Result<Option<String>>;
 
-/// Every herd file in `paths.definitions`, sorted by herd name, with its
-/// shepherd, whether `holder` finds it live, and a usage line per template.
-/// Exits 1 if `config.toml` or any herd file is invalid; warns, without
-/// changing the exit, when panes are labelled but Claude's `settings` lack the
-/// prompt hook that clears a label.
+/// What `herds` prints: its warnings about no one herd, then each herd's lines.
+pub struct Listing {
+    pub notes: Vec<String>,
+    pub herds: Vec<(String, Vec<String>)>,
+    pub code: i32,
+}
+
+impl Listing {
+    pub fn lines(self) -> Vec<String> {
+        let herds = self.herds.into_iter().flat_map(|(_, lines)| lines);
+        self.notes.into_iter().chain(herds).collect()
+    }
+}
+
+/// [`listing`] of herds with no tag, as text.
+#[cfg(test)]
 pub fn herds(
     paths: &Paths,
     paused: &dyn crate::authority::Paused,
     settings: &Path,
     holder: Holder,
 ) -> Result<(String, i32)> {
+    let mut listing = listing(paths, paused, settings, holder, &|_| None)?;
+    if listing.herds.is_empty() {
+        listing.notes.push(no_herds(paths));
+    }
+    let code = listing.code;
+    Ok((listing.lines().join("\n"), code))
+}
+
+/// Every herd file in `paths.definitions`, sorted by herd name, tagged with
+/// what `kind` tells, with its shepherd, whether `holder` finds it live, and a usage line per template.
+/// Exits 1 if `config.toml` or any herd file is invalid; warns, without
+/// changing the exit, when panes are labelled but Claude's `settings` lack the
+/// prompt hook that clears a label.
+pub fn listing(
+    paths: &Paths,
+    paused: &dyn crate::authority::Paused,
+    settings: &Path,
+    holder: Holder,
+    kind: &dyn Fn(&str) -> Option<Tag>,
+) -> Result<Listing> {
     let mut held = BTreeMap::new();
     let mut shepherd_line = |name: String| {
         let live = held
@@ -1778,12 +1810,12 @@ pub fn herds(
             });
         format!("  shepherd {name}, {live}")
     };
-    let mut lines = Vec::new();
+    let mut notes = Vec::new();
     let mut code = 0;
     let defaults = match crate::config::read(&config_file(paths)) {
         Ok(file) => Some(file.lead_defaults.unwrap_or_default()),
         Err(e) => {
-            lines.push(format!("invalid {}", format!("{e:#}").trim_end()));
+            notes.push(format!("invalid {}", format!("{e:#}").trim_end()));
             code = 1;
             None
         }
@@ -1793,32 +1825,28 @@ pub fn herds(
     if parses_as_toml(&config) {
         match crate::notify::load(&config) {
             Err(e) => {
-                lines.push(format!("invalid {}", format!("{e:#}").trim_end()));
+                notes.push(format!("invalid {}", format!("{e:#}").trim_end()));
                 code = 1;
             }
             Ok(Some(notify)) if notify.sends_nothing() => {
-                lines.push(format!("warning: {}", sends_nothing_warning(&config)))
+                notes.push(format!("warning: {}", sends_nothing_warning(&config)))
             }
-            Ok(Some(notify)) if notify.labels_panes() => hook_warning_at = Some(lines.len()),
+            Ok(Some(notify)) if notify.labels_panes() => hook_warning_at = Some(notes.len()),
             Ok(_) => {}
         }
     }
-    let roster = crate::keeper::Roster::read(paths.config_dir());
+    let roster = crate::keeper::Roster::joined(paths.config_dir());
     if let Err(e) = &roster {
-        lines.push(format!(
+        notes.push(format!(
             "warning: keepers can't be checked: {}",
             format!("{e:#}").trim_end()
         ));
     }
     let names = paths.definitions.names()?;
-    if names.is_empty() {
-        lines.push(format!(
-            "no herds: add a herd file at {}/<herd>.toml",
-            paths.definitions.folder().display()
-        ));
-    }
     let mut valid = Vec::new();
+    let mut herds = vec![];
     for herd in names {
+        let mut lines = vec![];
         match checked(&herd, paths) {
             Ok(parsed) => {
                 let reading = paused.read(&herd);
@@ -1826,7 +1854,9 @@ pub fn herds(
                     Some(pause) => format!("paused {}", pause.when()),
                     None => "paused no".into(),
                 };
+                let kind = kind(&herd);
                 let mut described = describe(&herd, &parsed, &paused, defaults.as_ref());
+                tag_header(&herd, kind.as_ref(), &mut described);
                 let usages = described.split_off(1);
                 lines.extend(described);
                 lines.push(shepherd_line(crate::context::shepherd_named(
@@ -1862,9 +1892,15 @@ pub fn herds(
                 }
                 lines.extend(reading.warning(&herd).map(|w| format!("  {w}")));
                 if let Ok(roster) = &roster {
-                    lines.extend(keeper_line(&roster.keeper(parsed.keeper.as_deref())));
+                    let keeper = roster.keeper(parsed.keeper.as_deref());
+                    lines.extend(match (&kind, &parsed.keeper) {
+                        (Some(tag), Some(named)) if tag.kind == Kind::Private => {
+                            private_keeper_line(&keeper, named)
+                        }
+                        _ => keeper_line(&keeper),
+                    });
                 }
-                valid.push(herd);
+                valid.push(herd.clone());
             }
             Err(invalid) => {
                 lines.push(invalid);
@@ -1876,13 +1912,34 @@ pub fn herds(
                 code = 1;
             }
         }
+        herds.push((herd, lines));
     }
     if let Some(at) = hook_warning_at
         && let Some(warning) = prompt_hook_warning(&config, settings, &valid)
     {
-        lines.insert(at, warning);
+        notes.insert(at, warning);
     }
-    Ok((lines.join("\n"), code))
+    Ok(Listing { notes, herds, code })
+}
+
+/// What `herds` prints where there is no herd at all.
+pub fn no_herds(paths: &Paths) -> String {
+    format!(
+        "no herds: add a herd file at {}/<herd>.toml",
+        paths.definitions.folder().display()
+    )
+}
+
+/// Puts `tag` after the name in `herd`'s header, the first of `lines`; an
+/// invalid herd file has no header.
+pub fn tag_header(herd: &str, tag: Option<&Tag>, lines: &mut [String]) {
+    let (Some(tag), Some(header)) = (tag, lines.first_mut()) else {
+        return;
+    };
+    let rest = header.strip_prefix(herd).filter(|r| r.starts_with("  "));
+    if let Some(rest) = rest {
+        *header = format!("{herd}  {}{rest}", tag.text());
+    }
 }
 
 /// A herd and the shepherd over it (D336).
@@ -1953,6 +2010,17 @@ pub fn shepherd_in(table: &toml::Table) -> Option<Option<String>> {
     let key = value.as_str()?;
     crate::context::check_shepherd_key(key).ok()?;
     Some(Some(key.to_string()))
+}
+
+/// `herds`' line for a private herd whose file names `named` as its keeper,
+/// which only a shared herd has (D508).
+fn private_keeper_line(keeper: &crate::keeper::Keeper, named: &str) -> Option<String> {
+    (*keeper != crate::keeper::Keeper::Here).then(|| {
+        format!(
+            "  warning: keeper {named} counts only once the herd is shared; it is private, so \
+             this machine's shepherd acts on it"
+        )
+    })
 }
 
 /// `herds`' line for a herd someone other than the host's person keeps, or whose keeper is no one.
@@ -2201,12 +2269,19 @@ fn check_mcp_servers(servers: &[String]) -> Result<()> {
 
 /// `defaults` is `None` while `config.toml` is invalid.
 /// `herds`' lines for a herd file an authority serves, checked only for its
-/// form: its prompt files and credentials are on the herd's host.
-pub fn describe_served(herd: &str, text: &str, paused: &str) -> Vec<String> {
+/// form: its prompt files and credentials are on the herd's host. `shepherd`
+/// is the one over it here.
+pub fn describe_served(
+    herd: &str,
+    text: &str,
+    paused: &str,
+    shepherd: Option<&str>,
+) -> Vec<String> {
     match parse(text) {
         Ok(parsed) => {
             let mut lines = describe(herd, &parsed, paused, None);
-            let shepherd = crate::context::shepherd_named(parsed.shepherd.as_deref());
+            let named = || crate::context::shepherd_named(parsed.shepherd.as_deref());
+            let shepherd = shepherd.map_or_else(named, String::from);
             lines.insert(1, format!("  shepherd {shepherd}"));
             lines
         }

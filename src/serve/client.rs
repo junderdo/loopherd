@@ -45,6 +45,18 @@ const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
 const RECONNECT_TRIES: u32 = 5;
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 
+/// The authority's host name couldn't be looked up, as on a machine that is offline.
+#[derive(Debug, Clone)]
+pub struct LookupFailed(String);
+
+impl std::fmt::Display for LookupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LookupFailed {}
+
 /// Where an authority listens, and the name its certificate is checked against.
 #[derive(Clone, Debug)]
 pub struct Address {
@@ -63,7 +75,7 @@ impl Address {
         let host_port = url.trim_start_matches("https://").trim_end_matches('/');
         let sockets = host_port
             .to_socket_addrs()
-            .with_context(|| format!("look up {host_port}"))?
+            .map_err(|e| LookupFailed(format!("look up {host_port}: {e}")))?
             .collect();
         Self::at(host_port, sockets)
     }

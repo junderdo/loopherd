@@ -25,7 +25,7 @@ use crate::away::{Away, HerdsAway};
 use crate::gate_runs::GateRun;
 use crate::handoff::SetAside;
 use crate::herd::FileHerds;
-use crate::herd_log::{Event, Follow, Followed, HerdLog, LogError, Snapshot};
+use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, LogError, Snapshot};
 use crate::herd_state;
 use crate::herd_view::Options;
 use crate::herdr::{self, Agent, AgentStatus, Herdr};
@@ -41,7 +41,7 @@ use crate::serve::TokenHidden;
 use crate::shepherd_inbox::{Claimed, Printed};
 use crate::shepherd_mail;
 use crate::shepherd_resume::FileShepherd;
-use crate::status::{Format, Output};
+use crate::status::{Format, Output, Shown};
 use crate::watch::{LeadWatches, NoStarts, WatchLocks};
 
 /// The herd's host keeps this; a joined machine only reads it.
@@ -125,6 +125,8 @@ pub struct Place {
     definitions: Option<Arc<FileHerds>>,
     /// `config.toml`'s `follow`: the only herds followed, `None` for every one.
     follow: Option<Arc<BTreeSet<String>>>,
+    /// `config.toml`'s `[shepherds]`, by herd.
+    shepherds: Arc<BTreeMap<String, String>>,
     /// `config.toml`'s `[shared]`: those of the herds defined here that this machine publishes.
     shared: Arc<BTreeSet<String>>,
     /// Whether `config.toml` could be read for `follow` and `[shared]`.
@@ -186,6 +188,7 @@ impl Place {
             message_claims: authority.join("message-claims").join(prefix),
             definitions: None,
             follow: None,
+            shepherds: Arc::default(),
             shared: Arc::default(),
             follow_known: true,
             known: true,
@@ -216,6 +219,9 @@ impl Place {
         Place {
             definitions: Some(Arc::new(FileHerds::new(config))),
             follow_known: file.is_ok(),
+            shepherds: (file.as_ref())
+                .map(|file| Arc::new(file.shepherds.clone()))
+                .unwrap_or_default(),
             shared: (file.as_ref())
                 .map(|file| Arc::new(file.shared.keys().cloned().collect()))
                 .unwrap_or_default(),
@@ -398,11 +404,49 @@ impl Place {
             .map_or(vec![], |saved| saved.into_keys().collect())
     }
 
+    /// The shepherd over each followed herd, as last synced.
+    pub fn shepherds(&self) -> BTreeMap<String, String> {
+        let saved = self.saved().unwrap_or_default().into_iter();
+        let defined = saved.filter(|(_, synced)| !synced.removed());
+        defined
+            .map(|(herd, synced)| {
+                let shepherd = self.shepherd_over(&herd, &synced.state["herd"]["definition"]);
+                (herd, shepherd)
+            })
+            .collect()
+    }
+
+    /// The shepherd over followed `herd`, whose herd file is `definition`:
+    /// `[shepherds]`'s here, else the file's own, else the default (D508).
+    fn shepherd_over(&self, herd: &str, definition: &Value) -> String {
+        let named = self.shepherds.get(herd);
+        if let Some(named) = named.and_then(|name| crate::context::named_shepherd(name).ok()) {
+            return named;
+        }
+        let file = definition.as_str().and_then(|text| toml::from_str(text).ok());
+        let key = file.and_then(|table| crate::herd::shepherd_in(&table));
+        crate::context::shepherd_named(key.flatten().as_deref())
+    }
+
+    /// The `[shepherds]` herds that this machine doesn't follow, whose entries do nothing.
+    pub fn unfollowed_shepherds(&self) -> Vec<String> {
+        let unfollowed = self.shepherds.keys().filter(|herd| !self.follows(herd));
+        unfollowed.cloned().collect()
+    }
+
     /// The followed herd with a member `name`, as last synced.
     pub fn herd_of(&self, name: &str) -> Result<Option<String>> {
         let has = |synced: &Synced| !synced.state["ledger"][name].is_null();
         let mut saved = self.saved()?.into_iter();
         Ok(saved.find(|(_, synced)| has(synced)).map(|(herd, _)| herd))
+    }
+
+    /// The device that publishes `herd`, as last synced, or the host of the
+    /// authority at `url` for one its own `serve` publishes.
+    pub fn publisher(&self, herd: &str, url: &str) -> String {
+        let synced = self.load(herd);
+        let device = synced.as_ref().and_then(Synced::publishing_device);
+        device.unwrap_or_else(|| url_host(url)).to_string()
     }
 
     /// Whether followed herd `herd` has a member `name`, as last synced.
@@ -817,6 +861,36 @@ impl JoinedAuthority {
         }
     }
 
+    /// Syncs, or reads the herds as last synced while that fails; fails itself
+    /// only when there are none saved to read.
+    pub fn sync_or_saved(&mut self) -> Result<Freshness> {
+        let failed = match self.sync() {
+            Ok(warning) => {
+                return Ok(Freshness {
+                    stale_since: None,
+                    warning,
+                    failed: false,
+                });
+            }
+            Err(e) => e,
+        };
+        let since = match self.read_saved() {
+            Ok(Some(since)) => since,
+            Ok(None) => return Err(failed),
+            Err(unsaved) => bail!("{failed:#}\nread the herds last synced: {unsaved:#}"),
+        };
+        let hidden = failed.downcast_ref::<TokenHidden>();
+        Ok(Freshness {
+            // A sandboxed member reads no newer copy, so that is no failure.
+            failed: hidden.is_none() && !self.herds.is_empty(),
+            warning: Some(match hidden {
+                Some(hidden) => last_synced(hidden, &since),
+                None => format!("{failed:#}"),
+            }),
+            stale_since: Some(since),
+        })
+    }
+
     /// Reads every herd's fold as last saved, for when the authority can't
     /// be reached; returns when they were synced, `None` when they never were.
     /// Writes nothing, since a sandbox may keep this process from it.
@@ -886,6 +960,41 @@ impl JoinedAuthority {
         self.gates = folded.gates;
         Ok(())
     }
+}
+
+/// The log of an authority that can't even be looked up, whose every read says why.
+pub struct Unreached(pub String);
+
+impl HerdLog for Unreached {
+    fn append(&self, _: &str, _: &str, _: Value) -> Result<Appended, LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+
+    fn read_after(&self, _: &str, _: u64) -> Result<Vec<Event>, LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+
+    fn snapshot(&self, _: &str) -> Result<Snapshot, LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+
+    fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+        Err(LogError::Transport(self.0.clone()))
+    }
+}
+
+/// How current the herds [`JoinedAuthority::sync_or_saved`] read are.
+pub struct Freshness {
+    /// When they were last synced, while the authority can't be reached.
+    pub stale_since: Option<String>,
+    /// A line for the reader.
+    pub warning: Option<String>,
+    /// Whether the authority couldn't be reached and that leaves a herd stale.
+    pub failed: bool,
 }
 
 /// What a reader is told of herds shown as last synced at `synced`, not as they are now.
@@ -1777,54 +1886,78 @@ impl Herdr for PaneStates<'_> {
     }
 }
 
-/// Syncs with the authority, then shows its herds. The last refused write,
-/// and each outbox write held by a refusal, are shown either way, since a
-/// cap that refused it may refuse the sync too.
+/// [`read_status`], printed.
+#[cfg(test)]
 pub fn status(authority: &mut JoinedAuthority, options: Options, format: Format) -> Result<Output> {
-    let mut out = match authority.sync() {
-        Ok(warning) => {
-            let out = herds_status(authority, options, format, authority.away())?;
-            let warning = warning.map(|w| w + "\n").unwrap_or_default();
-            Output {
-                stderr: warning + &out.stderr,
-                ..out
+    read_status(authority, options, format)?.output(authority, format)
+}
+
+/// What a joined `status` shows, before it is printed.
+pub struct ReadStatus {
+    /// `None` when no herd was ever synced.
+    pub shown: Option<Shown>,
+    pub stderr: String,
+    pub code: i32,
+    refused: Option<Refused>,
+}
+
+impl ReadStatus {
+    pub fn output(self, authority: &JoinedAuthority, format: Format) -> Result<Output> {
+        let mut stdout = match self.shown {
+            Some(shown) => shown.output(format, None)?.stdout,
+            None => String::new(),
+        };
+        if format == Format::Json {
+            if !stdout.is_empty() {
+                stdout = with_hosts(&stdout, &authority.ledger)?;
             }
+            stdout = with_refused(&stdout, self.refused.as_ref())?;
         }
-        Err(e) => {
-            let hidden = e.downcast_ref::<TokenHidden>();
-            let mut failed = format!("{e:#}\n");
-            match authority.read_saved() {
-                Ok(Some(since)) => {
-                    if let Some(hidden) = hidden {
-                        failed = last_synced(hidden, &since) + "\n";
-                    }
-                    let away = authority.away().stale(since);
-                    let out = herds_status(authority, options, format, away)?;
-                    Output {
-                        stderr: failed + &out.stderr,
-                        // A sandboxed member reads no newer copy, so that is no failure.
-                        code: i32::from(hidden.is_none()),
-                        ..out
-                    }
-                }
-                Ok(None) => Output {
-                    stdout: String::new(),
-                    stderr: failed,
-                    code: 1,
-                },
-                Err(unsaved) => Output {
-                    stdout: String::new(),
-                    stderr: format!("{failed}read the herds last synced: {unsaved:#}\n"),
-                    code: 1,
-                },
-            }
-        }
-    };
-    let refused = authority.place.load_refused();
-    if format == Format::Json {
-        out.stdout = with_refused(&out.stdout, refused.as_ref())?;
+        Ok(Output {
+            stdout,
+            stderr: self.stderr,
+            code: self.code,
+        })
     }
-    if let Some(refused) = refused {
+}
+
+/// Syncs with the authority, then reads its herds, or the last synced while it
+/// can't be reached, marked stale; that exits 1 when it leaves any herd stale.
+/// The last refused write, and each outbox write held by a refusal, are told
+/// either way, since a cap that refused it may refuse the sync too.
+pub fn read_status(
+    authority: &mut JoinedAuthority,
+    options: Options,
+    format: Format,
+) -> Result<ReadStatus> {
+    let mut out = match authority.sync_or_saved() {
+        Ok(fresh) => {
+            let mut away = authority.away();
+            if let Some(since) = fresh.stale_since {
+                away = away.stale(since);
+            }
+            let shown = herds_status(authority, options, format, away)?;
+            let mut stderr = fresh.warning.map(|w| w + "\n").unwrap_or_default();
+            if let Some(problem) = &shown.problem {
+                stderr.push_str(problem);
+                stderr.push('\n');
+            }
+            ReadStatus {
+                code: shown.code.max(i32::from(fresh.failed)),
+                shown: Some(shown),
+                stderr,
+                refused: None,
+            }
+        }
+        Err(e) => ReadStatus {
+            shown: None,
+            stderr: format!("{e:#}\n"),
+            code: 1,
+            refused: None,
+        },
+    };
+    out.refused = authority.place.load_refused();
+    if let Some(refused) = &out.refused {
         out.stderr.push_str(&refused.line());
     }
     for held in Outbox::following(authority.place.clone(), &authority.state).held() {
@@ -1855,7 +1988,7 @@ fn herds_status(
     options: Options,
     format: Format,
     away: HerdsAway,
-) -> Result<Output> {
+) -> Result<Shown> {
     let pauses = crate::pause::Pauses {
         store: authority.paused(),
         herds: authority.herds(),
@@ -1865,13 +1998,14 @@ fn herds_status(
         now: SystemTime::now(),
     };
     let ledger = authority.shown_ledger();
-    let mut out = crate::status::status(
+    crate::status::shown(
         &PaneStates::of(&ledger),
         &ledger,
         &pauses,
         None,
         options,
         format,
+        None,
         Some(&subagents),
         &OwnLeadWatches {
             authority,
@@ -1879,14 +2013,11 @@ fn herds_status(
         },
         &away,
         Some(&crate::shepherds::Shepherds {
-            herds: authority.herds(),
+            herds: None,
+            followed: &authority.place.shepherds(),
             checks: None,
         }),
-    )?;
-    if format == Format::Json {
-        out.stdout = with_hosts(&out.stdout, &authority.ledger)?;
-    }
-    Ok(out)
+    )
 }
 
 /// `status`'s JSON with `host` on each member whose record in `ledger` names
@@ -2389,7 +2520,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::herd_log::{Appended, InProcessLog};
+    use crate::herd_log::InProcessLog;
     use crate::herd_state;
     use crate::report::{Body, Entry, Filter, Kind};
 

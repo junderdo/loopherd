@@ -1410,6 +1410,24 @@ pub struct Read {
 }
 
 impl Read {
+    /// Adds `more`, read elsewhere with a filter like `filter`, ordered and cut as one read is.
+    pub fn merge(&mut self, more: Read, filter: &Filter) {
+        self.entries.extend(more.entries);
+        self.warnings.extend(more.warnings);
+        match filter.all {
+            true => {
+                self.entries.sort_by(|(_, a), (_, b)| a.at.cmp(&b.at));
+                if let Some(tail) = filter.tail {
+                    let cut = self.entries.len().saturating_sub(tail.get());
+                    self.entries.drain(..cut);
+                }
+            }
+            false => questions_first(&mut self.entries),
+        }
+        let lines = self.entries.iter().flat_map(|(name, e)| render(name, e));
+        self.lines = lines.collect();
+    }
+
     /// The lines with each member that records who started it named `<member> (by <person>)`.
     pub fn lines_naming_starters(&self, members: &BTreeMap<String, AgentRecord>) -> Vec<String> {
         (self.entries.iter())
@@ -1421,6 +1439,14 @@ impl Read {
             )
             .collect()
     }
+}
+
+/// Unread reports in the order they are shown: questions first, then by time.
+fn questions_first(entries: &mut [(String, Entry)]) {
+    entries.sort_by(|(_, a), (_, b)| {
+        let question = |e: &Entry| e.report().is_some_and(|(k, _)| k == Kind::Question);
+        (!question(a), &a.at).cmp(&(!question(b), &b.at))
+    });
 }
 
 pub struct Filter<'a> {
@@ -1524,10 +1550,7 @@ fn reports_with(
             found.drain(..found.len().saturating_sub(tail.get()));
         }
     } else {
-        found.sort_by(|(_, a), (_, b)| {
-            let question = |e: &Entry| e.report().is_some_and(|(k, _)| k == Kind::Question);
-            (!question(a), &a.at).cmp(&(!question(b), &b.at))
-        });
+        questions_first(&mut found);
     }
     let read = Read {
         lines: found

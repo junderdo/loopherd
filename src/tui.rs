@@ -151,7 +151,8 @@ pub fn serve(
                 herds: authority.herds(),
             };
             let shepherds = Shepherds {
-                herds: &*dirs.herds.definitions,
+                herds: Some(&*dirs.herds.definitions),
+                followed: &Default::default(),
                 checks: Some(Checks {
                     record: authority.shepherd(),
                     procs: &crate::process::ProcFs,

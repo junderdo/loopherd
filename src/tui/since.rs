@@ -335,6 +335,7 @@ mod tests {
                 tasks: Default::default(),
                 waiting: vec![],
                 stale_since: None,
+                sharing: None,
             }],
             retired: Some(vec![member("r", status, false)]),
             ..snapshot(vec![])
