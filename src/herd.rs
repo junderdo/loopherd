@@ -1104,7 +1104,7 @@ pub fn planned(paths: &Paths, req: &AddRequest) -> Result<Planned> {
     });
     let shepherd_pane = attended.as_ref().map(|a| {
         let pane = a.return_pane.clone().unwrap_or_default();
-        ("shepherd_pane".to_string(), pane)
+        (SHEPHERD_PANE.to_string(), pane)
     });
     // A broken config.toml leaves the herd's own repo and account, except on a
     // paired machine, which runs as joined and must not miss its own.
@@ -1243,18 +1243,8 @@ fn check_fields(template: &TemplateFile, paths: &Paths) -> Result<CheckedTemplat
     if prompt.text.trim().is_empty() {
         bail!("{} is empty", prompt.source);
     }
-    let attended_keys: &[&str] = if template.attended {
-        &["shepherd_pane"]
-    } else {
-        &[]
-    };
-    let prompt_keys = [
-        &BUILT_INS[..],
-        &[GH_ACCOUNT, REQUESTED_BY, SHEPHERD],
-        attended_keys,
-    ]
-    .concat();
-    pattern(Some(&prompt.text), &template.params, &prompt_keys).context(prompt.source.clone())?;
+    pattern(Some(&prompt.text), &template.params, &prompt_keys(template))
+        .context(prompt.source.clone())?;
     pattern(template.done.as_deref(), &template.params, &CHECK_KEYS).context("done")?;
     pattern(template.merged.as_deref(), &template.params, &CHECK_KEYS).context("merged")?;
     pattern(template.locks.as_deref(), &template.params, &CARD_KEYS).context("locks")?;
@@ -2411,7 +2401,7 @@ fn pattern(text: Option<&str>, params: &[String], built_ins: &[&str]) -> Result<
     Ok(Some(pattern))
 }
 
-/// Placeholders every template gets, so no param may take their names.
+/// Placeholders every template gets.
 const BUILT_INS: [&str; 5] = ["name", "herd", "branch", "worktree", "pane"];
 
 /// The placeholder for the gh account the herd's checks run as (D308), which
@@ -2423,6 +2413,18 @@ const CHECK_KEYS: [&str; 6] = ["name", "herd", "branch", "worktree", "pane", GH_
 const REQUESTED_BY: &str = "requested_by";
 /// The herdr name of the member's shepherd, for a prompt that pings it (D336 item 7).
 const SHEPHERD: &str = "shepherd";
+/// The pane an attended member sends the human back to (D112).
+const SHEPHERD_PANE: &str = "shepherd_pane";
+
+/// Placeholders loopherd fills in `template`'s prompt, so none of its params
+/// may take their names.
+fn prompt_keys(template: &TemplateFile) -> Vec<&'static str> {
+    let mut keys = [&BUILT_INS[..], &[GH_ACCOUNT, REQUESTED_BY, SHEPHERD]].concat();
+    if template.attended {
+        keys.push(SHEPHERD_PANE);
+    }
+    keys
+}
 
 /// The gh account for a prompt that uses `{gh_account}`: this host's own
 /// for `herd` when it names one, else the herd's recorded account.
@@ -2804,8 +2806,9 @@ fn validate(template: &TemplateFile) -> Result<()> {
     if template.branch.is_some() && template.worktree.is_some() {
         bail!("set one of branch and worktree, not both");
     }
+    let built_ins = prompt_keys(template);
     for (i, param) in template.params.iter().enumerate() {
-        if BUILT_INS.contains(&param.as_str()) || [GH_ACCOUNT, SHEPHERD].contains(&param.as_str()) {
+        if built_ins.contains(&param.as_str()) {
             bail!("param {param} is a built-in placeholder");
         }
         if template.params[..i].contains(param) {
@@ -3838,6 +3841,17 @@ args = ["--model", "opus"]
                 "template pr: param shepherd is a built-in placeholder",
             ),
             (
+                "repo = \"/r\"\n[template.pr]\nparams = [\"requested_by\"]\nprompt = \"go\"\n"
+                    .to_string(),
+                "template pr: param requested_by is a built-in placeholder",
+            ),
+            (
+                "repo = \"/r\"\n[template.pr]\nparams = [\"shepherd_pane\"]\nprompt = \"go\"\n\
+                 attended = true\n"
+                    .to_string(),
+                "template pr: param shepherd_pane is a built-in placeholder",
+            ),
+            (
                 format!("repo = \"/r\"\n{template}branch = \"b\"\nworktree = \"w\"\n"),
                 "template pr: set one of branch and worktree, not both",
             ),
@@ -4048,6 +4062,17 @@ args = ["--model", "opus"]
         let err = add_err(&config, &request("h", "card", &[]));
 
         assert!(err.contains("unknown placeholder {shepherd_pane}"), "{err}");
+    }
+
+    #[test]
+    fn a_template_that_isnt_attended_may_name_a_param_shepherd_pane() {
+        let herd = "repo = \"/r\"\n[template.card]\nparams = [\"shepherd_pane\"]\n\
+                    prompt = \"back to {shepherd_pane}\"\n";
+        let config = Config::with(&[("h", herd)]);
+
+        let (herdr, _, _) = add_ok(&config, &request("h", "card", &["mine"]));
+
+        assert_eq!(herdr.prompts()[0].1, "back to mine");
     }
 
     const REQUESTED_HERD: &str = "repo = \"/r\"\n[template.card]\nparams = []\n\
