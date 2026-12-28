@@ -190,25 +190,44 @@ fn tried(succeeded: bool, stderr: &str) -> Tried {
     }
 }
 
+/// How the human gives the probe a temp dir it can use.
+const TMP_FIX: &str = "set TMPDIR to a writable dir on a local filesystem";
+
+/// What would let the probe's socket bind under TMPDIR, given why it didn't.
+/// Rust refuses a path too long for `sun_path` itself, so that error alone is
+/// an `InvalidInput` with no OS code; the OS's own `EINVAL` has one.
+fn bind_fix(e: &std::io::Error) -> &'static str {
+    if e.kind() == ErrorKind::InvalidInput && e.raw_os_error().is_none() {
+        "set TMPDIR to a shorter path: a Unix socket's path under it is too long"
+    } else {
+        TMP_FIX
+    }
+}
+
 /// Tries a Unix-socket connect under each of `filters` in turn, with socat,
 /// which the sandbox needs anyway, from `cwd`, until one answers. The socket is
 /// made under `tmp`.
 fn socket_filter(filters: impl Iterator<Item = Filter>, cwd: &Path, tmp: &Path) -> Sockets {
     let open = |why: String, fix: String| Sockets::Open(Unavailable { why, fix });
-    let tmp_fix = || "set TMPDIR to a writable dir on a local filesystem".to_string();
     let Ok(dir) = tempfile::tempdir_in(tmp) else {
-        return open("no temp dir to try its seccomp filter in".into(), tmp_fix());
+        return open(
+            "no temp dir to try its seccomp filter in".into(),
+            TMP_FIX.into(),
+        );
     };
     let socket = dir.path().join("probe.sock");
     #[cfg(unix)]
     let bound = std::os::unix::net::UnixListener::bind(&socket);
     #[cfg(windows)]
     let bound: std::io::Result<()> = Err(crate::platform::unsupported("a Unix socket"));
-    let Ok(_listener) = bound else {
-        return open(
-            "no Unix socket to try its seccomp filter on".into(),
-            tmp_fix(),
-        );
+    let _listener = match bound {
+        Ok(listener) => listener,
+        Err(e) => {
+            return open(
+                "no Unix socket to try its seccomp filter on".into(),
+                bind_fix(&e).into(),
+            );
+        }
     };
     let mut failed = None;
     for Filter {
@@ -4550,6 +4569,42 @@ mod tests {
     /// path wouldn't fit in `sun_path`.
     fn probe(filters: impl Iterator<Item = Filter>) -> Sockets {
         socket_filter(filters, Path::new("/"), Path::new("/tmp"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_dir_too_long_for_a_socket_is_told_to_be_shorter() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let pad = 160 - root.path().as_os_str().len() - 1;
+        let long = root.path().join("x".repeat(pad));
+        std::fs::create_dir(&long).unwrap();
+
+        assert_eq!(
+            socket_filter(std::iter::empty(), Path::new("/"), &long),
+            Sockets::Open(Unavailable {
+                why: "no Unix socket to try its seccomp filter on".into(),
+                fix: "set TMPDIR to a shorter path: a Unix socket's path under it is too long"
+                    .into(),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_that_fails_to_bind_for_another_reason_wants_a_writable_local_dir() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let missing = dir.path().join("missing/probe.sock");
+        let unbound = std::os::unix::net::UnixListener::bind(missing).unwrap_err();
+        // What bind(2) answers where the filesystem takes no socket.
+        let einval = std::io::Error::from_raw_os_error(libc::EINVAL);
+
+        for e in [unbound, einval] {
+            assert_eq!(
+                bind_fix(&e),
+                "set TMPDIR to a writable dir on a local filesystem",
+                "{e}"
+            );
+        }
     }
 
     #[test]
