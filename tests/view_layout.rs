@@ -6,8 +6,9 @@ mod fakes;
 use fakes::executable;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName, prelude::*};
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 
@@ -88,6 +89,24 @@ fn herdr_socket(socket: &Path) -> mpsc::Receiver<String> {
     rx
 }
 
+/// Where the fake herdr listens in `dir`, and what must stay open while the
+/// path is used. On Linux the path goes through an open descriptor of `dir`, so
+/// a long `TMPDIR` doesn't push it past the 108 bytes of `sun_path`; it names
+/// this process by pid, since the loopherd under test opens it too.
+fn socket_in(dir: &Path) -> (PathBuf, Option<File>) {
+    #[cfg(target_os = "linux")]
+    let (dir, open) = {
+        use std::os::fd::AsRawFd;
+        let open = File::open(dir).unwrap();
+        let fd = open.as_raw_fd();
+        let dir = PathBuf::from(format!("/proc/{}/fd/{fd}", std::process::id()));
+        (dir, Some(open))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let open = None;
+    (dir.join("herdr.sock"), open)
+}
+
 struct Run {
     stdout: String,
     calls: Vec<String>,
@@ -95,14 +114,19 @@ struct Run {
 }
 
 fn view_beside_shepherd(answers: Answers) -> Run {
-    let home = tempfile::tempdir().unwrap();
+    view_beside_shepherd_under(&std::env::temp_dir(), answers)
+}
+
+/// [`view_beside_shepherd`] with its home made under `tmp`.
+fn view_beside_shepherd_under(tmp: &Path, answers: Answers) -> Run {
+    let home = tempfile::tempdir_in(tmp).unwrap();
     let bin = home.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     stub(&bin, &answers);
     let config = home.path().join("config");
     std::fs::create_dir(&config).unwrap();
     std::fs::write(config.join("config.toml"), "[view]\nlayout = \"stacked\"\n").unwrap();
-    let socket = home.path().join("herdr.sock");
+    let (socket, _open) = socket_in(home.path());
     let requests = herdr_socket(&socket);
 
     let out = Command::new(env!("CARGO_BIN_EXE_loopherd"))
@@ -167,6 +191,18 @@ fn a_stacked_view_splits_down_swaps_up_shrinks_toward_itself_and_refocuses_by_id
         "{}",
         run.stdout
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_view_reaches_a_fake_herdr_under_a_temp_dir_longer_than_sun_path() {
+    let root = tempfile::tempdir().unwrap();
+    let tmp = root.path().join("x".repeat(160));
+    std::fs::create_dir(&tmp).unwrap();
+
+    let run = view_beside_shepherd_under(&tmp, Answers::default());
+
+    assert_eq!(run.socket.len(), 1, "{:?}", run.socket);
 }
 
 #[test]
