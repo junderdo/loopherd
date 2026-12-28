@@ -5348,39 +5348,94 @@ mod tests {
     #[cfg(target_os = "linux")]
     const REPLACED_BY: &str = "LOOPHERD_TEST_REPLACED_BY";
 
+    /// Notes, beside the script itself, how it was run.
+    #[cfg(target_os = "linux")]
+    const NOTES_ITS_RUN: &str = "#!/bin/sh\necho \"$0 $*\" > \"$0.ran\"\n";
+
     #[cfg(target_os = "linux")]
     #[test]
     fn start_in_a_process_whose_binary_was_replaced_runs_the_reinstalled_file() {
-        let world = World::new();
-        // Beside the test binary, as a hard link can't cross filesystems.
-        let exe = std::env::current_exe().unwrap();
-        let bin = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
-        let running = bin.path().join("loopherd");
-        std::fs::hard_link(&exe, &running).unwrap();
-        let reinstalled = bin.path().join("reinstalled");
-        crate::test_fakes::executable(&reinstalled, "#!/bin/sh\necho \"$0 $*\" > \"$0.ran\"\n");
+        let replaced = Replaced::by(|path| crate::test_fakes::executable(path, NOTES_ITS_RUN));
 
-        let out = std::process::Command::new(&running)
-            .args([
-                "--exact",
-                "--nocapture",
-                "broker::tests::start_after_replacing_this_binary_in_child",
-            ])
-            .env(REPLACED_BY, &reinstalled)
-            .env("XDG_STATE_HOME", world.dir.path())
-            .env("LOOPHERD_CONFIG_DIR", world.dir.path())
-            // So a wrong fallback finds no installed loopherd to run.
-            .env("PATH", world.dir.path())
-            .output()
-            .unwrap();
-
-        assert!(out.status.success(), "{out:?}");
-        let ran = std::fs::read_to_string(bin.path().join("loopherd.ran"));
-        let expected = format!("{} broker lead-h\n", running.display());
-        assert_eq!(ran.ok(), Some(expected), "{out:?}");
+        replaced.assert_runs(&replaced.running, &replaced.running);
     }
 
-    /// Run by the test above in a process of its own, whose binary it replaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_in_a_process_whose_binary_an_unusable_file_replaced_runs_loopherd_on_path() {
+        // Not executable, so it exists but no spawn can run it.
+        let replaced = Replaced::by(|path| std::fs::write(path, NOTES_ITS_RUN).unwrap());
+
+        replaced.assert_runs(Path::new("loopherd"), &replaced.on_path);
+    }
+
+    /// A process that ran `start` and `runnable_exe` after its binary was replaced.
+    #[cfg(target_os = "linux")]
+    struct Replaced {
+        _bin: tempfile::TempDir,
+        _world: World,
+        /// The path of the replaced binary.
+        running: PathBuf,
+        /// The `loopherd` on the process's PATH.
+        on_path: PathBuf,
+        out: std::process::Output,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Replaced {
+        /// Replaces the binary with the file `reinstall` makes at the path it is given.
+        fn by(reinstall: impl FnOnce(&Path)) -> Replaced {
+            let world = World::new();
+            // Beside the test binary, as a hard link can't cross filesystems.
+            let exe = std::env::current_exe().unwrap();
+            let bin = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+            let running = bin.path().join("loopherd");
+            std::fs::hard_link(&exe, &running).unwrap();
+            let reinstalled = bin.path().join("reinstalled");
+            reinstall(&reinstalled);
+            let path_dir = bin.path().join("path");
+            std::fs::create_dir(&path_dir).unwrap();
+            let on_path = path_dir.join("loopherd");
+            crate::test_fakes::executable(&on_path, NOTES_ITS_RUN);
+
+            let out = std::process::Command::new(&running)
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "broker::tests::start_after_replacing_this_binary_in_child",
+                ])
+                .env(REPLACED_BY, &reinstalled)
+                .env("XDG_STATE_HOME", world.dir.path())
+                .env("LOOPHERD_CONFIG_DIR", world.dir.path())
+                // So a fallback finds this loopherd, never an installed one.
+                .env("PATH", &path_dir)
+                .output()
+                .unwrap();
+            Replaced {
+                _bin: bin,
+                _world: world,
+                running,
+                on_path,
+                out,
+            }
+        }
+
+        /// Asserts `runnable_exe` gave `exe`, and `start` ran the script at `script` alone.
+        fn assert_runs(&self, exe: &Path, script: &Path) {
+            let out = &self.out;
+            assert!(out.status.success(), "{out:?}");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let runnable = format!("runnable_exe: {:?}\n", exe);
+            assert!(stdout.contains(&runnable), "no {runnable:?} in {out:?}");
+            for at in [&self.running, &self.on_path] {
+                let ran = std::fs::read_to_string(at.with_extension("ran")).ok();
+                let expected = (at == script).then(|| format!("{} broker lead-h\n", at.display()));
+                assert_eq!(ran, expected, "{}: {out:?}", at.display());
+            }
+        }
+    }
+
+    /// Run by [`Replaced::by`] in a process of its own, whose binary it replaces.
     #[cfg(target_os = "linux")]
     #[test]
     fn start_after_replacing_this_binary_in_child() {
@@ -5390,6 +5445,7 @@ mod tests {
         let state = std::env::var_os("XDG_STATE_HOME").unwrap();
         std::fs::rename(reinstalled, std::env::current_exe().unwrap()).unwrap();
 
+        println!("runnable_exe: {:?}", runnable_exe().unwrap());
         let started = start(&Paths::under(Path::new(&state)), "lead-h");
 
         // The script takes no lock, so it reads as a broker that exited.
