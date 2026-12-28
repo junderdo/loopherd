@@ -3658,6 +3658,7 @@ fn wait_until(
     }
 }
 
+#[cfg(target_os = "linux")] // /proc
 #[test]
 fn an_isolated_servers_drop_kills_it_even_when_server_stop_cannot_spawn() {
     let child = Command::new("sleep").arg("60").spawn().unwrap();
