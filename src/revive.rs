@@ -11,7 +11,8 @@ use crate::broker::{self, LockHeld, RestartBroker, RestartRunning, StartBroker};
 use crate::herd::Paths;
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{
-    Agent, AgentNotReady, AgentStatus, Herdr, Pane, StartOutcome, Workspace, wait_for_shell_prompt,
+    Agent, AgentNotReady, AgentStatus, Herdr, Pane, StartOutcome, Workspace, wait_for_session,
+    wait_for_shell_prompt,
 };
 use crate::ledger::{AgentRecord, Ledger};
 use crate::lock::Lock;
@@ -1641,21 +1642,31 @@ fn revive_one(
         true => wait_for_shell_prompt(herdr, &pane_id, req.start_timeout, req.poll_interval),
         false => Ok(()),
     }
-    .and_then(|()| herdr.start_claude(&record.name, &pane_id, req.start_timeout, &args));
+    .and_then(|()| {
+        let deadline = Instant::now() + req.start_timeout;
+        let outcome = herdr.start_claude(&record.name, &pane_id, req.start_timeout, &args)?;
+        Ok((outcome, deadline))
+    });
     match started {
-        Ok(StartOutcome::Ready(agent)) => Outcome::Started {
-            pane_id,
-            tab_id,
-            workspace_id: workspace.id,
-            workspace_label: workspace.label,
-            session_id: agent.session_id,
-            blocked: false,
-            rearm: Rearm::NotSent,
-            unsandboxed,
-            sockets_unblocked,
-            lead_args,
-        },
-        Ok(StartOutcome::Blocked) => Outcome::Started {
+        Ok((StartOutcome::Ready(agent), deadline)) => {
+            let (agent, no_session) = wait_for_session(herdr, &record.name, agent, deadline);
+            warnings.extend(no_session.map(|why| {
+                format!("{why}; until herdr shows it, another revive can't tell it's alive")
+            }));
+            Outcome::Started {
+                pane_id,
+                tab_id,
+                workspace_id: workspace.id,
+                workspace_label: workspace.label,
+                session_id: agent.session_id,
+                blocked: false,
+                rearm: Rearm::NotSent,
+                unsandboxed,
+                sockets_unblocked,
+                lead_args,
+            }
+        }
+        Ok((StartOutcome::Blocked, _)) => Outcome::Started {
             pane_id,
             tab_id,
             workspace_id: workspace.id,
@@ -2833,6 +2844,44 @@ mod tests {
             vec!["--resume", "live", "--model", "opus"]
         );
         assert_eq!(ledger.0["a"].session_id.as_deref(), Some("live"));
+    }
+
+    #[test]
+    fn waits_for_herdr_to_know_the_session_of_a_member_it_reports_ready() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        herdr.session_after_gets = 3;
+        let mut ledger = ledger([record("a", cwd.path())]);
+        let (out, code) = run(&herdr, &mut ledger, &request());
+        assert_eq!((out.as_str(), code), ("resumed a w1:p1", 0));
+        assert_eq!(
+            herdr.agent("a").unwrap().session_id.as_deref(),
+            Some("sess-a")
+        );
+    }
+
+    #[test]
+    fn a_resumed_member_whose_session_herdr_never_shows_is_a_warning_and_keeps_the_recorded_one() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        // Arrives after about 5s of polls, well past the 1s start timeout.
+        herdr.session_after_gets = 25;
+        let mut ledger = ledger([record("a", cwd.path())]);
+        let req = ReviveRequest {
+            start_timeout: Duration::from_secs(1),
+            ..request()
+        };
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "warning a: herdr reported no session within 1s; \
+                 until herdr shows it, another revive can't tell it's alive\n\
+                 resumed a w1:p1",
+                0
+            )
+        );
+        assert_eq!(ledger.0["a"].session_id.as_deref(), Some("sess-a"));
     }
 
     #[test]
