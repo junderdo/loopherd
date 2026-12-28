@@ -13536,7 +13536,11 @@ mod tests {
     #[test]
     fn a_land_whose_gate_passes_without_naming_its_base_wakes_the_lead_and_merges_nothing() {
         let (world, _) = gating_world(&["true"]);
-        edit_herd(&world, |text| format!("{text}merge = true\n"));
+        // With no regates nothing re-reads the tip, so a baseless pass taken as
+        // a pass would merge here, not gate again and wait for a second reply.
+        edit_herd(&world, |text| {
+            format!("{text}merge = true\nregate_rounds = 0\n")
+        });
         let head = push_file(&world, "feat/x", "from-pr");
         let (_held, broker) = answering(
             &world,
