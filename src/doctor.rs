@@ -1711,10 +1711,18 @@ impl Runs<'_> {
     fn may_run_unclaimed(&self, paths: &Paths, lead: &AgentRecord, agent: &Agent) -> bool {
         match self.pane(agent) {
             PaneSight::NoRuntime => false,
-            PaneSight::Shown(foreground) if lead.process.is_some() => foreground
-                .iter()
-                .any(|&pid| self.may_have_settings(paths, &lead.name, pid)),
-            _ => true,
+            PaneSight::Shown(foreground) => {
+                let mut claudes = foreground
+                    .into_iter()
+                    .filter(|&pid| crate::process::runs_claude(self.procs, pid))
+                    .peekable();
+                if claudes.peek().is_none() {
+                    // With no claim to have died, its Claude may still be starting.
+                    return lead.process.is_none();
+                }
+                claudes.any(|pid| self.may_pass_settings(paths, &lead.name, pid))
+            }
+            PaneSight::Hidden | PaneSight::Unread => true,
         }
     }
 
@@ -1730,12 +1738,6 @@ impl Runs<'_> {
             },
             _ => PaneSight::Unread,
         }
-    }
-
-    /// Whether `pid` is a Claude that lead `name`'s settings were passed to,
-    /// or whose command line can't be read.
-    fn may_have_settings(&self, paths: &Paths, name: &str, pid: u32) -> bool {
-        crate::process::runs_claude(self.procs, pid) && self.may_pass_settings(paths, name, pid)
     }
 
     /// Whether `pid`'s command line passes lead `name`'s settings, or can't be
@@ -9272,6 +9274,34 @@ mod tests {
             found.iter().any(|p| p.contains("sandbox temp dir")),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn a_resumed_claude_of_a_lead_with_no_claim_is_judged_by_its_command_line() {
+        let mut m = machine(&ALL);
+        let (mut lead, exposed, herdr) = lead_resumed_unclaimed(&mut m);
+        let pin_warned = |found: &[String]| found.iter().any(|p| p.contains("sandbox temp dir"));
+        lead.process = None;
+        m.ledger(std::slice::from_ref(&lead));
+
+        // No command line to read: it may run under its pin.
+        let found = problems(&m, &herdr);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
+
+        let mut args = vec!["claude", "--resume", "s"];
+        args.extend(lead.claude_args.iter().map(String::as_str));
+        m.procs.set_cmdline(PANE_CLAUDE.pid, &args);
+        let found = problems(&m, &herdr);
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
+
+        // Revive's Claude never claimed, then herdr restarted and resumed it bare.
+        m.procs
+            .set_cmdline(PANE_CLAUDE.pid, &["claude", "--resume", "s"]);
+        let found = problems(&m, &herdr);
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
     }
 
     #[test]
