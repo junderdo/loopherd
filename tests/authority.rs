@@ -3178,8 +3178,15 @@ fn serve_with_an_unreadable_config_proceeds_on_a_machine_that_has_served() {
 /// Adds `body` to `desktop`'s log of herd `alpha` as its host does, while nothing serves it.
 #[cfg(unix)]
 fn logged_unserved(desktop: &Machine, write_id: &str, body: Value) -> usize {
+    logged_unserved_in("alpha", desktop, write_id, body)
+}
+
+/// [`logged_unserved`] in `herd`'s log.
+fn logged_unserved_in(herd: &str, desktop: &Machine, write_id: &str, body: Value) -> usize {
     use std::io::Write;
-    let journal = desktop.state().join("authority/log/alpha.journal");
+    let journal = desktop
+        .state()
+        .join(format!("authority/log/{herd}.journal"));
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&journal)
@@ -4093,4 +4100,82 @@ fn two_shepherds_on_one_machine_never_both_read_a_herd_of_any_kind() {
         let refused = "is shepherd-ann's, so shepherd's watch can't read it";
         assert!(err.contains(refused), "{herds:?}: {err}");
     }
+}
+
+#[test]
+fn a_shepherds_watch_leaves_a_shared_herd_to_its_keeper_but_no_private_one() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let (_, err, code) = desktop.run(&["pair", "--person", "alice"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+    let kept = format!(
+        "repo = {:?}\nkeeper = \"alice\"\n[template.card]\nparams = [\"n\"]\nname = \"x-{{n}}\"\n\
+         prompt = \"go\"\nmerged = \"true\"\n[queue]\ntemplate = \"card\"\nsource = \"echo 9\"\nmax = 2\n",
+        laptop.config()
+    );
+    for herd in ["mine", "zeta"] {
+        std::fs::write(laptop.config().join(format!("herds/{herd}.toml")), &kept).unwrap();
+    }
+    let ledger = laptop.state().join("ledger.json");
+    let mut members = read_json(&ledger);
+    for member in ["my-1", "z-1"] {
+        members[member]["template"] = "card".into();
+        members[member]["params"] = serde_json::json!({"n": "1"});
+    }
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    // Reads the authority's people, whom the watch looks the keeper up among.
+    let (herds, err, _) = laptop.run_loopherd(&["herds"], "");
+    assert!(herds.contains("keeper alice"), "{herds}{err}");
+
+    let mut said = String::new();
+    while !(said.contains("my-1 merged") && said.contains("z-1 merged")) {
+        let (out, err, code) = watch_as(&laptop, "shepherd", &["--timeout", "20"]);
+        assert_eq!(code, Some(0), "{said}{out}{err}");
+        said += &out;
+    }
+
+    let lines: Vec<&str> = said.lines().filter(|l| l.contains(" merged")).collect();
+    assert!(lines.contains(&"my-1 merged"), "{said}");
+    assert!(lines.contains(&"z-1 merged (keeper: alice)"), "{said}");
+}
+
+#[test]
+fn a_shared_herds_unanswered_phone_message_holds_up_none_to_a_followed_herd() {
+    let desktop = desktop_with_a_herd();
+    let (served, url) = serve(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+    let hosting = start_hosting(&laptop);
+    let start = Instant::now();
+    while !desktop.state().join("authority/log/zeta.journal").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "zeta isn't published"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // With no `loopherd host` for herd zeta, its claims go unanswered.
+    drop(hosting);
+    let listen = listen_address(&url);
+    let message = |herd: &str| {
+        let message = serde_json::json!({
+            "kind": "shepherd.message", "from": "dana", "at": "2026-12-21T10:00:00Z",
+            "about": herd, "text": format!("what needs me in {herd}?"),
+        });
+        let id = format!("authority:shepherd-message-{herd}");
+        logged_unserved_in(herd, &desktop, &id, message);
+    };
+    drop(served);
+    message("zeta");
+    let (served, _) = serve_on(&desktop, listen);
+    let (out, err, code) = watch_as(&laptop, "shepherd", &["--timeout", "8"]);
+    assert_eq!((out.as_str(), code), ("", Some(2)), "{err}");
+    drop(served);
+    message("alpha");
+    let (_served, _) = serve_on(&desktop, listen);
+
+    let (out, err, code) = watch_as(&laptop, "shepherd", &["--timeout", "40"]);
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("what needs me in alpha?"), "{out}{err}");
 }

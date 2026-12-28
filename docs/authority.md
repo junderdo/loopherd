@@ -266,8 +266,9 @@ On a machine with herds of its own, a command that names no herd does this:
 | `herd upgrade` | This machine's own |
 | `pause --all`, `resume --all` | This machine's own, naming the followed ones left alone |
 
-`herds`, `status` and `view` tag each herd `private`, `shared` or `followed
-from <device>`; a machine with no authority prints no tag. In `--json`,
+`herds` and `status` tag each herd `private`, `shared` or `followed from
+<device>`, and `view` tags the followed ones; a machine with no authority
+prints no tag. In `--json`,
 `status` gives each herd `sharing` (`private`, `shared` or `followed`), a
 shared or followed one `authority`, and a followed one `followed_from`.
 

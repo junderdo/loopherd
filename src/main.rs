@@ -2598,7 +2598,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
 
 /// How [`watch_followed`] ended.
 enum FollowedEnd {
-    Woke(FollowedWake),
+    Woke(Box<FollowedWake>),
     TimedOut,
     Rescoped,
 }
@@ -2765,7 +2765,9 @@ fn watch_followed(
         claims,
     )?;
     Ok(match woke {
-        joined::Ended::Woke(wake) => FollowedEnd::Woke(FollowedWake { wake, _held: held }),
+        joined::Ended::Woke(wake) => {
+            FollowedEnd::Woke(Box::new(FollowedWake { wake, _held: held }))
+        }
         joined::Ended::TimedOut => FollowedEnd::TimedOut,
         joined::Ended::Rescoped => FollowedEnd::Rescoped,
     })
@@ -2797,7 +2799,7 @@ struct FollowedWatch {
 enum FollowedNews {
     Reached,
     Unread(String),
-    Woke(FollowedWake),
+    Woke(Box<FollowedWake>),
 }
 
 impl FollowedWatch {
@@ -3839,8 +3841,7 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
             None => workspace_cwd().unwrap_or_default(),
         },
         view_pane,
-        followed: follows_herds()
-            .then(|| tui::followed::Followed::reading(|last| followed_snapshot(last))),
+        followed: follows_herds().then(|| tui::followed::Followed::reading(followed_snapshot)),
     };
     let forget = || {
         if let Some(view) = recorded
@@ -5232,11 +5233,15 @@ fn own_route(
             )
         }
         Some(_) => {
-            let place = joined::Place::new(state, &serve::joined(config)?.key);
+            let place = joined::Place::of(state, config, Some(&serve::joined(config)?.key));
             let (config, own) = (config.to_path_buf(), own.clone());
             (
                 std::sync::Arc::new(move || serve::joined(&config).map(connection)),
-                place.message_claims,
+                // The followed herds' watch holds the claims there as long as one goes unanswered.
+                match place.follows_any() {
+                    true => place.message_claims.join("shared"),
+                    false => place.message_claims,
+                },
                 // Asked in the watch's own thread, which reports members too.
                 std::sync::Arc::new(move |herd: &str| own.shares_so_far(herd)),
             )

@@ -2032,3 +2032,64 @@ fn a_queues_name_a_followed_herds_member_had_is_skipped_and_the_next_one_starts(
     assert_eq!(laptop.ledger()["pr-9"]["herd"], "mine");
     assert_eq!(laptop.ledger()["pr-8"]["herd"], "alpha");
 }
+
+/// Needs util-linux `script`, for a terminal to draw on.
+#[cfg(target_os = "linux")]
+#[test]
+fn view_shows_followed_herds_beside_this_machines_own_and_with_none() {
+    // The words a view of `laptop`'s draws in 6s, whatever moves the cursor between them.
+    let drawn = |laptop: &Laptop| {
+        let view = format!(
+            "stty rows 50 cols 160; exec timeout 6 '{}' view",
+            env!("CARGO_BIN_EXE_loopherd")
+        );
+        let mut command = laptop.loopherd();
+        let path = command.get_envs().find(|(key, _)| *key == "PATH");
+        let path = path.unwrap().1.unwrap().to_owned();
+        let envs: Vec<_> = (command.get_envs())
+            .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+            .collect();
+        command = Command::new("script");
+        let out = command
+            .args(["-qec", &view, "/dev/null"])
+            .env_clear()
+            .envs(envs)
+            .env("PATH", path)
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let mut words = String::new();
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        while let Some(at) = text.find("\x1b[") {
+            words += &text[..at];
+            words.push(' ');
+            let rest = &text[at + 2..];
+            let end = rest
+                .find(|c: char| c.is_ascii_alphabetic())
+                .unwrap_or(rest.len() - 1);
+            text = rest[end + 1..].to_string();
+        }
+        words + &text
+    };
+    let has = |shown: &str, words: &[&str]| {
+        let shown: Vec<&str> = shown.split_whitespace().collect();
+        for word in words {
+            assert!(shown.contains(word), "{word}: {shown:?}");
+        }
+    };
+    let laptop = with_all_three_kinds();
+    succeeded(&laptop.run(&["add", "mine", "pr", "7"], ""));
+    has(
+        &drawn(&laptop),
+        &["mine", "pr-7", "alpha", "followed", "desk", "stale", "pr-1"],
+    );
+
+    let follower = Laptop::new(desktop_member("pr-1"))
+        .synced()
+        .published_by("desk", false);
+    has(
+        &drawn(&follower),
+        &["alpha", "followed", "desk", "stale", "pr-1"],
+    );
+}
