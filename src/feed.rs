@@ -83,11 +83,28 @@ pub trait Reserve {
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CheckedBy {
     Authority,
     /// This machine, in the log of the authority it serves, which is down (D410).
     OwnLog,
+    /// This machine, in its records of a herd it publishes, and why not
+    /// through the authority (D508 item 16).
+    Here(String),
+}
+
+impl CheckedBy {
+    /// What a feed says once, when it wasn't the authority.
+    fn warning(&self) -> Option<String> {
+        match self {
+            CheckedBy::Authority => None,
+            CheckedBy::OwnLog => Some(AUTHORITY_DOWN.into()),
+            CheckedBy::Here(why) => Some(format!(
+                "warning: names were checked on this machine, as {}",
+                private_names::quoted(why)
+            )),
+        }
+    }
 }
 
 const AUTHORITY_DOWN: &str = "warning: the authority is down, so names were checked in this \
@@ -371,8 +388,9 @@ pub fn feed(
         }
         if let Some(reserve) = req.reserve {
             let answer = reserve.reserve(&req.herd, &name, task);
-            if matches!(answer, Ok((_, CheckedBy::OwnLog))) && !said_down {
-                lines.push(AUTHORITY_DOWN.into());
+            let checked_here = answer.as_ref().ok().and_then(|(_, by)| by.warning());
+            if let Some(warning) = checked_here.filter(|_| !said_down) {
+                lines.push(warning);
                 said_down = true;
             }
             match answer {
@@ -5470,7 +5488,7 @@ mod tests {
                 Some((_, host)) => Reserved::HeldBy(host.to_string()),
                 None => Reserved::Granted,
             };
-            Ok((reserved, self.checked_by))
+            Ok((reserved, self.checked_by.clone()))
         }
     }
 

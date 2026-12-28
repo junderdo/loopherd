@@ -1687,8 +1687,12 @@ impl Runs<'_> {
         }) else {
             return LeadRun::NotSandboxed;
         };
-        if crate::process::live(self.procs, lead.process).is_some() {
-            return LeadRun::Sandboxed;
+        if let Some(process) = crate::process::live(self.procs, lead.process) {
+            return if self.may_pass_settings(paths, name, process.pid) {
+                LeadRun::Sandboxed
+            } else {
+                LeadRun::NotSandboxed
+            };
         }
         // A sandbox's own pid namespace hides the lead's Claude, but not its herdr agent.
         match self.agents {
@@ -1729,13 +1733,17 @@ impl Runs<'_> {
     }
 
     /// Whether `pid` is a Claude that lead `name`'s settings were passed to,
-    /// or whose command line can't be read. herdr resumes one without them.
+    /// or whose command line can't be read.
     fn may_have_settings(&self, paths: &Paths, name: &str, pid: u32) -> bool {
-        crate::process::runs_claude(self.procs, pid)
-            && self
-                .procs
-                .cmdline(pid)
-                .is_none_or(|args| crate::sandbox::launched_with_settings(paths, name, &args))
+        crate::process::runs_claude(self.procs, pid) && self.may_pass_settings(paths, name, pid)
+    }
+
+    /// Whether `pid`'s command line passes lead `name`'s settings, or can't be
+    /// read. herdr resumes a Claude without them.
+    fn may_pass_settings(&self, paths: &Paths, name: &str, pid: u32) -> bool {
+        self.procs
+            .cmdline(pid)
+            .is_none_or(|args| crate::sandbox::launched_with_settings(paths, name, &args))
     }
 }
 
@@ -9165,6 +9173,33 @@ mod tests {
         silent.unreachable = true;
         let found = problems(&m, &silent);
         assert!(!found.contains(&exposed), "{found:?}");
+        assert!(!pin_warned(&found), "{found:?}");
+    }
+
+    #[test]
+    fn a_live_claimed_claude_is_judged_by_its_command_line() {
+        let mut m = machine(&ALL);
+        let (lead, exposed) = pinned_lead(&mut m, Path::new("/srv/elsewhere"));
+        let pin_warned = |found: &[String]| found.iter().any(|p| p.contains("sandbox temp dir"));
+        m.ledger(std::slice::from_ref(&lead));
+
+        // No command line to read: it may run under its pin.
+        let found = problems(&m, &herdr());
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
+
+        let mut args = vec!["claude", "--resume", "s"];
+        args.extend(lead.claude_args.iter().map(String::as_str));
+        m.procs.set_cmdline(PANE_CLAUDE.pid, &args);
+        let found = problems(&m, &herdr());
+        assert!(!found.contains(&exposed), "{found:?}");
+        assert!(pin_warned(&found), "{found:?}");
+
+        // herdr's own resume drops the settings, and its hook claims it all the same.
+        m.procs
+            .set_cmdline(PANE_CLAUDE.pid, &["claude", "--resume", "s"]);
+        let found = problems(&m, &herdr());
+        assert!(found.contains(&exposed), "{found:?}");
         assert!(!pin_warned(&found), "{found:?}");
     }
 

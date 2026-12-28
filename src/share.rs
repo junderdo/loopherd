@@ -166,6 +166,9 @@ struct Told {
     pid: u32,
     url: String,
     device: String,
+    /// Whether it records each name it grants here, which one before D510 doesn't say.
+    #[serde(default)]
+    records_grants: bool,
 }
 
 impl HostFile {
@@ -175,6 +178,7 @@ impl HostFile {
             pid: std::process::id(),
             url: sharing.url.clone(),
             device: sharing.device.clone(),
+            records_grants: true,
         };
         crate::joined::write_replacing(&path, &serde_json::to_string(&told)?)?;
         Ok(HostFile(path))
@@ -191,6 +195,19 @@ fn host_file(state: &Path) -> PathBuf {
     state.join("authority").join("host.json")
 }
 
+/// What the `loopherd host` running for `state` says it shares through, if it does.
+fn told(state: &Path) -> Option<Told> {
+    let holder = crate::lock::live_holder(&crate::host_loop::host_lock_path(state));
+    let text = std::fs::read_to_string(host_file(state)).ok()?;
+    let told: Told = serde_json::from_str(&text).ok()?;
+    holder.is_none_or(|pid| pid == told.pid).then_some(told)
+}
+
+/// Whether the `loopherd host` running for `state` records each name it grants there.
+pub fn records_grants(state: &Path) -> bool {
+    told(state).is_some_and(|told| told.records_grants)
+}
+
 /// Fails, saying how to fix it, unless a `loopherd host` runs that publishes
 /// what `sharing` lists.
 pub fn refuse_without_host(sharing: &Sharing) -> Result<()> {
@@ -200,14 +217,8 @@ pub fn refuse_without_host(sharing: &Sharing) -> Result<()> {
              running, then run this again"
         );
     }
-    let holder = crate::lock::live_holder(&crate::host_loop::host_lock_path(&sharing.state));
-    let told: Option<Told> = std::fs::read_to_string(host_file(&sharing.state))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok());
-    let shares = told.is_some_and(|told| {
-        told.url == sharing.url
-            && told.device == sharing.device
-            && holder.is_none_or(|pid| pid == told.pid)
+    let shares = told(&sharing.state).is_some_and(|told| {
+        told.url == sharing.url && told.device == sharing.device && told.records_grants
     });
     if !shares {
         bail!(

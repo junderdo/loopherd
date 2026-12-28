@@ -1005,8 +1005,20 @@ request it runs, and publishes nothing while `config.toml` can't be read. A herd
 the authority as it was last published: nothing updates or removes it, and
 requests sent to it get no answer.
 
-- **Feeding a shared herd** needs the authority and `loopherd host`, since it
-  reserves each name there. A private herd's feed needs neither.
+- **Feeding a shared herd** goes on while the authority or `loopherd host` is
+  down, from your shell or its lead ([D510](decisions/D510.md)). No other
+  machine grants names in it, so feed then checks each name in this
+  machine's own records, skips one granted to another machine, and prints
+  one line saying why:
+
+  ```text
+  warning: names were checked on this machine, as no `loopherd host` runs here; start it to publish them
+  ```
+
+  `loopherd host` publishes the names taken this way once it reaches the
+  authority again. It is `loopherd release` that needs the authority, to free
+  a name another machine was granted and never used. A private herd's feed
+  needs neither and prints nothing.
 - **`herd rename`** keeps the herd shared under its new name, and **`herd
   remove`** publishes the removal, then takes it off the list. Both need the
   authority, and change nothing without it. If either is interrupted, run it
@@ -1173,7 +1185,7 @@ date is still to come, a machine's clock is wrong: check them first
 It logs each name it takes, so a `serve` started meanwhile grants that name
 to no other machine. A `serve` that runs but doesn't answer still stops the
 feed, and so does an authority that a joined machine can't reach, for a herd
-it shares or follows. `doctor` on the host warns while `[authority] listen` is
+it follows. A herd it shares goes on (see "Feeding a shared herd" above). `doctor` on the host warns while `[authority] listen` is
 set and `serve` isn't running.
 
 - Turn off sleep on the host while you use it from elsewhere, or at least

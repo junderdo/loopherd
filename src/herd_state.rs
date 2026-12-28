@@ -65,13 +65,7 @@ pub fn reservation<'a>(
     let reservation = &state["reservations"][member];
     let host = reservation["host"].as_str()?;
     let at = reservation["at"].as_str().unwrap_or("an unknown time");
-    Some(Reservation {
-        member,
-        host,
-        at,
-        live: is_live(at, now),
-        dated_ahead: is_ahead(at, now),
-    })
+    Some(Reservation::new(member, host, at, now))
 }
 
 /// Whether a reservation made `at` may still be starting its member at `now`.
@@ -99,7 +93,18 @@ pub fn clears_too_soon(body: &Value, now: SystemTime) -> bool {
             .is_some_and(|at| is_live(at, now) || is_ahead(at, now))
 }
 
-impl Reservation<'_> {
+impl<'a> Reservation<'a> {
+    /// `host`'s of `member`, made `at`, as it stands at `now`.
+    pub fn new(member: &'a str, host: &'a str, at: &'a str, now: SystemTime) -> Self {
+        Reservation {
+            member,
+            host,
+            at,
+            live: is_live(at, now),
+            dated_ahead: is_ahead(at, now),
+        }
+    }
+
     /// Who holds the name, with how to free it once `host` looks to have
     /// given up on it.
     pub fn holder(&self) -> String {
