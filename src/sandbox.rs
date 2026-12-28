@@ -220,15 +220,13 @@ fn socket_filter(filters: impl Iterator<Item = Filter>, cwd: &Path, tmp: &Path) 
     let bound = std::os::unix::net::UnixListener::bind(&socket);
     #[cfg(windows)]
     let bound: std::io::Result<()> = Err(crate::platform::unsupported("a Unix socket"));
-    let _listener = match bound {
-        Ok(listener) => listener,
-        Err(e) => {
-            return open(
-                "no Unix socket to try its seccomp filter on".into(),
-                bind_fix(&e).into(),
-            );
-        }
-    };
+    // `bound` keeps the socket listening until every filter is tried.
+    if let Err(e) = &bound {
+        return open(
+            "no Unix socket to try its seccomp filter on".into(),
+            bind_fix(e).into(),
+        );
+    }
     let mut failed = None;
     for Filter {
         program,
