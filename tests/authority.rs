@@ -761,7 +761,10 @@ fn a_joined_laptop_reads_the_desktops_herds_live() {
 
     let (out, err, code) = laptop.run_loopherd(&["herds"], "");
     assert_eq!(code, Some(0), "{out}{err}");
-    assert!(out.starts_with("alpha  repo /r"), "{out}");
+    assert!(
+        out.starts_with("alpha  followed from 127.0.0.1  repo /r"),
+        "{out}"
+    );
     assert!(out.contains("\n  shepherd shepherd\n"), "{out}");
 
     let (out, err, code) = laptop.run_loopherd(&["reports"], "");
@@ -808,9 +811,8 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
     let (served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
 
-    let refused: [&[&str]; 6] = [
+    let refused: [&[&str]; 5] = [
         &["restart", "lh-1"],
-        &["view"],
         &["herd", "set", "alpha", "repo", "/x"],
         &["herd", "unset", "alpha", "max"],
         &["herd", "upgrade", "alpha"],
@@ -915,7 +917,8 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
     let (out, err, code) = laptop.run_loopherd(&["status"], "");
     assert_eq!(code, Some(1));
     // What it last synced, marked stale.
-    let shown = "shepherds\n  shepherd  unknown  1 herd\nalpha  stale since ";
+    let shown =
+        "shepherds\n  shepherd  unknown  1 herd\nalpha  followed from 127.0.0.1  stale since ";
     assert!(out.starts_with(shown), "{out}");
     assert!(out.contains("lh-1"), "{out}");
     let unreachable = "loopherd status: list the authority's herds: the authority is unreachable: ";
@@ -3897,5 +3900,197 @@ fn status_reaches_the_laptop(laptop: &Machine, herds: &[&str]) {
         }
         assert!(start.elapsed() < Duration::from_secs(10), "{out}{err}");
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `machine`'s herdr showing `members` working and each of `shepherds` in pane `w1:p-<name>`.
+fn herdr_with(machine: &Machine, members: &[&str], shepherds: &[&str]) {
+    let agent = |name: &str, pane: String, status: &str| {
+        serde_json::json!({
+            "name": name, "pane_id": pane, "tab_id": "w1:t1", "agent_status": status,
+            "agent_session": {"value": format!("s-{name}")},
+        })
+    };
+    let members = members
+        .iter()
+        .map(|m| agent(m, format!("w1:p-{m}"), "working"));
+    let shepherds = shepherds
+        .iter()
+        .map(|s| agent(s, format!("w1:p-{s}"), "idle"));
+    let agents: Vec<Value> = members.chain(shepherds).collect();
+    let list = serde_json::json!({"result": {"agents": agents}});
+    fakes::executable(
+        &machine.bin().join("herdr"),
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"agent list\") echo '{list}' ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    );
+}
+
+/// A laptop with private herd `mine`, whose member is `my-1`, and shared herd
+/// `zeta`, whose member is `z-1`, that follows every herd on `desktop`'s
+/// `serve` at `url`, with `rest` ending its `config.toml` and `key` herd `mine`'s file.
+fn with_herds_of_its_own(desktop: &Machine, url: &str, rest: &str, key: &str) -> Machine {
+    let laptop = Machine::new();
+    join_from(&laptop, desktop, url);
+    let config = config_of(&laptop);
+    std::fs::write(
+        laptop.config().join("config.toml"),
+        format!("{config}[shared]\nzeta = true\n{rest}"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(laptop.config().join("herds")).unwrap();
+    std::fs::create_dir_all(laptop.state()).unwrap();
+    for (herd, key) in [("mine", key), ("zeta", "")] {
+        let file = laptop.config().join(format!("herds/{herd}.toml"));
+        std::fs::write(file, format!("repo = \"/r\"\n{key}")).unwrap();
+    }
+    let record = |name: &str, herd: &str| {
+        serde_json::json!({
+            "name": name, "pane_id": format!("w1:p-{name}"), "session_id": format!("s-{name}"),
+            "repo": "/r", "worktree": null, "workspace": "w1", "prompt": null,
+            "prompt_sent": true, "created": "2026-12-17T00:00:00Z", "herd": herd,
+        })
+    };
+    let ledger = serde_json::json!({"my-1": record("my-1", "mine"), "z-1": record("z-1", "zeta")});
+    std::fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    herdr_with(&laptop, &["my-1", "z-1"], &["shepherd", "shepherd-ann"]);
+    let settings = laptop.claude().join("settings.json");
+    let args = ["install-hook", "--settings", settings.to_str().unwrap()];
+    let (out, err, code) = laptop.run_loopherd(&args, "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    laptop
+}
+
+/// `loopherd watch` with `args` in the pane of `machine`'s shepherd named `shepherd`.
+fn watch_as(machine: &Machine, shepherd: &str, args: &[&str]) -> (String, String, Option<i32>) {
+    let out = machine
+        .loopherd(&[&["watch"], args].concat())
+        .env("HERDR_PANE_ID", format!("w1:p-{shepherd}"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = |bytes| String::from_utf8_lossy(bytes).to_string();
+    (text(&out.stdout), text(&out.stderr), out.status.code())
+}
+
+#[test]
+fn one_watch_wakes_on_private_shared_and_followed_herds() {
+    let desktop = desktop_with_a_herd();
+    let (served, url) = serve(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+    let watch = |args: &[&str]| watch_as(&laptop, "shepherd", args);
+    let (out, err, code) = watch(&["--timeout", "3"]);
+    assert_eq!(code, Some(2), "{out}{err}");
+
+    for (machine, member) in [(&laptop, "my-1"), (&laptop, "z-1"), (&desktop, "lh-1")] {
+        report_of(machine, member, "question", "which base?");
+        let (out, err, code) = watch(&["--timeout", "30"]);
+        assert_eq!(code, Some(0), "{member}: {out}{err}");
+        assert!(out.contains(&format!("{member} question")), "{out}{err}");
+        assert_eq!(out.matches("question").count(), 1, "{out}");
+    }
+    report_of(&desktop, "lh-1", "question", "and now?");
+    let (out, err, code) = watch(&["mine", "alpha", "--timeout", "30"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("lh-1 question"), "{out}");
+    let (out, err, code) = watch(&["--timeout", "3"]);
+    assert_eq!((out.as_str(), code), ("", Some(2)), "{err}");
+
+    // With the authority down, then up again while the watch runs.
+    drop(served);
+    report_of(&laptop, "my-1", "question", "still there?");
+    let (out, err, code) = watch(&["--timeout", "30"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("my-1 question"), "{out}");
+    report_of(&desktop, "lh-1", "question", "back?");
+    std::thread::scope(|scope| {
+        let watching = scope.spawn(|| watch(&["--timeout", "45"]));
+        std::thread::sleep(Duration::from_secs(3));
+        let listen = url.trim_start_matches("https://");
+        let (_served, _) = serve_on(&desktop, listen);
+        let (out, err, code) = watching.join().unwrap();
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(out.contains("lh-1 question"), "{out}");
+        let unwatched = "the followed herds go unwatched until the authority answers";
+        assert_eq!(err.matches(unwatched).count(), 1, "{err}");
+    });
+}
+
+#[test]
+fn two_shepherds_on_one_machine_never_both_read_a_herd_of_any_kind() {
+    let desktop = desktop_with_a_herd();
+    let file = |herd: &str, key: &str| {
+        let file = desktop.config().join(format!("herds/{herd}.toml"));
+        std::fs::write(file, format!("repo = \"/r\"\n{key}")).unwrap();
+    };
+    file("beta", "shepherd = \"ann\"\n");
+    file("gamma", "shepherd = \"ann\"\n");
+    let mut ledger = read_json(&desktop.state().join("ledger.json"));
+    for (name, herd) in [("b-1", "beta"), ("g-1", "gamma")] {
+        let mut record = ledger["lh-1"].clone();
+        record["name"] = name.into();
+        record["herd"] = herd.into();
+        record["pane_id"] = format!("w1:p-{name}").into();
+        ledger[name] = record;
+    }
+    std::fs::write(desktop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    let (_served, url) = serve(&desktop);
+    // `mine` is ann's by its file, `zeta` the default's; of the followed ones,
+    // `alpha` is the default's and `beta` ann's by their files, and `gamma`
+    // the default's by this machine's config.toml alone.
+    let laptop = with_herds_of_its_own(
+        &desktop,
+        &url,
+        "[shepherds]\ngamma = \"shepherd\"\n",
+        "shepherd = \"ann\"\n",
+    );
+    let shepherds = ["shepherd", "shepherd-ann"];
+    for shepherd in shepherds {
+        let (out, err, code) = watch_as(&laptop, shepherd, &["--timeout", "3"]);
+        assert_eq!(code, Some(2), "{shepherd}: {out}{err}");
+    }
+
+    let members = ["my-1", "z-1", "lh-1", "b-1", "g-1"];
+    for member in members {
+        let machine = match member {
+            "my-1" | "z-1" => &laptop,
+            _ => &desktop,
+        };
+        report_of(machine, member, "question", "which base?");
+    }
+    let laptop = &laptop;
+    let read = std::thread::scope(|scope| {
+        let watches = shepherds.map(|shepherd| {
+            scope.spawn(move || {
+                let mut read = String::new();
+                loop {
+                    let (out, err, code) = watch_as(laptop, shepherd, &["--timeout", "6"]);
+                    read += &out;
+                    match code {
+                        Some(0) => {}
+                        Some(2) => return read,
+                        _ => panic!("{shepherd}: {out}{err}"),
+                    }
+                }
+            })
+        });
+        watches.map(|watch| watch.join().unwrap())
+    });
+    let asked = |read: &str| -> Vec<&str> {
+        let asked = members.iter().copied();
+        asked
+            .filter(|m| read.contains(&format!("{m} question")))
+            .collect()
+    };
+    assert_eq!(asked(&read[0]), ["z-1", "lh-1", "g-1"], "{}", read[0]);
+    assert_eq!(asked(&read[1]), ["my-1", "b-1"], "{}", read[1]);
+
+    for herds in [&["beta"][..], &["zeta", "beta"], &["mine"]] {
+        let args = [herds, &["--timeout", "1"]].concat();
+        let (out, err, code) = watch_as(laptop, "shepherd", &args);
+        assert_eq!((out.as_str(), code), ("", Some(1)), "{herds:?}: {err}");
+        let refused = "is shepherd-ann's, so shepherd's watch can't read it";
+        assert!(err.contains(refused), "{herds:?}: {err}");
     }
 }

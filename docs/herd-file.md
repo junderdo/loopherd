@@ -40,7 +40,8 @@ lock_wait_timeout = 24
 # keeper = "alice"
 # The shepherd over this herd is `shepherd-<this>`, set with `loopherd herd
 # set <herd> shepherd <name>`; only its watch reads the herd. Optional;
-# unset, the default shepherd, `shepherd` (D336, D354).
+# unset, the default shepherd, `shepherd` (D336, D354). A machine that follows
+# the herd can name another of its own in config.toml's [shepherds] (D508).
 # shepherd = "caelum"
 # The herd's gh account, which a prompt's or check's {gh_account} fills
 # with where a machine's [gh_accounts] names none. Optional; unset, the

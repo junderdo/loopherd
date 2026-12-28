@@ -315,6 +315,18 @@ impl OwnHerds {
         }
     }
 
+    /// Whether `herd` is known to be private on a machine with an authority,
+    /// where its keeper counts for nothing (D508).
+    pub fn keeps_private(&self, herd: &str) -> bool {
+        let file = crate::config::read(&self.config.join("config.toml"));
+        let authority = file.map(|file| file.authority).ok().flatten();
+        let paired = matches!(
+            authority,
+            Some(AuthoritySetting::Hosts(_) | AuthoritySetting::Joined(_))
+        );
+        paired && self.shares(herd).is_ok_and(|shared| !shared)
+    }
+
     fn stamp(&self, herd: &str) -> Stamp {
         let stores = EmbeddedAuthority::new(&self.state, Some(&self.config));
         let file = stores.herds().location(herd).ok()?;
@@ -736,6 +748,18 @@ mod tests {
     use crate::herd_log::{Appended, Event, InProcessLog, Snapshot};
     use crate::herdr::fake::FakeHerdr;
     use crate::ledger::{Ledger, MemLedger};
+
+    #[test]
+    fn only_a_herd_unshared_on_a_joined_machine_is_known_private() {
+        let dir = TempDir::new().unwrap();
+        let own = OwnHerds::new(dir.path().into(), dir.path().into(), "laptop".into());
+        let config = dir.path().join("config.toml");
+        let joined = "authority = \"https://192.0.2.1:7443\"\n[shared]\nzeta = true\n";
+        std::fs::write(&config, joined).unwrap();
+        assert!(own.keeps_private("mine") && !own.keeps_private("zeta"));
+        std::fs::write(&config, "").unwrap();
+        assert!(!own.keeps_private("mine"));
+    }
 
     /// A desk that serves its own authority, with nothing running `serve`,
     /// unless [`Desk::paired_to_remote`] made it.

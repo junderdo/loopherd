@@ -3624,6 +3624,22 @@ pub fn clash_check(url: &str, clash: &crate::joined::Clash) -> Check {
     )
 }
 
+/// `config.toml`'s `[shepherds]` names a shepherd for `herd`, which this
+/// machine doesn't follow, so nothing reads the entry (D508).
+pub fn unfollowed_shepherd_check(herd: &str) -> Check {
+    warning(
+        &format!("herd {herd} shepherd"),
+        format!(
+            "[shepherds] {herd} in config.toml does nothing: it is for a herd this machine \
+             follows, and it doesn't follow {herd}"
+        ),
+        format!(
+            "remove it from config.toml; for a herd of this machine's own, run \
+             loopherd herd set {herd} shepherd=<name>"
+        ),
+    )
+}
+
 /// On a machine whose `config.toml` serves an authority on `listen`: warns
 /// while its `serve`, per `running`, is down; `None` when it serves none.
 pub fn serve_check(listen: &[std::net::SocketAddr], running: Result<bool>) -> Option<Check> {

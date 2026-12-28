@@ -184,7 +184,30 @@ pub struct Request<'a> {
     pub shepherd: Option<&'a ShepherdName<'a>>,
     /// Where a shepherd's watch claims the messages an owner's phone sent it (D409).
     pub inbox: Option<&'a Inbox>,
+    /// Starts reading the herds this machine follows for the shepherd named,
+    /// asked only of a shepherd's watch; fails on one named that isn't its.
+    pub beside: Option<&'a StartBeside<'a>>,
 }
+
+/// The followed herds one shepherd's watch reads beside this machine's own
+/// (D508), without ever holding its polls up.
+pub trait Beside {
+    /// What woke it in them, if anything has yet.
+    fn poll(&mut self, warn: &mut dyn FnMut(&str)) -> Option<BesideWake>;
+    /// Whether one of them has work left, which holds off `all drained`.
+    fn has_work(&self) -> bool;
+}
+
+pub struct BesideWake {
+    pub lines: Vec<String>,
+    /// The phone's messages in them, which print last.
+    pub messages: Vec<String>,
+    /// Marks both read, once printed.
+    pub mark_read: Box<MarkRead>,
+}
+
+pub type StartBeside<'a> = dyn Fn(&str) -> Result<Box<dyn Beside>> + 'a;
+pub type MarkRead = dyn FnOnce(&mut dyn FnMut(&str)) -> Result<()>;
 
 pub type NotifyOwn<'a> = &'a dyn Fn(&[Waiting]);
 pub type KeptBy<'a> = dyn Fn(&str) -> Option<String> + 'a;
@@ -212,6 +235,7 @@ pub struct Wake {
     /// The shepherd's own context lines, with the shepherd the watch reads as.
     own_lines: Option<(String, Vec<ShepherdLine>)>,
     messages: Option<Printed>,
+    beside: Option<Box<MarkRead>>,
     /// Held until marked read, so an overlapping watch can't print it too.
     _only: Lock,
 }
@@ -224,6 +248,9 @@ impl Wake {
         shepherd: &dyn ShepherdRecord,
         warn: &mut dyn FnMut(String),
     ) -> Result<()> {
+        if let Some(mark_read) = self.beside {
+            mark_read(&mut |w| warn(w.to_string()))?;
+        }
         self.messages.as_ref().map_or(Ok(()), Printed::save)?;
         self.pending.into_iter().try_for_each(Pending::save)?;
         if let Some(fired) = self.fired {
@@ -266,6 +293,10 @@ pub fn watch(
         as_lead(name)?;
     }
     let only = watch_locks.take(&reader)?;
+    let mut beside = match (&reader, req.beside) {
+        (Reader::Shepherd(scope), Some(start)) => Some(start(&scope.name)?),
+        _ => None,
+    };
     let lead_watching = |lead: &str| watch_locks.running(lead).unwrap_or(false);
     // A Claude killed outright leaves its background watch running and holding the lock.
     let own_claude = match &reader {
@@ -711,8 +742,11 @@ pub fn watch(
             }
         }
         let claimed = claim_messages(req, &reader, ledger, &mut unclaimed, warn)?;
+        let followed = beside.as_mut().and_then(|beside| beside.poll(warn));
+        let followed_work = beside.as_ref().is_some_and(|beside| beside.has_work());
+        let quiet = lines.is_empty() && claimed.is_none() && followed.is_none();
         // A lock question this poll wrote wakes the next, before any `drained` ends the watch.
-        if !lock_asked.take() && lines.is_empty() && claimed.is_none() {
+        if !lock_asked.take() && quiet && !followed_work {
             let flight = Flight {
                 mailboxes,
                 seen_live: &seen_live,
@@ -744,7 +778,7 @@ pub fn watch(
             unled.fired.warn(warn);
         }
         let left = req.timeout.map(|t| t.saturating_sub(clock.elapsed()));
-        let woken = !lines.is_empty() || claimed.is_some();
+        let woken = !lines.is_empty() || claimed.is_some() || followed.is_some();
         let exiting = woken || left == Some(Duration::ZERO);
         let own_lines = exiting
             .then(|| shepherd_lines(ledger, req, &reader))
@@ -754,7 +788,7 @@ pub fn watch(
                 .iter()
                 .flat_map(|(_, own)| own.iter().map(|l| l.line.clone())),
         );
-        if !lines.is_empty() || claimed.is_some() {
+        if !lines.is_empty() || claimed.is_some() || followed.is_some() {
             if !waiting.is_empty() {
                 let entries = ledger.entries()?;
                 for event in &mut waiting {
@@ -790,9 +824,17 @@ pub fn watch(
                 warn(&format!("warning: label pane {pane}: {e:#}"));
             }
             let (told, messages) = claimed.map(|c| (c.lines, c.printed)).unzip();
-            let lines = shepherd_mail::wake(lines, told.unwrap_or_default());
+            let mut lines = shepherd_mail::wake(lines, vec![]);
+            let mut told = told.unwrap_or_default();
+            let beside = followed.map(|followed| {
+                lines.extend(followed.lines);
+                told.extend(followed.messages);
+                followed.mark_read
+            });
+            lines.extend(told);
             return Ok(Some(Wake {
                 lines,
+                beside,
                 messages,
                 waiting,
                 pending,
@@ -3767,6 +3809,7 @@ mod tests {
         kept_by: None,
         shepherd: None,
         inbox: None,
+        beside: None,
     };
 
     fn run(
@@ -4915,6 +4958,7 @@ mod tests {
         kept_by: None,
         shepherd: None,
         inbox: None,
+        beside: None,
     };
 
     /// One poll of a fresh watch.
@@ -12289,6 +12333,64 @@ mod tests {
         world.open_groom();
         world.pause();
         assert_eq!(world.once("w9:p0").unwrap(), ["cards drained"]);
+    }
+
+    /// Followed herds that wake a watch with `lines`, or with work left if `busy`.
+    struct Followed {
+        lines: Vec<String>,
+        busy: bool,
+        marked: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Beside for Followed {
+        fn poll(&mut self, _: &mut dyn FnMut(&str)) -> Option<BesideWake> {
+            let marked = self.marked.clone();
+            (!self.lines.is_empty()).then(|| BesideWake {
+                lines: std::mem::take(&mut self.lines),
+                messages: vec!["message 1 of alpha: hi".into()],
+                mark_read: Box::new(move |_| {
+                    marked.set(true);
+                    Ok(())
+                }),
+            })
+        }
+
+        fn has_work(&self) -> bool {
+            self.busy
+        }
+    }
+
+    #[test]
+    fn a_followed_herd_with_work_left_holds_off_all_drained_and_wakes_the_shepherds_watch() {
+        let world = Checked::drained();
+        let marked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let asked = RefCell::new(vec![]);
+        let woke = |lines: &[&str], busy: bool| {
+            let start = |shepherd: &str| -> Result<Box<dyn Beside>> {
+                asked.borrow_mut().push(shepherd.to_string());
+                Ok(Box::new(Followed {
+                    lines: lines.iter().map(|l| l.to_string()).collect(),
+                    busy,
+                    marked: marked.clone(),
+                }))
+            };
+            let dir = world.config.path().join("reports");
+            let req = Request {
+                beside: Some(&start),
+                ..world.shepherd_request()
+            };
+            run(&world.herdr, &world.ledger, &dir, &req, &mut steps(|_| {}))
+        };
+
+        assert_eq!(woke(&[], false).unwrap(), ["all drained"]);
+        assert_eq!(woke(&[], true), None);
+        assert!(!marked.get());
+        assert_eq!(
+            woke(&["lh-1 question"], true).unwrap(),
+            ["lh-1 question", "message 1 of alpha: hi"]
+        );
+        assert!(marked.get());
+        assert_eq!(*asked.borrow(), [SHEPHERD; 3]);
     }
 
     #[test]

@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::authority::ShepherdRecord;
-use crate::context::{SHEPHERD, SHEPHERD_PREFIX, check_shepherd_key, named_shepherd, shepherd_named};
+use crate::context::{
+    SHEPHERD, SHEPHERD_PREFIX, check_shepherd_key, named_shepherd, shepherd_named,
+};
 use crate::herd::{Paths, Shepherded};
 use crate::herdr::{Agent, Herdr, Renamed};
 use crate::process::{self, Procs};

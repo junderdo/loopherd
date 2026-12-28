@@ -50,7 +50,13 @@ impl Outlines {
     /// `gated`: every member waits while the lead's gates are open.
     pub fn title(&self, herd: &Herd, gated: bool, theme: Theme) -> Line<'static> {
         let outline = self.0.get(&herd.name);
+        let followed = (herd.sharing.as_ref()).filter(|tag| tag.is_followed());
         let slots = match outline {
+            _ if let Some(tag) = followed => {
+                let stale = herd.stale_since.as_deref().map(crate::away::stale_text);
+                let stale = stale.map(|stale| format!(" · {stale}"));
+                format!(" · {}{}", tag.text(), stale.unwrap_or_default())
+            }
             Some(Ok(Outline { max: Some(max), .. })) => {
                 format!(" · {}/{max} slots", herd.slots)
             }

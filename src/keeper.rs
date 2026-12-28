@@ -41,8 +41,8 @@ impl Roster {
     /// even while it shares no herd there, if they are known.
     pub fn joined(config_dir: &Path) -> Result<Roster> {
         let joined = crate::config::joined_authority(&config_dir.join("config.toml"));
-        let people = (joined.ok().flatten())
-            .and_then(|url| crate::serve::people_of(config_dir, &url).ok());
+        let people =
+            (joined.ok().flatten()).and_then(|url| crate::serve::people_of(config_dir, &url).ok());
         match people {
             Some(RemotePeople { people, you, .. }) => Ok(Roster { people, own: you }),
             None => Roster::read(config_dir),

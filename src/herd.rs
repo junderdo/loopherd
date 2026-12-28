@@ -1954,13 +1954,19 @@ pub struct Shepherded {
     pub problem: Option<String>,
 }
 
-/// Each herd with its shepherd, sorted by herd, a file failing `herds`'
+/// Each herd here and each one this machine follows with its shepherd, sorted by herd, a file failing `herds`'
 /// checks included while its `repo` and `shepherd` can still be read; and
 /// the line `herds` prints for each file whose shepherd can't be.
 pub fn shepherds(paths: &Paths) -> Result<(Vec<Shepherded>, Vec<String>)> {
-    let mut herds = Vec::new();
+    let kinds = crate::sharing::Kinds::read(paths.config_dir(), &paths.state);
+    let mut herds: Vec<Shepherded> =
+        kinds.map_or_else(Vec::new, |kinds| kinds.followed_herds(paths));
+    let followed: BTreeSet<String> = herds.iter().map(|h| h.herd.clone()).collect();
     let mut unknown = Vec::new();
     for herd in paths.definitions.names()? {
+        if followed.contains(&herd) {
+            continue;
+        }
         let (repo, key, problem) = match checked(&herd, paths) {
             Ok(parsed) => (parsed.repo, parsed.shepherd, None),
             Err(line) => match lenient_shepherd(paths, &herd) {
@@ -1978,7 +1984,21 @@ pub fn shepherds(paths: &Paths) -> Result<(Vec<Shepherded>, Vec<String>)> {
             problem,
         });
     }
+    herds.sort_by(|a, b| a.herd.cmp(&b.herd));
     Ok((herds, unknown))
+}
+
+/// The followed herd `herd` under `shepherd`, whose file is `text`; `None`
+/// while that names no repo to be read.
+pub fn followed(paths: &Paths, herd: &str, text: &str, shepherd: String) -> Option<Shepherded> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    let local = crate::config::read(&config_file(paths)).unwrap_or_default();
+    Some(Shepherded {
+        repo: local_repo(paths, &local, herd, table.get("repo")?.as_str()?),
+        herd: herd.into(),
+        shepherd,
+        problem: None,
+    })
 }
 
 /// The `repo` and valid `shepherd` key of a herd file that is TOML but fails

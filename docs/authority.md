@@ -260,9 +260,22 @@ On a machine with herds of its own, a command that names no herd does this:
 
 | Command | What it covers |
 |---|---|
-| `herds`, `status`, `reports`, `stats`, `revive` | This machine's own herds, then the followed ones |
-| `watch`, `view`, `herd upgrade` | This machine's own. Name the followed herds to watch those, in a watch of their own. |
+| `herds`, `status`, `reports`, `view` | All three kinds together, herds sorted by name. `view` only shows the followed ones. |
+| `watch` | All three kinds, of the herds [its shepherd](#which-shepherd-watches-a-herd) is over |
+| `stats`, `revive` | This machine's own herds, then the followed ones |
+| `herd upgrade` | This machine's own |
 | `pause --all`, `resume --all` | This machine's own, naming the followed ones left alone |
+
+`herds`, `status` and `view` tag each herd `private`, `shared` or `followed
+from <device>`; a machine with no authority prints no tag. In `--json`,
+`status` gives each herd `sharing` (`private`, `shared` or `followed`), a
+shared or followed one `authority`, and a followed one `followed_from`.
+
+**With the authority down**, private and shared herds show in full, and
+followed ones as last synced, each with `stale since <T>`. `status` and
+`herds` then exit 1 if there are any. A `watch` goes on over the private and
+shared herds, warns once that the followed ones go unwatched, and takes them
+up again when the authority answers.
 
 `follow` in `config.toml` says which of the authority's herds this machine
 follows. Without it, it follows every one; `[]` follows none:
@@ -270,6 +283,27 @@ follows. Without it, it follows every one; `[]` follows none:
 ```toml
 follow = ["alpha"]
 ```
+
+#### Which shepherd watches a herd
+
+A shepherd's `watch` reads the herds whose herd file's `shepherd` names it, or
+names none for the default shepherd, whichever kind they are
+([D336](decisions/D336.md)). A followed herd's file is on the machine that
+publishes it, so `config.toml` here can put another of this machine's
+shepherds over it:
+
+```toml
+[shepherds]
+alpha = "ann"
+```
+
+That gives followed herd `alpha` to `shepherd-ann` here, and to no other
+shepherd on this machine; `"shepherd"` names the default one. The entry counts
+for followed herds only: `doctor` warns of one for any other herd, whose
+shepherd its own file names. A running watch lets go of a followed herd that is
+moved to another shepherd. The other shepherd's watch takes up one moved in
+`config.toml` within seconds, and one moved in the herd's own file once that
+watch is next started.
 
 **Two herds with one name.** `init` and `herd rename` refuse a followed
 herd's name. If a followed herd and a herd file here still come to share one,
@@ -465,6 +499,10 @@ Give a herd a keeper on the host:
 ```bash
 loopherd herd set cards keeper '"alice"'
 ```
+
+A private herd's `keeper` counts for nothing, as nobody else sees the herd:
+this machine's shepherd acts on it, and `loopherd herds` warns of a `keeper`
+that names someone else.
 
 `loopherd herds` shows `keeper alice` under that herd, and warns of a
 keeper who is no one on the authority or was removed; until that's fixed,

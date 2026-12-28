@@ -14,7 +14,7 @@ use crate::report::{
     Body, Entry, MailboxFile, Mailboxes, Unreadable, current_run, local, unreadable_fix,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Mail {
     boxes: BTreeMap<String, Vec<Entry>>,
     /// Why each blocked member is blocked, as far as the read could tell.
@@ -78,6 +78,16 @@ impl Mail {
             }
         }
         mail
+    }
+
+    /// Adds `more`, a followed herd's; a member here keeps its own mailbox.
+    pub fn add(&mut self, more: Mail) {
+        for (name, entries) in more.boxes {
+            self.boxes.entry(name).or_insert(entries);
+        }
+        for (name, why) in more.blocks {
+            self.blocks.entry(name).or_insert(why);
+        }
     }
 
     /// Reads the last lines of each blocked member's pane that has no

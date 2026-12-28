@@ -1649,10 +1649,7 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
         return Ok(Route::Joined);
     };
     let entries = own.ledger().entries().unwrap_or_default();
-    let is_own = |herd: &str| {
-        let of = |r: &ledger::AgentRecord| r.herd.as_deref() == Some(herd);
-        place.is_own(herd) && (place.defines(herd) || entries.values().any(of))
-    };
+    let is_own = |herd: &str| owns(&place, &entries, herd);
     let private = |name: &str| {
         let record = entries.get(name);
         record.is_some_and(|r| place.is_own_member(r))
@@ -1779,18 +1776,13 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
                 herds.iter().partition(|herd| is_own(herd));
             return match (mine.is_empty(), theirs.is_empty()) {
                 (false, true) => whole(own),
-                (false, false) => bail!(
-                    "refused: one watch can't cover both this machine's own herds ({}) and the \
-                     others ({}); watch them separately",
-                    joined_names(&mine),
-                    joined_names(&theirs)
-                ),
+                (false, false) => whole(own.private_only(&place)),
                 _ => Ok(Route::Joined),
             };
         }
         _ => {}
     }
-    if place.own_herds().is_empty() {
+    if place.own_herds().is_empty() && !matches!(command, Command::View { .. }) {
         return Ok(Route::Joined);
     }
     let own = own.private_only(&place);
@@ -1822,9 +1814,14 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
     }
 }
 
-fn joined_names(names: &[&String]) -> String {
-    let names: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
-    names.join(", ")
+/// Whether `herd` is this machine's own: defined here, or with a member in `entries`.
+fn owns(
+    place: &joined::Place,
+    entries: &std::collections::BTreeMap<String, ledger::AgentRecord>,
+    herd: &str,
+) -> bool {
+    let of = |r: &ledger::AgentRecord| r.herd.as_deref() == Some(herd);
+    place.is_own(herd) && (place.defines(herd) || entries.values().any(of))
 }
 
 /// The member this process runs as: its lead, else its pane's.
@@ -2580,7 +2577,55 @@ fn run_joined_status(options: Options, json: bool) -> Result<i32> {
 }
 
 fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let mut woke = loop {
+        let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+        match watch_followed(herds, left, None, &|| {})? {
+            FollowedEnd::Woke(wake) => break wake,
+            FollowedEnd::TimedOut => return Ok(2),
+            FollowedEnd::Rescoped => {}
+        }
+    };
+    let (lines, messages) = woke.wake.take_lines();
+    let mut out = std::io::stdout().lock();
+    (lines.iter().chain(&messages))
+        .try_for_each(|line| writeln!(out, "{line}"))
+        .and_then(|()| out.flush())
+        .context("print the wake; left it unread")?;
+    (woke.wake).mark_read(&mut |warning| eprintln!("loopherd watch: warning: {warning}"))?;
+    Ok(0)
+}
+
+/// How [`watch_followed`] ended.
+enum FollowedEnd {
+    Woke(FollowedWake),
+    TimedOut,
+    Rescoped,
+}
+
+/// What woke a watch of followed herds, and their locks, held until it is marked read.
+struct FollowedWake {
+    wake: joined::Wake,
+    _held: Vec<lock::Lock>,
+}
+
+/// The shepherd's watch the followed herds are read beside.
+struct Alongside<'a> {
+    shepherd: &'a str,
+    open: &'a std::sync::atomic::AtomicBool,
+}
+
+/// Watches the followed `herds`, every one when empty, that are the calling
+/// lead's or shepherd's, or with `beside` that watch's shepherd's. Calls
+/// `reached` once the authority has answered.
+fn watch_followed(
+    herds: &[String],
+    timeout: Option<Duration>,
+    beside: Option<&Alongside>,
+    reached: &dyn Fn(),
+) -> Result<FollowedEnd> {
     let (mut authority, pairing) = joined_authority()?;
+    reached();
     for herd in herds {
         if !authority.states().contains_key(herd) {
             eprintln!(
@@ -2599,6 +2644,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         .ok();
     let lead = hosting
         .as_ref()
+        .filter(|_| beside.is_none())
         .and_then(own_lead)
         .map(|found| found.lead().to_string());
     let _only_watch_of_the_lead = hosting
@@ -2606,10 +2652,29 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         .zip(lead.as_deref())
         .map(|(hosting, lead)| hosting.watch_locks().hold_lead(lead))
         .transpose()?;
+    let session = Session::from_env();
+    let over = authority.place().shepherds();
+    let name = match (beside, &lead) {
+        (Some(beside), _) => Some(beside.shepherd.to_string()),
+        (None, Some(_)) => None,
+        (None, None) => Some(match &hosting {
+            Some(hosting) => shepherd_watching(&session, hosting)?,
+            // Which it is can't be told, and needn't be with the default over every herd.
+            None if over.values().all(|name| name == context::SHEPHERD) => context::SHEPHERD.into(),
+            None => bail!("can't tell which shepherd this session is"),
+        }),
+    };
+    if let Some(name) = &name {
+        refuse_out_of_scope(&over, herds, name)?;
+    }
+    let config = herd::config_dir_from_env();
     let watcher = joined::Watcher {
         lead: lead.as_deref(),
         here: label.as_deref(),
         herd_host: joined::url_host(&pairing.url),
+        shepherd: name.as_deref(),
+        config: config.as_deref(),
+        open: beside.map(|beside| beside.open),
     };
     // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
     let hosting = hosting.filter(|_| lead.is_none());
@@ -2618,8 +2683,10 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
     let mut held_herds = vec![];
     if let Some(hosting) = &hosting {
         let locks = hosting.watch_locks();
+        let default = context::SHEPHERD.to_string();
+        let ours = |herd: &&String| name.as_ref() == Some(over.get(*herd).unwrap_or(&default));
         let watched: Vec<&String> = match herds.is_empty() {
-            true => authority.states().keys().collect(),
+            true => authority.states().keys().filter(ours).collect(),
             false => herds.iter().collect(),
         };
         for herd in watched {
@@ -2651,7 +2718,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         None => None,
     };
     let shepherd = hosting.as_ref().and_then(|hosting| {
-        joined_shepherd(&Session::from_env(), hosting, herds)
+        joined_shepherd(&session, hosting, herds)
             .inspect_err(|e| {
                 eprintln!("loopherd watch: warning: phone messages go unclaimed here: {e:#}")
             })
@@ -2697,17 +2764,122 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         restarts,
         claims,
     )?;
-    let Some(wake) = woke else {
-        return Ok(2);
-    };
-    let mut out = std::io::stdout().lock();
-    wake.lines
-        .iter()
-        .try_for_each(|line| writeln!(out, "{line}"))
-        .and_then(|()| out.flush())
-        .context("print the wake; left it unread")?;
-    wake.mark_read(&mut |warning| eprintln!("loopherd watch: warning: {warning}"))?;
-    Ok(0)
+    Ok(match woke {
+        joined::Ended::Woke(wake) => FollowedEnd::Woke(FollowedWake { wake, _held: held }),
+        joined::Ended::TimedOut => FollowedEnd::TimedOut,
+        joined::Ended::Rescoped => FollowedEnd::Rescoped,
+    })
+}
+
+/// Fails on one of `named` that `over` gives another shepherd than `name`.
+fn refuse_out_of_scope(
+    over: &std::collections::BTreeMap<String, String>,
+    named: &[String],
+    name: &str,
+) -> Result<()> {
+    for herd in named {
+        if let Some(other) = over.get(herd).filter(|other| *other != name) {
+            bail!("herd {herd} is {other}'s, so {name}'s watch can't read it");
+        }
+    }
+    Ok(())
+}
+
+/// The followed herds as this machine's own shepherd's watch reads them: in
+/// a thread, since the authority may take long to answer, or not answer.
+struct FollowedWatch {
+    news: std::sync::mpsc::Receiver<FollowedNews>,
+    open: Arc<std::sync::atomic::AtomicBool>,
+    /// Why they aren't read now, as last warned.
+    unread: Option<String>,
+}
+
+enum FollowedNews {
+    Reached,
+    Unread(String),
+    Woke(FollowedWake),
+}
+
+impl FollowedWatch {
+    /// How long until an authority that was down is tried again.
+    const RETRY: Duration = Duration::from_secs(5);
+
+    /// Watches `herds`, every followed one when empty, as `shepherd`'s.
+    fn start(place: &joined::Place, herds: Vec<String>, shepherd: &str) -> Result<FollowedWatch> {
+        use std::sync::atomic::AtomicBool;
+
+        let over = place.shepherds();
+        refuse_out_of_scope(&over, &herds, shepherd)?;
+        // As last synced, until the authority answers.
+        let ours = over
+            .iter()
+            .filter(|(herd, name)| (herds.is_empty() || herds.contains(herd)) && *name == shepherd);
+        let mut ours = ours.filter_map(|(herd, _)| place.state(herd));
+        let open = Arc::new(AtomicBool::new(ours.any(|state| joined::has_work(&state))));
+        let (send, news) = std::sync::mpsc::channel();
+        let (shepherd, still_open) = (shepherd.to_string(), open.clone());
+        let watch = move || {
+            let beside = Alongside {
+                shepherd: &shepherd,
+                open: &still_open,
+            };
+            let reached = || drop(send.send(FollowedNews::Reached));
+            loop {
+                let news = match watch_followed(&herds, None, Some(&beside), &reached) {
+                    // The watch prints it and ends, and the next one reads on from there.
+                    Ok(FollowedEnd::Woke(wake)) => {
+                        let _ = send.send(FollowedNews::Woke(wake));
+                        return;
+                    }
+                    Ok(FollowedEnd::TimedOut | FollowedEnd::Rescoped) => continue,
+                    Err(e) => FollowedNews::Unread(format!("{e:#}")),
+                };
+                if send.send(news).is_err() {
+                    return;
+                }
+                std::thread::sleep(FollowedWatch::RETRY);
+            }
+        };
+        std::thread::Builder::new()
+            .name("followed herds".into())
+            .stack_size(STACK)
+            .spawn(watch)
+            .context("start watching the followed herds")?;
+        Ok(FollowedWatch {
+            news,
+            open,
+            unread: None,
+        })
+    }
+}
+
+impl watch::Beside for FollowedWatch {
+    fn poll(&mut self, warn: &mut dyn FnMut(&str)) -> Option<watch::BesideWake> {
+        while let Ok(news) = self.news.try_recv() {
+            match news {
+                FollowedNews::Reached => self.unread = None,
+                FollowedNews::Unread(why) => {
+                    let why = format!(
+                        "warning: the followed herds go unwatched until the authority answers: {why}"
+                    );
+                    watch::warn_once(&mut self.unread, Some(why), warn);
+                }
+                FollowedNews::Woke(mut woke) => {
+                    let (lines, messages) = woke.wake.take_lines();
+                    return Some(watch::BesideWake {
+                        lines,
+                        messages,
+                        mark_read: Box::new(move |warn| woke.wake.mark_read(warn)),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn has_work(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// The commands a lead's pane refuses, named, with why (D110). Commands a
@@ -3502,7 +3674,10 @@ fn status_of_both(own: &EmbeddedAuthority, options: Options, json: bool) -> Resu
     let said = mine.problem.take().map(|p| p + "\n").unwrap_or_default();
     let out = match followed {
         Ok((followed, mut read)) => {
-            mine.code = mine.code.max(read.code);
+            // With no followed herd, none is stale, whatever its authority answers.
+            if read.shown.is_none() || !followed.states().is_empty() {
+                mine.code = mine.code.max(read.code);
+            }
             read.code = mine.code;
             read.stderr = said + &read.stderr;
             if let Some(theirs) = read.shown.take() {
@@ -3664,6 +3839,8 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
             None => workspace_cwd().unwrap_or_default(),
         },
         view_pane,
+        followed: follows_herds()
+            .then(|| tui::followed::Followed::reading(|last| followed_snapshot(last))),
     };
     let forget = || {
         if let Some(view) = recorded
@@ -3689,6 +3866,54 @@ fn run_view(authority: EmbeddedAuthority, all: bool, strays: bool) -> Result<i32
         )
     };
     run_recorded(run, forget)
+}
+
+fn follows_herds() -> bool {
+    joined_url().is_some() && joined::Place::from_env().is_ok_and(|place| place.follows_any())
+}
+
+/// The followed herds for the view, or the `last` read of them when they can't be read at all.
+fn followed_snapshot(last: tui::followed::Snapshot) -> tui::followed::Snapshot {
+    use tui::followed::Snapshot;
+
+    let options = Options {
+        all: true,
+        strays: false,
+    };
+    let unread = |why: &str| {
+        let why = why.lines().next().unwrap_or_default();
+        Some(format!("followed herds: {why}"))
+    };
+    let read = joined_read_unsynced().and_then(|mut authority| {
+        // As JSON, whose members list their subagents, as the view does.
+        let read = joined::read_status(&mut authority, options, Format::Json)?;
+        Ok((authority, read))
+    });
+    let (authority, read) = match read {
+        Ok(read) => read,
+        Err(e) => {
+            return Snapshot {
+                problem: unread(&format!("{e:#}")),
+                ..last
+            };
+        }
+    };
+    let problem = match read.code {
+        0 => None,
+        _ => unread(&read.stderr),
+    };
+    let Some(mut shown) = read.shown else {
+        return Snapshot { problem, ..last };
+    };
+    tag(&mut shown, sharing::Kinds::from_env().as_ref());
+    let place = authority.place();
+    Snapshot {
+        mail: tui::mail::Mail::read(authority.mailboxes(), &place.mailboxes, &shown.view),
+        herds: shown.view.herds,
+        retired: shown.view.retired.unwrap_or_default(),
+        shepherds: place.shepherds(),
+        problem,
+    }
 }
 
 /// Runs a view, forgetting its record unless herdr stopping ended it. A panic
@@ -4785,7 +5010,10 @@ fn reports_of_both(own: &EmbeddedAuthority, mine: &Filter, theirs: &Filter) -> R
     Ok(code)
 }
 
-fn print_reports(read: report::Read, members: &std::collections::BTreeMap<String, ledger::AgentRecord>) {
+fn print_reports(
+    read: report::Read,
+    members: &std::collections::BTreeMap<String, ledger::AgentRecord>,
+) {
     for line in read.lines_naming_starters(members) {
         println!("{line}");
     }
@@ -4840,6 +5068,21 @@ fn run_watch(
         if !herd::is_name(herd) {
             bail!("{herd:?} is not a herd name");
         }
+    }
+    // A lead's watch reads its own herd alone.
+    let place = joined_url()
+        .filter(|_| own_lead(authority).is_none())
+        .and_then(|_| joined::Place::from_env().ok());
+    let entries = authority.ledger().entries()?;
+    let (herds, followed): (Vec<String>, Vec<String>) = (herds.iter().cloned())
+        .partition(|herd| (place.as_ref()).is_none_or(|place| owns(place, &entries, herd)));
+    let named = !herds.is_empty() || !followed.is_empty();
+    let place = place.filter(|place| match named {
+        true => !followed.is_empty(),
+        false => place.follows_any(),
+    });
+    let herds = &herds;
+    for herd in herds {
         if !authority.herds().defines(herd).unwrap_or(false) {
             eprintln!("loopherd watch: warning: no herd file for {herd}");
         }
@@ -4879,6 +5122,7 @@ fn run_watch(
         kept_by: None,
         shepherd: None,
         inbox: None,
+        beside: None,
     };
     // Which sessions were asked to hand off is noted on this host.
     let state = authority.local_paths().state.to_path_buf();
@@ -4892,10 +5136,12 @@ fn run_watch(
             eprintln!("loopherd watch: warning: keepers can't be read, so this watch keeps every herd: {e:#}")
         })
         .ok();
+    let own_herds = own_herds(herd_paths.config_dir(), &state);
     let kept_by = |herd: &str| -> Option<String> {
         let setting = herd::keeper(&herd_paths, herd).ok()?;
         let keeper = roster.as_ref()?.keeper(setting.as_deref());
-        keeper.elsewhere().map(str::to_string)
+        let elsewhere = keeper.elsewhere()?;
+        (!own_herds.keeps_private(herd)).then(|| elsewhere.to_string())
     };
     let shepherd = || {
         let cwd = std::env::current_dir().context("the current directory")?;
@@ -4910,7 +5156,13 @@ fn run_watch(
         })
     };
     let inbox = own_inbox(&herd_paths, &state);
+    let start_beside = |shepherd: &str| -> Result<Box<dyn watch::Beside>> {
+        let place = place.as_ref().context("this machine follows no herd")?;
+        let watch = FollowedWatch::start(place, followed.clone(), shepherd)?;
+        Ok(Box::new(watch))
+    };
     let req = watch::Request {
+        beside: (place.is_some()).then_some(&start_beside as &watch::StartBeside),
         inbox: Some(&inbox),
         shepherd: Some(&shepherd),
         kept_by: Some(&kept_by),
@@ -5029,12 +5281,13 @@ fn joined_shepherd(
         return Ok(None);
     };
     let paths = Paths::of(hosting).context("herd")?;
-    let mut own = paths.definitions.names()?;
-    own.retain(|herd| {
-        let key = herd::shepherd_key(&paths, herd);
-        (herds.is_empty() || herds.contains(herd))
-            && key.is_some_and(|key| context::shepherd_named(key.as_deref()) == name)
-    });
+    let names = paths.definitions.names()?;
+    let (over, _) = herd::shepherds(&paths)?;
+    let mut own: Vec<String> = (over.into_iter())
+        .filter(|h| h.shepherd == name && names.contains(&h.herd))
+        .map(|h| h.herd)
+        .collect();
+    own.retain(|herd| herds.is_empty() || herds.contains(herd));
     Ok(Some((name, own)))
 }
 
@@ -5079,6 +5332,11 @@ fn shepherd_here(session: &Session, authority: &EmbeddedAuthority) -> Result<Opt
     if member.is_some() {
         return Ok(None);
     }
+    shepherd_watching(session, authority).map(Some)
+}
+
+/// The shepherd a watch in `session` runs as.
+fn shepherd_watching(session: &Session, authority: &EmbeddedAuthority) -> Result<String> {
     let paths = Paths::of(authority).context("herd")?;
     let cwd = session.cwd.as_deref().context("the current directory")?;
     shepherd_claim::watching(&shepherd_claim::Ground {
@@ -5086,11 +5344,10 @@ fn shepherd_here(session: &Session, authority: &EmbeddedAuthority) -> Result<Opt
         herdr: session.herdr,
         procs: session.procs,
         shepherd: authority.shepherd(),
-        pane,
+        pane: session.pane.as_deref(),
         cwd,
         sleep: &std::thread::sleep,
     })
-    .map(Some)
 }
 
 /// `gh` while `config`'s `[notify]` would send a merge alert, else `None`,
@@ -5628,11 +5885,14 @@ fn run_doctor(
     };
     if let Some(joined) = joined_url() {
         let (check, listed) = authority_check(&joined.url);
+        let answered = check.status == doctor::Status::Ok;
         checks.push(check);
         if let (Ok(setup), Ok(place)) = (&setup, joined::Place::from_env()) {
             let only = |clash: &joined::Clash| herd.as_ref().is_none_or(|h| *h == clash.herd);
             let clashes = place.clashing(&listed).into_iter().filter(only);
             checks.extend(clashes.map(|clash| doctor::clash_check(&joined.url, &clash)));
+            let unfollowed = place.unfollowed_shepherds(answered.then_some(&listed));
+            checks.extend(unfollowed_shepherds(&unfollowed, herd.as_deref()));
             // This machine's own herds' members send the authority nothing.
             let followed = setup.authority.followed_only(&place);
             let running = host_loop::host_running(&setup.paths.state);
@@ -5662,6 +5922,12 @@ fn run_doctor(
             }),
         }
     }
+    if let (Ok(setup), None) = (&setup, joined_url()) {
+        // It follows no herd. One that can't be read fails a check of its own.
+        let file = config::read(&setup.paths.config_dir().join("config.toml")).unwrap_or_default();
+        let named: Vec<String> = file.shepherds.into_keys().collect();
+        checks.extend(unfollowed_shepherds(&named, herd.as_deref()));
+    }
     if let Ok(setup) = &setup {
         let listen = config::authority_listen(&setup.paths.config_dir().join("config.toml"));
         let running = serve::is_served(&serve::log_dir(&setup.paths.state));
@@ -5672,6 +5938,16 @@ fn run_doctor(
         false => print!("{}", doctor::text(&checks, verbose)),
     }
     Ok(doctor::exit_code(&checks))
+}
+
+/// The checks of `herds`, those only `[shepherds]` names, or of `only` alone.
+fn unfollowed_shepherds(herds: &[String], only: Option<&str>) -> Vec<doctor::Check> {
+    let shown = herds
+        .iter()
+        .filter(|herd| only.is_none_or(|only| only == *herd));
+    shown
+        .map(|herd| doctor::unfollowed_shepherd_check(herd))
+        .collect()
 }
 
 /// Every doctor check but `--trackers`' and the joined authority's.
@@ -7493,9 +7769,12 @@ fn herds_of_both(own: &EmbeddedAuthority, settings: Option<PathBuf>, url: &str) 
     let mut listing = own_listing(own, &paths, settings)?;
     match followed_listing(url) {
         Ok(theirs) => {
+            // An authority that is down leaves nothing here stale when it has no herd here.
+            if !theirs.herds.is_empty() {
+                listing.code = listing.code.max(theirs.code);
+            }
             listing.herds.extend(theirs.herds);
             listing.herds.sort_by(|(a, _), (b, _)| a.cmp(b));
-            listing.code = listing.code.max(theirs.code);
         }
         Err(e) => {
             eprintln!("loopherd herds: {e:#}");

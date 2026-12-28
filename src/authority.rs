@@ -2890,6 +2890,8 @@ fn c() {}
         // the broker's restart claims; `Paths.definitions_dir`: the lead
         // sandbox's rule letting a lead read the herd definitions.
         ("herd.rs", "of"),
+        // Which herds this host follows, by the folds under its state dir.
+        ("sharing.rs", "read_for"),
         // The LFS lock ledger, shared by every herd on this host (D299).
         ("main.rs", "run_lock"),
         // A joined machine's outbox, which only this host sends from.
@@ -3011,6 +3013,8 @@ fn c() {}
         // Which herds this host follows, by the folds under its state dir, for a join.
         ("main.rs", "run_authority"),
         ("main.rs", "run_doctor"),
+        // As above, for the shepherds over them.
+        ("herd.rs", "shepherds"),
         // The LFS lock ledger, shared by every herd on this host (D299).
         ("feed.rs", "take_locks"),
         ("feed.rs", "release_unstarted"),

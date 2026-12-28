@@ -10,6 +10,7 @@ use serde::{Serialize, Serializer};
 use crate::addressed::OwnHerds;
 use crate::authority::EmbeddedAuthority;
 use crate::config::AuthoritySetting;
+use crate::herd::{Paths, Shepherded};
 use crate::joined::Place;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,10 @@ impl Tag {
             kind: Kind::Followed(device.into()),
             authority: Some(authority.into()),
         }
+    }
+
+    pub fn is_followed(&self) -> bool {
+        matches!(self.kind, Kind::Followed(_))
     }
 
     pub fn text(&self) -> String {
@@ -116,6 +121,16 @@ impl Kinds {
     pub fn read_for(authority: &EmbeddedAuthority) -> Option<Kinds> {
         let local = authority.local_paths();
         Kinds::read(local.config?, local.state)
+    }
+
+    /// Each herd this machine follows, with the shepherd over it here.
+    pub fn followed_herds(&self, paths: &Paths) -> Vec<Shepherded> {
+        let shepherds = self.place.shepherds().into_iter();
+        let followed = shepherds.filter_map(|(herd, shepherd)| {
+            let text = self.place.definition(&herd)?;
+            crate::herd::followed(paths, &herd, &text, shepherd)
+        });
+        followed.collect()
     }
 
     /// `herd`'s, `None` while the authority can't say whether this machine,
