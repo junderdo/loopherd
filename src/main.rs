@@ -105,6 +105,7 @@ mod watch;
 mod worker_sandbox;
 mod worktree;
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -113,7 +114,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::error::ErrorKind;
@@ -2916,6 +2917,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
         HerdAction::Rename { old, new } => {
             let mut authority = authority?;
             refuse_followed_name(&new)?;
+            refuse_rename_before_conversion(&paths, &old, &new)?;
             let stores = authority.clone();
             let shared = shared_as(&paths, &old)?;
             let publishing = shared.as_ref().map(|s| s.ground(&stores));
@@ -2965,8 +2967,8 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                      `loopherd authority join <url>` joins one{}",
                     match config::hosted_authority(&config.join("config.toml"))? {
                         Some(_) =>
-                            ", or start `loopherd host`, which publishes every herd here \
-                                    until it has rewritten [authority] url",
+                            ", or start `loopherd host`, which rewrites [authority] url, \
+                             and until it can publishes only herds already published from here",
                         None => "",
                     }
                 );
@@ -3042,6 +3044,31 @@ fn shared_as(paths: &Paths, herd: &str) -> Result<Option<Here>> {
         true => Here::read(paths).map(Some),
         false => Ok(None),
     }
+}
+
+/// Fails, on a machine whose `config.toml` has the old `[authority] url`, when
+/// `old` or `new` is a herd published from here: nothing there records that
+/// `new` is `old`, so it would be private, or a private `old` published.
+fn refuse_rename_before_conversion(paths: &Paths, old: &str, new: &str) -> Result<()> {
+    let config = paths.config_dir();
+    let Some(url) = config::hosted_authority(&config.join("config.toml"))? else {
+        return Ok(());
+    };
+    const FIRST: &str = "start `loopherd host`, which rewrites [authority] url in config.toml, \
+                         then run this again";
+    let own = own_herds(config);
+    for herd in [old, new] {
+        let published = own.shares(herd).with_context(|| {
+            format!("refused: can't tell whether {herd} is published from here; {FIRST}")
+        })?;
+        if published {
+            bail!(
+                "refused: {herd} is published on {url} from here, and a rename can't be \
+                 published yet; {FIRST}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Takes `herd`, about to be written or renamed to and defined here by no
@@ -4832,13 +4859,24 @@ fn run_watch(
 /// Where this machine's watch claims its owner's messages.
 fn own_inbox(paths: &Paths, state: &Path) -> shepherd_inbox::Inbox {
     let (config, state) = (paths.config_dir().to_path_buf(), state.to_path_buf());
-    shepherd_inbox::Inbox::routed(move || own_route(&config, &state))
+    let own = own_herds(&config);
+    shepherd_inbox::Inbox::routed(move || own_route(&config, &state, &own))
+}
+
+/// What tells which herds the machine configured in `config` publishes.
+fn own_herds(config: &Path) -> Arc<addressed::OwnHerds> {
+    let label = serve::host_label(Some(config)).unwrap_or_default();
+    Arc::new(addressed::OwnHerds::new(config.to_path_buf(), label))
 }
 
 /// The `serve` this machine runs, or once it publishes any herd to a remote
 /// authority that one, which is asked for no private herd, not even by name.
 /// `None` while `config.toml` can't be read, which others warn of.
-fn own_route(config: &Path, state: &Path) -> Result<Option<shepherd_inbox::Route>> {
+fn own_route(
+    config: &Path,
+    state: &Path,
+    own: &Arc<addressed::OwnHerds>,
+) -> Result<Option<shepherd_inbox::Route>> {
     let Ok(publishes_to) = config::publishing_authority(&config.join("config.toml")) else {
         return Ok(None);
     };
@@ -4854,13 +4892,11 @@ fn own_route(config: &Path, state: &Path) -> Result<Option<shepherd_inbox::Route
         }
         Some(_) => {
             let place = joined::Place::new(state, &serve::joined(config)?.key);
-            let (config, shares) = (config.to_path_buf(), config.to_path_buf());
+            let (config, own) = (config.to_path_buf(), own.clone());
             (
                 std::sync::Arc::new(move || serve::joined(&config).map(connection)),
                 place.message_claims,
-                std::sync::Arc::new(move |herd: &str| {
-                    addressed::OwnHerds::shares(&shares, herd).unwrap_or(false)
-                }),
+                std::sync::Arc::new(move |herd: &str| own.shares(herd).unwrap_or(false)),
             )
         }
     };
@@ -6010,17 +6046,8 @@ fn serve_log(
     }
     let never = Arc::new(AtomicBool::new(false));
     let (label, people) = (Writer::Authority, People::Local);
-    run_host_loop(
-        &*log,
-        None,
-        label,
-        None,
-        people,
-        REQUEST_POLL,
-        Publishes::Every,
-        never,
-    )
-    .context("run requests and publish the herds")?;
+    run_host_loop(&*log, None, label, None, people, REQUEST_POLL, None, never)
+        .context("run requests and publish the herds")?;
     Ok(0)
 }
 
@@ -6048,24 +6075,8 @@ fn run_host() -> Result<i32> {
     let _held = host_loop::take_host_lock(&paths.state)?;
     let stop = Arc::new(AtomicBool::new(false));
     stop_signal::catch(stop.clone())?;
-    if hosted.is_some()
-        && let Err(e) = convert_hosting(&paths, &url)
-    {
-        eprintln!(
-            "loopherd host: warning: {} keeps [authority] url, which publishes every herd here, \
-             until the next start can share them one by one: {e:#}",
-            config.display()
-        );
-        let pairing = serve::joined(config_dir)?;
-        eprintln!(
-            "hosting this machine's herds on {url} as {}",
-            pairing.device
-        );
-        // The loop ends itself once `config.toml` has another form.
-        let over = Arc::new(AtomicBool::new(false));
-        run_until(&stop, &over, || {
-            run_publishing(&paths, &pairing, None, over.clone())
-        })?;
+    if hosted.is_some() {
+        convert_until_done(&paths, &serve::joined(config_dir)?, &stop)?;
         if stop.load(Ordering::SeqCst) {
             eprintln!("stopped hosting on {url}");
             return Ok(0);
@@ -6077,7 +6088,6 @@ fn run_host() -> Result<i32> {
                 config.display()
             );
         }
-        eprintln!("{} now shares herds one by one", config.display());
     }
     let label = serve::host_label(Some(config_dir)).unwrap_or_default();
     let place = joined::Place::from_env()?;
@@ -6105,7 +6115,7 @@ fn run_host() -> Result<i32> {
         // Its own, as the loop ends itself once nothing is shared.
         let over = Arc::new(AtomicBool::new(false));
         run_until(&stop, &over, || {
-            run_publishing(&paths, &pairing, Some(sharing.clone()), over.clone())
+            run_publishing(&paths, &pairing, sharing.clone(), over.clone())
         })?;
     }
     eprintln!("stopped hosting on {url}");
@@ -6139,33 +6149,128 @@ fn sharing_of(paths: &Paths, pairing: &serve::Joined) -> share::Sharing {
         url: pairing.url.clone(),
         key: pairing.key,
         device: pairing.device.clone(),
+        hosted: None,
     }
 }
 
-/// Rewrites `[authority] url = "<url>"` as joined to `url` and sharing, whole,
-/// the herds here it publishes already (D508 item 14), and prints what it
-/// wrote. Changes nothing when the authority can't say which those are.
-fn convert_hosting(paths: &Paths, url: &str) -> Result<()> {
-    let config = paths.config_dir().join("config.toml");
-    let pairing = serve::joined(paths.config_dir())?;
-    let device = Writer::Device(pairing.device.clone());
-    let defined = paths.definitions.names()?;
-    let listed = herd_log::HerdLog::herds(&pairing.log)
-        .map_err(|e| anyhow!(e))
-        .context("ask which herds it publishes")?;
-    let (mut published, mut private) = (vec![], vec![]);
-    for herd in defined {
-        let ours = listed.contains(&herd)
-            && host_loop::requests::last_publisher(&pairing.log, &herd)
-                .map_err(|e| anyhow!(e))
-                .with_context(|| format!("ask who publishes {herd}"))?
-                .is_some_and(|publisher| publisher == device);
-        match ours {
-            true => published.push(herd),
-            false => private.push(herd),
+/// How long a host waits before it tries again to convert `[authority] url`.
+const CONVERT_RETRY: Duration = Duration::from_secs(5);
+
+/// How one try at converting `[authority] url` ended.
+enum Tried {
+    /// `config.toml` has another form, by this try or by hand.
+    Converted,
+    /// It still has the old one, for this reason. The herds here that are
+    /// published from here already, when the authority could say.
+    Not(anyhow::Error, Option<BTreeSet<String>>),
+}
+
+/// Converts `config.toml`'s `[authority] url`, trying again until that works,
+/// someone rewrites the file by hand, or `stop` is set. Meanwhile publishes
+/// the herds published from here already, and no other (D508 item 14).
+fn convert_until_done(paths: &Paths, pairing: &serve::Joined, stop: &AtomicBool) -> Result<()> {
+    let mut warned = None;
+    let mut tried = || {
+        let tried = convert_hosting(paths, pairing);
+        if let Tried::Not(why, _) = &tried {
+            let why = format!("{why:#}");
+            // The rest names a temp file, another one at each try.
+            let cause = why
+                .split(" at path ")
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            if warned.as_ref() != Some(&cause) {
+                eprintln!(
+                    "loopherd host: warning: {} keeps [authority] url, and this host keeps \
+                     trying to rewrite it; until then only herds already published from here \
+                     are published, and any other is private: {why}",
+                    config_of(paths).display()
+                );
+                warned = Some(cause);
+            }
         }
+        tried
+    };
+    // Until the next try is due, or something else is to be done first.
+    let wait = |over: &AtomicBool| {
+        let start = Instant::now();
+        let rewritten = || {
+            let hosted = config::hosted_authority(&config_of(paths));
+            hosted.is_ok_and(|url| url.as_ref() != Some(&pairing.url))
+        };
+        while !stop.load(Ordering::SeqCst)
+            && !over.load(Ordering::SeqCst)
+            && start.elapsed() < CONVERT_RETRY
+            && !rewritten()
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    while !stop.load(Ordering::SeqCst) {
+        let published = match tried() {
+            Tried::Converted => return Ok(()),
+            Tried::Not(_, published) => published.unwrap_or_default(),
+        };
+        let over = Arc::new(AtomicBool::new(false));
+        if published.is_empty() {
+            wait(&over);
+            continue;
+        }
+        let herds: Vec<&str> = published.iter().map(String::as_str).collect();
+        let (herds, url, device) = (herds.join(", "), &pairing.url, &pairing.device);
+        eprintln!("publishing {herds} on {url} as {device}");
+        let sharing = share::Sharing {
+            hosted: Some(Arc::new(published)),
+            ..sharing_of(paths, pairing)
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) && !over.load(Ordering::SeqCst) {
+                    wait(&over);
+                    if !over.load(Ordering::SeqCst) && matches!(tried(), Tried::Converted) {
+                        break;
+                    }
+                }
+                over.store(true, Ordering::SeqCst);
+            });
+            let ran = run_publishing(paths, pairing, sharing, over.clone());
+            over.store(true, Ordering::SeqCst);
+            ran
+        })?;
     }
-    config::convert_hosted_authority(&config, url, &published)?;
+    Ok(())
+}
+
+fn config_of(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("config.toml")
+}
+
+/// Rewrites `[authority] url = "<url>"` as joined to that URL and sharing,
+/// whole, the herds here it publishes already (D508 item 14), and prints what
+/// it wrote. Changes nothing when the authority can't say which those are.
+fn convert_hosting(paths: &Paths, pairing: &serve::Joined) -> Tried {
+    let (config, url) = (config_of(paths), &pairing.url);
+    let hosts = || match config::hosted_authority(&config) {
+        Ok(hosted) => Ok(hosted.as_ref() == Some(url)),
+        Err(e) => Err(e),
+    };
+    match hosts() {
+        Ok(true) => {}
+        Ok(false) => return Tried::Converted,
+        Err(e) => return Tried::Not(e, None),
+    }
+    let (published, private) = match published_here(paths, pairing) {
+        Ok(told) => told,
+        Err(e) => return Tried::Not(e, None),
+    };
+    if let Err(e) = config::convert_hosted_authority(&config, url, &published) {
+        return match hosts() {
+            // Rewritten by hand meanwhile.
+            Ok(false) => Tried::Converted,
+            _ => Tried::Not(e, Some(published.into_iter().collect())),
+        };
+    }
     let shared = published.iter().map(|herd| format!("{herd} = true"));
     let shared: Vec<String> = shared.collect();
     println!(
@@ -6182,25 +6287,37 @@ fn convert_hosting(paths: &Paths, url: &str) -> Result<()> {
              `loopherd herd share {herd}` shares it"
         );
     }
-    Ok(())
+    Tried::Converted
 }
 
-/// Publishes this machine's herds through `pairing`, those of `sharing` or,
-/// while `config.toml` hosts them there, every one, and runs the requests
-/// written there, until `stop` is set.
+/// The herds defined here that this machine publishes through `pairing`
+/// already, and the others.
+fn published_here(paths: &Paths, pairing: &serve::Joined) -> Result<(Vec<String>, Vec<String>)> {
+    let device = Writer::Device(pairing.device.clone());
+    let listed = herd_log::HerdLog::herds(&pairing.log)
+        .map_err(|e| anyhow!(e))
+        .context("ask which herds it publishes")?;
+    let (mut published, mut private) = (vec![], vec![]);
+    for herd in paths.definitions.names()? {
+        let ours = host_loop::requests::published_by(&device, &pairing.log, &listed, &herd)
+            .map_err(|e| anyhow!(e))
+            .with_context(|| format!("ask who publishes {herd}"))?;
+        match ours {
+            true => published.push(herd),
+            false => private.push(herd),
+        }
+    }
+    Ok((published, private))
+}
+
+/// Publishes this machine's herds that `sharing` shares through `pairing`, and
+/// runs the requests written there, until `stop` is set.
 fn run_publishing(
     paths: &Paths,
     pairing: &serve::Joined,
-    sharing: Option<share::Sharing>,
+    sharing: share::Sharing,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
-    let publishes = match sharing {
-        Some(sharing) => Publishes::Shared(sharing),
-        None => Publishes::Hosted(share::Hosted {
-            config_dir: paths.config_dir().to_path_buf(),
-            url: pairing.url.clone(),
-        }),
-    };
     run_host_loop(
         &pairing.log,
         Some(following_as_host(pairing.log.clone())),
@@ -6208,7 +6325,7 @@ fn run_publishing(
         Some(host_places(paths, &pairing.key)),
         People::Remote,
         HOST_POLL,
-        publishes,
+        Some(sharing),
         stop,
     )
 }
@@ -6281,18 +6398,9 @@ const REQUEST_POLL: Duration = Duration::from_millis(100);
 /// How often `host` does, each look a connection to the remote authority.
 const HOST_POLL: Duration = Duration::from_secs(1);
 
-/// Which of this machine's herds a host loop publishes and answers for.
-enum Publishes {
-    /// Every one, to its own `serve`.
-    Every,
-    /// Every one, while `config.toml` hosts them on a remote authority.
-    Hosted(share::Hosted),
-    /// Those `[shared]` lists.
-    Shared(share::Sharing),
-}
-
 /// Runs the host loop for `log` as `label`, on this machine's stores, herdr and
-/// credentials, until `stop` is set; an error if the loop panics.
+/// credentials, for the herds of `sharing` or, on its own `serve`, every one,
+/// until `stop` is set; an error if the loop panics.
 #[allow(clippy::too_many_arguments)] // each a field of the loop's
 fn run_host_loop(
     log: &dyn herd_log::HerdLog,
@@ -6301,14 +6409,9 @@ fn run_host_loop(
     places: Option<PathBuf>,
     people: People,
     request_poll: Duration,
-    publishes: Publishes,
+    sharing: Option<share::Sharing>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
-    let (sharing, hosted) = match publishes {
-        Publishes::Every => (None, None),
-        Publishes::Hosted(hosted) => (None, Some(hosted)),
-        Publishes::Shared(sharing) => (Some(sharing), None),
-    };
     let authority = EmbeddedAuthority::from_env()?;
     let paths = Paths::of(&authority)?;
     let prs = github::GhCli::default();
@@ -6335,7 +6438,6 @@ fn run_host_loop(
         places,
         request_poll,
         sharing,
-        hosted,
     };
     catch_unwind(AssertUnwindSafe(|| host.run(stop))).map_err(|panic| {
         anyhow!(
@@ -7143,7 +7245,8 @@ mod tests {
         let config = |shared: &str| {
             let text = format!("authority = \"{url}\"\n{shared}");
             std::fs::write(dir.path().join("config.toml"), text).unwrap();
-            own_route(dir.path(), dir.path()).unwrap().unwrap()
+            let own = super::own_herds(dir.path());
+            own_route(dir.path(), dir.path(), &own).unwrap().unwrap()
         };
         let private = config("");
         assert!(private.dir.ends_with("message-claims/own"));

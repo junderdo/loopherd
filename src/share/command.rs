@@ -604,6 +604,7 @@ mod tests {
                 url: URL.into(),
                 key: [0; 32],
                 device: "laptop".into(),
+                hosted: None,
             }
         }
 

@@ -3,14 +3,16 @@
 
 pub mod command;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::config::{AuthoritySetting, Share};
+use crate::joined::Place;
 use crate::lock::Lock;
 use crate::report::Marks;
 
@@ -25,23 +27,33 @@ pub struct Sharing {
     pub key: [u8; 32],
     /// The device this machine publishes as there.
     pub device: String,
+    /// While `config.toml` has the old `[authority] url`, which lists none,
+    /// the herds published from here already: they alone are shared, whole,
+    /// until it is converted (D508 item 14).
+    pub hosted: Option<Arc<BTreeSet<String>>>,
 }
 
 impl Sharing {
-    /// `[shared]` as it is now. Fails, so that nothing is published, while
-    /// `config.toml` can't be read or names another authority, and once this
-    /// machine is paired as another device.
+    /// `[shared]` as it is now, or what stands for it on the old form. Fails,
+    /// so that nothing is published, while `config.toml` can't be read, names
+    /// another authority or has the other form, and once this machine is
+    /// paired as another device.
     pub fn now(&self) -> Result<BTreeMap<String, Share>> {
         let config = self.config_dir.join("config.toml");
         let file = crate::config::read(&config)?;
-        match file.authority {
-            Some(AuthoritySetting::Joined(url)) if url == self.url => {}
-            _ => bail!(
+        let shares = match (file.authority, &self.hosted) {
+            (Some(AuthoritySetting::Joined(url)), None) if url == self.url => file.shared,
+            (Some(AuthoritySetting::Hosts(url)), Some(published)) if url == self.url => {
+                let whole = |herd: &String| (herd.clone(), Share::Whole);
+                published.iter().map(whole).collect()
+            }
+            (_, Some(_)) => bail!("{} no longer hosts on {}", config.display(), self.url),
+            (_, None) => bail!(
                 "{} no longer joins {}; restart `loopherd host`",
                 config.display(),
                 self.url
             ),
-        }
+        };
         if let Some(device) = crate::serve::paired_device(&self.config_dir)
             && device != self.device
         {
@@ -50,7 +62,25 @@ impl Sharing {
                 self.device
             );
         }
-        Ok(file.shared)
+        Ok(shares)
+    }
+
+    /// Whether what this was read from is gone: `config.toml` no longer has
+    /// the old form this stands in for.
+    pub fn over(&self) -> bool {
+        let config = self.config_dir.join("config.toml");
+        self.hosted.is_some()
+            && crate::config::hosted_authority(&config)
+                .is_ok_and(|hosted| hosted.as_deref() != Some(&*self.url))
+    }
+
+    /// This machine's place on that authority, every herd here private but these.
+    pub fn place(&self) -> Place {
+        let place = Place::of(&self.state, &self.config_dir, Some(&self.key));
+        match &self.hosted {
+            Some(published) => place.hosting(published.clone()),
+            None => place,
+        }
     }
 
     /// Fails unless `herd` is shared now, read again so that a herd taken off
@@ -70,31 +100,6 @@ impl Sharing {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
         Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
-    }
-}
-
-/// A machine still on `[authority] url`, which publishes every herd here to
-/// that authority until `config.toml` says otherwise (D508 item 14).
-#[derive(Clone)]
-pub struct Hosted {
-    pub config_dir: PathBuf,
-    pub url: String,
-}
-
-impl Hosted {
-    /// Whether `config.toml` still says so. Fails while it can't be read, when
-    /// nothing is published.
-    pub fn now(&self) -> Result<bool> {
-        let hosted = crate::config::hosted_authority(&self.config_dir.join("config.toml"))?;
-        Ok(hosted.as_deref() == Some(&*self.url))
-    }
-
-    /// Fails unless [`Hosted::now`].
-    pub fn check(&self) -> Result<()> {
-        match self.now()? {
-            true => Ok(()),
-            false => bail!("config.toml no longer publishes every herd to {}", self.url),
-        }
     }
 }
 

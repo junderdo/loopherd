@@ -29,7 +29,7 @@ use crate::process::Procs;
 use crate::report::{Entry, Mailboxes};
 use crate::requester::{Asker, Requester};
 use crate::serve::{Person, Role, Trust};
-use crate::share::{Hosted, Sharing};
+use crate::share::Sharing;
 use crate::shepherd_mail::{self, State};
 
 /// The exit code of a request refused without running anything.
@@ -752,8 +752,6 @@ pub struct Requests {
     followed: Option<crate::joined::Place>,
     /// The herds this machine shares, the only ones whose requests run; `None` runs every one's.
     sharing: Option<Sharing>,
-    /// What lets every herd's requests run, where `config.toml` does.
-    hosted: Option<Hosted>,
     /// What `[shared]` held for each herd as of `read`.
     shared: BTreeMap<String, Share>,
 }
@@ -847,7 +845,6 @@ impl Requests {
             unlogged: BTreeMap::new(),
             followed: None,
             sharing: None,
-            hosted: None,
             shared: BTreeMap::new(),
         }
     }
@@ -857,22 +854,16 @@ impl Requests {
         Requests { sharing, ..self }
     }
 
-    /// Runs requests only while `hosted` says so.
-    pub(super) fn hosted(self, hosted: Option<Hosted>) -> Self {
-        Requests { hosted, ..self }
-    }
-
     /// Whether `herd`'s requests still run and get answers here, by
     /// `config.toml` read again; the publisher says why when it can't be read.
     fn answers_for(&self, herd: &str) -> bool {
-        match (&self.sharing, &self.hosted) {
-            (Some(sharing), _) => {
+        match &self.sharing {
+            Some(sharing) => {
                 let shares = sharing.now().unwrap_or_default();
                 let share = shares.get(herd);
                 share.is_some() && share == self.shared.get(herd)
             }
-            (None, Some(hosted)) => hosted.now().unwrap_or(false),
-            (None, None) => true,
+            None => true,
         }
     }
 
@@ -904,9 +895,6 @@ impl Requests {
     pub fn pass(&mut self, log: &dyn HerdLog, desk: &Desk) -> Vec<String> {
         if let Some(sharing) = self.sharing.clone() {
             return self.pass_shared(log, desk, &sharing);
-        }
-        if (self.hosted.as_ref()).is_some_and(|hosted| !hosted.now().unwrap_or(false)) {
-            return vec![];
         }
         let herds = match log.herds() {
             Ok(herds) => herds,
@@ -984,11 +972,7 @@ impl Requests {
             Ok(herds) => herds,
             Err(e) => return vec![format!("the logs: {e}")],
         };
-        self.followed = Some(crate::joined::Place::of(
-            &sharing.state,
-            &sharing.config_dir,
-            Some(&sharing.key),
-        ));
+        self.followed = Some(sharing.place());
         let stop = self.stop.clone();
         let shared = listed.iter().filter(|herd| defined.contains(herd));
         for herd in shared.take_while(|_| !stop.load(Ordering::SeqCst)) {
@@ -1538,6 +1522,19 @@ pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
 /// The last writer whose published events `herd`'s log holds, `None` when it holds none.
 pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
     last_publisher_through(log, herd, u64::MAX)
+}
+
+/// Whether `writer` publishes `herd` already, on an authority that lists the
+/// herds `listed`: it lists the herd, and `writer` was the last to publish it
+/// (D508 item 14). Asks about none by name that isn't listed.
+pub fn published_by(
+    writer: &Writer,
+    log: &dyn HerdLog,
+    listed: &[String],
+    herd: &str,
+) -> Result<bool, LogError> {
+    Ok(listed.iter().any(|name| name == herd)
+        && last_publisher(log, herd)?.as_ref() == Some(writer))
 }
 
 /// As [`last_publisher`], as of the event `through`.
@@ -3007,6 +3004,7 @@ mod tests {
             url: url.into(),
             key: [0; 32],
             device: "laptop".into(),
+            hosted: None,
         }
     }
 
@@ -3116,16 +3114,22 @@ mod tests {
     }
 
     #[test]
-    fn a_host_of_every_herd_runs_no_request_once_its_config_says_otherwise() {
+    fn on_the_old_form_only_a_published_herds_requests_run_and_only_while_it_lasts() {
         let host = Host::new();
-        let shares = sharing(&host, "alpha = true");
-        let laptop = Writer::Device("laptop".into());
-        let mut requests = Requests::new(laptop, None).hosted(Some(Hosted {
-            config_dir: shares.config_dir.clone(),
-            url: shares.url.clone(),
-        }));
-        published(&host, "beta", "laptop-adopt-1");
-        host.send("beta", "phone-1", pause_request());
+        let shares = Sharing {
+            hosted: Some(Arc::new(["beta".to_string()].into())),
+            ..sharing(&host, "alpha = true\nbeta = true")
+        };
+        let mut requests = sharing_requests(&host, &shares);
+        let places = host.dir.path().join("places");
+        std::fs::create_dir_all(&places).unwrap();
+        for herd in ["alpha", "beta"] {
+            published(&host, herd, "laptop-adopt-1");
+            // As a host that published every herd kept it.
+            let place = r#"{"cursor": 1, "unsent": {}}"#;
+            std::fs::write(places.join(format!("{herd}.json")), place).unwrap();
+            host.send(herd, "phone-1", pause_request());
+        }
         host.pass(&mut requests);
         assert_eq!(host.dones("beta"), []);
 
@@ -3133,6 +3137,7 @@ mod tests {
         std::fs::write(host.dir.path().join("config.toml"), hosted).unwrap();
         host.pass(&mut requests);
         assert_eq!(host.dones("beta").len(), 1);
+        assert_eq!(host.dones("alpha"), []);
     }
 
     #[test]

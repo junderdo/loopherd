@@ -1535,7 +1535,8 @@ fn remove_clone(path: &Path) -> Result<Option<String>> {
     return removal::remove(path, aside::remove);
     #[cfg(unix)]
     {
-        std::fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))?;
+        std::fs::remove_dir_all(path)
+            .with_context(|| format!("remove {}", crate::private_names::path(path)))?;
         Ok(None)
     }
 }
@@ -1557,7 +1558,8 @@ fn set_aside(path: &Path) -> Result<Option<String>> {
     #[cfg(unix)]
     {
         let moved = aside::free_name(path);
-        std::fs::rename(path, &moved).with_context(|| format!("remove {}", path.display()))?;
+        std::fs::rename(path, &moved)
+            .with_context(|| format!("remove {}", crate::private_names::path(path)))?;
         Ok(aside::delete(path, &moved, &[], aside::remove, |e| {
             e.to_string()
         }))

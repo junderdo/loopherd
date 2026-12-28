@@ -262,15 +262,22 @@ fn a_host_on_a_remote_authority_that_is_down_feeds_nothing() {
 
     let out = desk.feed();
 
-    refused_to_feed(&desk, &out);
+    // It asks which herds it publishes there before it reserves in one.
+    let why = "feed can't tell where to reserve names: read its herds from";
+    refused_to_feed_saying(&desk, &out, why);
 }
 
 /// Whether `out` is a feed that stopped at its first reserve, starting nobody.
 fn refused_to_feed(machine: &Machine, out: &Output) {
+    refused_to_feed_saying(machine, out, "reach");
+}
+
+/// [`refused_to_feed`], for the reason that starts with `why` and the authority's URL.
+fn refused_to_feed_saying(machine: &Machine, out: &Output, why: &str) {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let said = lines(out);
     assert!(
-        said[0].starts_with("error: 1: reserve pr-1: reach https://")
+        said[0].starts_with(&format!("error: 1: reserve pr-1: {why} https://"))
             && said[0].ends_with("check the authority is up; stopping"),
         "{said:?}"
     );

@@ -1523,22 +1523,74 @@ fn a_host_set_up_before_sharing_shares_what_it_published_and_leaves_the_rest_pri
     assert!(!log_of(&desktop, "beta").exists());
 }
 
+/// What `loopherd host` says while it can't convert `[authority] url`.
+const KEEPS_URL: &str = "keeps [authority] url";
+
+/// What a `loopherd host` started by [`hosting_until`] says, once it holds `line`,
+/// within the minute a host may take to convert.
+fn host_saying(machine: &Machine, line: &str) -> String {
+    let start = Instant::now();
+    loop {
+        let said = std::fs::read_to_string(machine.0.path().join("host.out")).unwrap();
+        if said.contains(line) {
+            return said;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "{said}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Pauses and resumes alpha on `laptop`, each until `desktop`'s log has it: two
+/// changes, so the pass that published the first went on to every other herd.
+fn alpha_is_published(laptop: &Machine, desktop: &Machine) {
+    for (command, event) in [("pause", "paused.set"), ("resume", "paused.cleared")] {
+        let (out, err, code) = laptop.run_loopherd(&[command, "alpha"], "");
+        assert_eq!(code, Some(0), "{out}{err}");
+        let start = Instant::now();
+        while !(std::fs::read_to_string(log_of(desktop, "alpha")).unwrap()).contains(event) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no {event}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// `laptop`'s host, whose words these are, converted: it shares alpha alone and
+/// says so of beta and gamma, neither of which `desktop` ever heard of.
+fn assert_shares_alpha_alone(laptop: &Machine, desktop: &Machine, said: &str) {
+    for herd in ["beta", "gamma"] {
+        let command = format!("`loopherd herd share {herd}` shares it");
+        assert!(said.contains(&command), "{said}");
+        assert!(!log_of(desktop, herd).exists(), "{herd} was published");
+    }
+    let config = config_of(laptop);
+    let shared = config.split_once("[shared]\n").unwrap().1;
+    assert_eq!(shared.trim(), "alpha = true", "{config}");
+}
+
 #[test]
-fn a_host_that_cant_reach_its_authority_converts_nothing_until_it_can() {
+fn a_host_whose_authority_was_down_converts_once_its_back_and_publishes_no_other_herd() {
     let desktop = Machine::new();
     let (served, url) = serve(&desktop);
     let laptop = desktop_with_a_herd();
     let config = set_up_before_sharing(&laptop, &desktop, &url);
     drop(served);
 
-    let (hosting, _) = hosting_until(&laptop, "until the next start can share them one by one");
+    let (_hosting, _) = hosting_until(&laptop, KEEPS_URL);
+    define(&laptop, "gamma");
     assert_eq!(config_of(&laptop), config);
-    drop(hosting);
-
+    // Long enough for more tries.
+    std::thread::sleep(Duration::from_secs(12));
     let (_served, _) = serve_on(&desktop, listen_address(&url));
-    let _hosting = hosting_until(&laptop, "sharing herds of this machine's");
-    let config = config_of(&laptop);
-    assert!(config.contains("[shared]\nalpha = true"), "{config}");
+
+    let said = host_saying(&laptop, "sharing herds of this machine's");
+    assert_eq!(said.matches(KEEPS_URL).count(), 1, "{said}");
+    assert!(said.contains("keeps trying"), "{said}");
+    assert!(
+        !said.contains("every herd") && !said.contains("next start"),
+        "{said}"
+    );
+    alpha_is_published(&laptop, &desktop);
+    assert_shares_alpha_alone(&laptop, &desktop, &said);
 }
 
 #[test]
@@ -1548,32 +1600,25 @@ fn a_host_that_converted_nothing_shares_herd_by_herd_once_its_config_does() {
     let laptop = desktop_with_a_herd();
     set_up_before_sharing(&laptop, &desktop, &url);
     drop(served);
-    let (_hosting, _) = hosting_until(&laptop, "until the next start can share them one by one");
+    let (_hosting, _) = hosting_until(&laptop, KEEPS_URL);
 
     let config = format!("host = \"alices\"\nauthority = {url:?}\n[shared]\nalpha = true\n");
-    std::fs::write(laptop.config().join("config.toml"), config).unwrap();
+    std::fs::write(laptop.config().join("config.toml"), &config).unwrap();
+    host_saying(&laptop, "sharing herds of this machine's");
     let (_served, _) = serve_on(&desktop, listen_address(&url));
     define(&laptop, "gamma");
 
-    // Two changes, so the pass that published the first went on to every other herd.
-    for (command, event) in [("pause", "paused.set"), ("resume", "paused.cleared")] {
-        let (out, err, code) = laptop.run_loopherd(&[command, "alpha"], "");
-        assert_eq!(code, Some(0), "{out}{err}");
-        let start = Instant::now();
-        while !(std::fs::read_to_string(log_of(&desktop, "alpha")).unwrap()).contains(event) {
-            assert!(start.elapsed() < Duration::from_secs(20), "no {event}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
+    alpha_is_published(&laptop, &desktop);
     assert!(!log_of(&desktop, "beta").exists() && !log_of(&desktop, "gamma").exists());
+    assert_eq!(config_of(&laptop), config);
 }
 
 #[cfg(unix)]
 #[test]
-fn a_host_that_cant_write_its_config_publishes_every_herd_as_before() {
+fn a_host_that_cant_write_its_config_publishes_what_it_did_and_no_more_until_it_can() {
     use std::os::unix::fs::PermissionsExt;
     let desktop = Machine::new();
-    let (_served, url) = serve(&desktop);
+    let (served, url) = serve(&desktop);
     let laptop = desktop_with_a_herd();
     let config = set_up_before_sharing(&laptop, &desktop, &url);
     let writable = |mode| {
@@ -1588,13 +1633,119 @@ fn a_host_that_cant_write_its_config_publishes_every_herd_as_before() {
     }
 
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let warning = "until the next start can share them one by one";
-        let _hosting = hosting_until(&laptop, warning);
-        once_written(&log_of(&desktop, "beta"), 1);
+        let (hosting, _) = hosting_until(&laptop, KEEPS_URL);
+        define(&laptop, "gamma");
+        alpha_is_published(&laptop, &desktop);
+        // Long enough for more tries.
+        std::thread::sleep(Duration::from_secs(12));
+        let said = host_saying(&laptop, KEEPS_URL);
+        assert_eq!(said.matches(KEEPS_URL).count(), 1, "{said}");
+        for herd in ["beta", "gamma"] {
+            assert!(!log_of(&desktop, herd).exists(), "{herd} was published");
+        }
+
+        // Another cause.
+        drop(served);
+        host_saying(&laptop, "ask which herds it publishes");
+        let (served, _) = serve_on(&desktop, listen_address(&url));
         assert_eq!(config_of(&laptop), config);
+        writable(0o755);
+        let said = host_saying(&laptop, "sharing herds of this machine's");
+        alpha_is_published(&laptop, &desktop);
+        assert_shares_alpha_alone(&laptop, &desktop, &said);
+        drop((hosting, served));
     }));
     writable(0o755);
     ran.unwrap();
+}
+
+#[test]
+fn before_the_conversion_only_a_published_herds_rename_is_refused_and_it_works_after() {
+    let desktop = Machine::new();
+    let (served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    let config = set_up_before_sharing(&laptop, &desktop, &url);
+    let retired = std::fs::read_to_string(laptop.state().join("ledger.json")).unwrap();
+    let retired = retired.replacen("\"herd\"", "\"retired\": true, \"herd\"", 1);
+    std::fs::write(laptop.state().join("ledger.json"), retired).unwrap();
+    no_agents(&laptop);
+    let rename = |old: &str, new: &str| laptop.run_loopherd(&["herd", "rename", old, new], "");
+
+    let (out, err, code) = rename("alpha", "omega");
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(
+        err.contains("refused: ") && err.contains("start `loopherd host`"),
+        "{err}"
+    );
+    let (_, err, code) = rename("beta", "gamma");
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!log_of(&desktop, "beta").exists() && !log_of(&desktop, "gamma").exists());
+
+    let address = listen_address(&url).to_string();
+    drop(served);
+    let (_, err, code) = rename("alpha", "omega");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("refused: ") && err.contains("can't tell"),
+        "{err}"
+    );
+    assert_eq!(config_of(&laptop), config);
+    assert!(laptop.config().join("herds/alpha.toml").exists());
+
+    let (_served, _) = serve_on(&desktop, &address);
+    let (_hosting, _) = hosting_until(&laptop, "sharing herds of this machine's");
+    let (out, err, code) = rename("alpha", "omega");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(config_of(&laptop).contains("[shared]\nomega = true"));
+    once_written(&log_of(&desktop, "omega"), 1);
+}
+
+/// Makes `machine`'s herdr one with no agent running.
+fn no_agents(machine: &Machine) {
+    fakes::executable(
+        &machine.bin().join("herdr"),
+        "#!/bin/sh\necho '{\"result\": {\"agents\": [], \"panes\": [], \"tabs\": [], \"workspaces\": []}}'\n",
+    );
+}
+
+const HERDR_THAT_STARTS_WORKERS: &str = r#"#!/bin/sh
+case "$1 $2" in
+  "status server") echo '{"status": "running", "socket": "/run/desk/herdr.sock"}' ;;
+  "agent list") echo '{"result": {"agents": []}}' ;;
+  "pane list") echo '{"result": {"panes": []}}' ;;
+  "tab list") echo '{"result": {"tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ws"}]}}' ;;
+  "workspace list") echo '{"result": {"workspaces": [{"workspace_id": "w1", "label": "ws"}]}}' ;;
+  "tab create") echo '{"result": {"tab": {"tab_id": "w1:t1"}, "root_pane": {"pane_id": "w1:p1"}}}' ;;
+  "pane process-info") echo '{"result": {"process_info": {"shell_pid": 7, "foreground_process_group_id": 7, "foreground_processes": [{"pid": 7}]}}}' ;;
+  "pane read") echo '$' ;;
+  "agent start") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": null}}}' ;;
+  "agent get") echo '{"result": {"agent": {"name": "a", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle", "agent_session": {"value": "s1"}}}}' ;;
+  *) echo '{"result": {}}' ;;
+esac
+"#;
+
+#[test]
+fn before_the_conversion_a_never_published_herds_feed_starts_its_worker_and_tells_nobody() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    let repo = laptop.0.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo = repo.display().to_string().replace('\\', "/");
+    let beta = format!(
+        "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+         prompt = \"work on pr {{n}}\"\n[queue]\ntemplate = \"pr\"\nsource = \"echo 1\"\n\
+         max = 2\n[worker]\nsandbox = \"off\"\n"
+    );
+    std::fs::write(laptop.config().join("herds/beta.toml"), beta).unwrap();
+    fakes::executable(&laptop.bin().join("herdr"), HERDR_THAT_STARTS_WORKERS);
+
+    let (out, err, code) = laptop.run_loopherd(&["feed", "beta"], "");
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("added pr-1"), "{out}{err}");
+    assert!(!log_of(&desktop, "beta").exists());
 }
 
 #[test]

@@ -16,7 +16,7 @@ use crate::herd_log::{HerdLog, LogError};
 use crate::herd_state::{self, MailboxCache, Observer};
 use crate::herdr::{Agent, AgentStatus, Herdr};
 use crate::host_loop::requests::{LastPublishers, Writer, may_not_have_landed, rate_limited_wait};
-use crate::share::{self, Hosted, Left, Sharing};
+use crate::share::{self, Left, Sharing};
 use crate::tui::watcher::{Signal, Watch};
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
@@ -167,8 +167,6 @@ pub struct Mirror<'a> {
     mailboxes: RefCell<MailboxCache>,
     /// The herds this machine shares, the only ones published; `None` publishes every one.
     sharing: Option<Sharing>,
-    /// What lets this machine publish every herd, where `config.toml` does.
-    hosted: Option<Hosted>,
     /// How many events were sent, each landed or possibly landed.
     sent: Cell<u64>,
 }
@@ -189,9 +187,9 @@ pub struct Pass {
     pub published: Vec<Published>,
     /// Each herd that couldn't be brought in step, and why.
     pub failed: Vec<String>,
-    /// The herds `[shared]` lists, where that says which are published and could be read.
+    /// The herds this machine shares, where that says which are published and could be read.
     pub shared: Option<BTreeSet<String>>,
-    /// Whether `config.toml` no longer publishes every herd here, as it did.
+    /// Whether [`Sharing::over`] ended what this publishes by.
     pub over: bool,
 }
 
@@ -210,7 +208,6 @@ impl<'a> Mirror<'a> {
             publishers: LastPublishers::default(),
             mailboxes: RefCell::default(),
             sharing: None,
-            hosted: None,
             sent: Cell::new(0),
         }
     }
@@ -220,17 +217,11 @@ impl<'a> Mirror<'a> {
         Mirror { sharing, ..self }
     }
 
-    /// Publishes every herd only while `hosted` says so.
-    pub fn hosted(self, hosted: Option<Hosted>) -> Self {
-        Mirror { hosted, ..self }
-    }
-
     /// Fails when `config.toml`, read again, no longer lets `herd` be published.
     fn check(&self, herd: &str) -> Result<()> {
-        match (&self.sharing, &self.hosted) {
-            (Some(sharing), _) => sharing.check(herd),
-            (None, Some(hosted)) => hosted.check(),
-            (None, None) => Ok(()),
+        match &self.sharing {
+            Some(sharing) => sharing.check(herd),
+            None => Ok(()),
         }
     }
 
@@ -245,18 +236,11 @@ impl<'a> Mirror<'a> {
             if let Err(e) = self.pass_shared(sharing, agents, &mut pass) {
                 pass.failed.push(format!("nothing is published: {e:#}"));
             }
-            return pass;
-        }
-        match self.hosted.as_ref().map_or(Ok(true), Hosted::now) {
-            Ok(true) => {}
-            Ok(false) => {
+            if sharing.over() {
                 pass.over = true;
-                return pass;
+                pass.failed.clear();
             }
-            Err(e) => {
-                pass.failed.push(format!("nothing is published: {e:#}"));
-                return pass;
-            }
+            return pass;
         }
         let mut herds = BTreeSet::new();
         match self.authority.herds().names() {
@@ -315,20 +299,28 @@ impl<'a> Mirror<'a> {
         pass.shared = listed(sharing.now()?);
         let defined = self.authority.herds().names()?;
         let observer = Observer::new(self.authority, self.home)?;
-        for herd in defined {
+        for herd in &defined {
             let shares = sharing.now()?;
-            let share = shares.get(&herd).copied();
+            let share = shares.get(herd).copied();
             pass.shared = listed(shares);
             let Some(share) = share else {
                 continue;
             };
-            match self.sync_shared(&observer, &herd, share, agents, Pace::Fails) {
+            match self.sync_shared(&observer, herd, share, agents, Pace::Fails) {
                 Ok(Some(Synced { panes, cursor, .. })) => {
                     pass.panes.insert(herd.clone(), panes);
+                    let herd = herd.clone();
                     pass.published.push(Published { herd, cursor });
                 }
                 Ok(None) => {}
                 Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
+            }
+        }
+        // On the old form no command publishes a removal, as one does of a listed herd.
+        let hosted = sharing.hosted.iter().flat_map(|published| published.iter());
+        for herd in hosted.filter(|herd| !defined.contains(herd)) {
+            if let Err(e) = self.publish_removed(herd, 1) {
+                pass.failed.push(format!("{herd}: {e:#}"));
             }
         }
         Ok(())
@@ -1615,6 +1607,12 @@ mod tests {
         }
 
         fn mirror_to<'a>(&'a self, log: &'a dyn HerdLog) -> Mirror<'a> {
+            self.mirror_of(log, None)
+        }
+
+        /// One that goes by `[shared]`, or on the old form by the herds `hosted`.
+        fn mirror_of<'a>(&'a self, log: &'a dyn HerdLog, hosted: Option<&[&str]>) -> Mirror<'a> {
+            let hosted = hosted.map(|herds| herds.iter().map(|h| h.to_string()).collect());
             let laptop = Writer::Device("laptop".into());
             Mirror::new(&self.authority, log, self.dir.path(), laptop).sharing(Some(Sharing {
                 config_dir: self.dir.path().into(),
@@ -1622,6 +1620,7 @@ mod tests {
                 url: URL.into(),
                 key: [0; 32],
                 device: "laptop".into(),
+                hosted: hosted.map(std::sync::Arc::new),
             }))
         }
 
@@ -1963,18 +1962,17 @@ mod tests {
     }
 
     #[test]
-    fn a_host_of_every_herd_publishes_none_once_its_config_says_otherwise() {
+    fn on_the_old_form_only_what_was_published_is_until_the_config_says_otherwise() {
         let laptop = Laptop::sharing("alpha = true");
+        laptop.define("beta");
         let config = laptop.dir.path().join("config.toml");
-        std::fs::write(&config, format!("[authority]\nurl = \"{URL}\"\n")).unwrap();
-        let device = Writer::Device("laptop".into());
-        let every = Mirror::new(&laptop.authority, &laptop.log, laptop.dir.path(), device);
-        let mirror = every.hosted(Some(Hosted {
-            config_dir: laptop.dir.path().into(),
-            url: URL.into(),
-        }));
+        let old_form = format!("[authority]\nurl = \"{URL}\"\n");
+        std::fs::write(&config, &old_form).unwrap();
+        let mirror = laptop.mirror_of(&laptop.log, Some(&["alpha"]));
         let pass = mirror.pass(None);
         assert_eq!((pass.over, pass.published.len()), (false, 1));
+        assert_eq!(pass.failed, Vec::<String>::new());
+        assert_eq!(laptop.log.herds().unwrap(), ["alpha"]);
 
         laptop.define("gamma");
         std::fs::write(&config, "not toml").unwrap();
@@ -1983,6 +1981,24 @@ mod tests {
         laptop.share("alpha = true");
         assert!(mirror.pass(None).over);
         assert_eq!(laptop.log.herds().unwrap(), ["alpha"]);
+    }
+
+    #[test]
+    fn on_the_old_form_a_published_herd_removed_here_is_removed_on_the_authority_too() {
+        let laptop = Laptop::sharing("");
+        let old_form = format!("[authority]\nurl = \"{URL}\"\n");
+        std::fs::write(laptop.dir.path().join("config.toml"), old_form).unwrap();
+        let mirror = laptop.mirror_of(&laptop.log, Some(&["alpha"]));
+        mirror.pass(None);
+        assert!(!laptop.state("alpha")["herd"].is_null());
+
+        std::fs::remove_file(laptop.dir.path().join("herds/alpha.toml")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(mirror.pass(None).failed, Vec::<String>::new());
+        }
+
+        let events = events_in(&laptop.log);
+        assert_eq!(kinds(&events), ["herd.defined", "herd.removed"]);
     }
 
     #[test]

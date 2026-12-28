@@ -1015,14 +1015,24 @@ requests sent to it get no answer.
 
 ### A host set up before herds were shared one by one
 
-An older `join --host` wrote `[authority] url`, which published every herd on
-the machine. The first `loopherd host` after the update rewrites it and
+An older `join --host` wrote `[authority] url`, and `loopherd host` then
+published each herd on the machine. After the update it rewrites that form and
 prints what it wrote: `authority = "<url>"`, `follow = []`, and in `[shared]`
 each herd here that this machine already publishes, as `true`. A herd it
 never published becomes private, and is named with the command that shares it.
-When it can't reach the authority or write `config.toml`, it changes nothing,
-publishes every herd as before, and tries again at its next start. If you
-rewrite `config.toml` yourself meanwhile, it goes by the new form at once.
+
+When it can't reach the authority or write `config.toml`, it changes nothing
+and warns, again only when the cause changes. While it runs it tries again
+every few seconds, so no restart is needed. If you rewrite `config.toml`
+yourself meanwhile, it goes by the new form at once. Until then:
+
+- It publishes, and runs requests for, only the herds here that the authority
+  lists and this machine published last. Any other is private, whenever you
+  made it, and its feed reserves no names on the authority.
+- `herd rename` refuses a herd published from here, and any herd while the
+  authority can't say which those are. Rename it after the conversion, which
+  keeps it shared.
+- `herd share` refuses.
 
 ### What the host does
 

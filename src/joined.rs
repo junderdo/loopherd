@@ -232,6 +232,16 @@ impl Place {
         }
     }
 
+    /// This place on a machine whose `config.toml` has the old `[authority]
+    /// url`, which follows nobody's herds and publishes only `published`.
+    pub fn hosting(self, published: Arc<BTreeSet<String>>) -> Self {
+        Place {
+            shared: published,
+            follow: Some(Arc::default()),
+            ..self
+        }
+    }
+
     /// Whether `config.toml` lets this machine follow `herd`: `follow` names
     /// it, or is unset, and it isn't one this machine shares.
     pub fn may_follow(&self, herd: &str) -> bool {
