@@ -2750,6 +2750,32 @@ mod tests {
     }
 
     #[test]
+    fn a_credentials_herds_attended_member_with_its_sandbox_off_is_not_restarted() {
+        let w = World::new();
+        w.handed_off();
+        let worker = as_unkept_worker(
+            &w,
+            "sandbox = \"off\"\n[lead]\nprompt = \"go\"\nmerge_guard = \"credentials\"",
+        );
+        let grill = |r: &mut AgentRecord| {
+            worker(r);
+            r.attended = Some(Default::default());
+        };
+
+        let (result, _) = w.restart_as(false, true, None, &grill);
+
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(
+            err.starts_with(
+                "sandbox: lh-1 can't start with merge_guard = \"credentials\": its workers must \
+                 run sandboxed"
+            ),
+            "{err}"
+        );
+        assert!(w.herdr.prompts().is_empty());
+    }
+
+    #[test]
     fn an_unkept_worker_whose_herd_file_is_broken_is_not_restarted() {
         let w = World::new();
         w.handed_off();

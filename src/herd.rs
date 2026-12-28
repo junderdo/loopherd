@@ -3173,6 +3173,27 @@ args = ["--model", "opus"]
         }
     }
 
+    #[test]
+    fn add_refuses_a_credentials_herds_attended_member_with_its_sandbox_off() {
+        for worker in ["sandbox = \"off\"", ""] {
+            let herd = format!(
+                "{GRILL_HERD}[worker]\n{worker}\n[lead]\nprompt = \"go\"\n\
+                 merge_guard = \"credentials\"\n"
+            );
+            let config = Config::with(&[("h", &herd)]);
+
+            let err = add_err(&config, &attended_request(None, false));
+
+            assert!(
+                err.starts_with(
+                    "grill-lh-1 can't start with merge_guard = \"credentials\": its workers must \
+                     run sandboxed"
+                ),
+                "{worker}: {err}"
+            );
+        }
+    }
+
     /// `worker_config`'s herd with a home whose Claude settings allow Write.
     fn loosening_home(config: &Config, root: &Path) -> Paths {
         let mut paths = config.paths();
