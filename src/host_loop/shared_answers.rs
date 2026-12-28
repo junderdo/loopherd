@@ -509,6 +509,10 @@ fn an_answer_names_who_holds_a_name_granted_on_this_machine() {
         let mut laptop = Laptop::new(Private { herd, ..TOPSECRET });
         let grants = crate::grants::Grants::new(&laptop.home(), "https://cloud.example:443");
         let stores = laptop.stores();
+        let kept = json!({"url": "https://cloud.example:443", "herds": {"delta": {}}});
+        let authority = laptop.home().join("authority");
+        std::fs::create_dir_all(&authority).unwrap();
+        std::fs::write(authority.join("grants.json"), kept.to_string()).unwrap();
         for (member, asks) in [
             ("pr-60", crate::grants::Asks::ThisFeed("laptop")),
             ("pr-36", crate::grants::Asks::ThisFeed("tower-2")),

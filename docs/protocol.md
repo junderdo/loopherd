@@ -645,11 +645,14 @@ request's `actor.device`, so a device reserves only for itself.
 - **Feed of a herd published to a remote authority** goes on, on the machine
   that publishes it, while the authority or `loopherd host` is down (D510).
   That machine keeps each grant in `$STATE/authority/grants.json`: `loopherd
-  host` writes one there before it logs and answers it, and the feed takes
-  a name there under the same lock. The host then appends the feed's as
-  `reservation`, from `<device>-taken-<member>-<at>`, unless its member has
-  a record by then. If it lands after that record, the host ends it with a
-  `reservation.cleared`, `<device>-started-<member>-<at>`.
+  host` writes one there before it logs and answers it, and the feed takes a
+  name there under the same lock. With no full record of the herd's grants
+  there, the feed stops and says to start `loopherd host`. The host then
+  appends the feed's as `reservation`, from
+  `<device>-taken-<member>-<at>-<cursor>`, unless its member has a record by
+  then, and again if an earlier run's record ends it. If it lands after that
+  record, the host ends it with a `reservation.cleared`,
+  `<device>-started-<member>-<at>`.
 - **A feed the runner runs** from a `feed` request checks the reservations
   itself, its own label's included while live, since another feed on that
   machine may be starting the name. It logs none, as no `reserve` request can
@@ -1188,7 +1191,7 @@ What loopherd's own clients do on either answer:
 | `loopherd host`, joined or publishing its own herds | Keeps running, with its token, cursors, outbox and unsent answers, and asks again after the wait. Once let in, it follows on from its cursors and sends what was queued under the same write IDs |
 | A joined machine's `status` | Shows the herds as last synced and exits 1, saying which answer it got; a queued write that was turned away has a line of its own |
 | `status` on a machine that publishes its own herds | Shows them, warning that it can't read which hosts are connected and which answer it got; that alone doesn't change its exit code |
-| `feed` run on the machine that publishes the herd | Warns the same way and goes on, checking names in its own records (D510) |
+| `feed` run on the machine that publishes the herd | Warns the same way and goes on, checking names in its own records, or stops if those aren't complete (D510) |
 | `feed` in a joined machine's lead, of a herd it follows | Warns the same way and goes on, but stops with an error at a name it has to reserve with the authority |
 | A joined machine's command that only queues its writes, such as `report`, `handoff`, `retire` or `release` | Queues them and succeeds, as it does offline; `loopherd host` sends them once let in |
 | A command that needs the authority's answer, such as a joined machine's `tell` or `pause` | Fails at once, saying which answer it got. A request that wasn't applied isn't kept. One that landed before its answer could be read is said to run still, and one an earlier try may have landed is said to have maybe been sent |

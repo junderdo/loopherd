@@ -187,6 +187,9 @@ pub struct OwnHerds {
     /// Why the authority couldn't be asked, and when, so a feed of many names
     /// doesn't wait it out for each.
     down: Mutex<Option<(Instant, String)>>,
+    /// The herd last found not to be another machine's, or that couldn't be
+    /// told, and when, so a feed with no `loopherd host` asks that once too.
+    unmoved: Mutex<Option<(Instant, String)>>,
 }
 
 /// How long names are checked here before an authority that was down is asked again.
@@ -200,6 +203,7 @@ impl OwnHerds {
             state,
             shared,
             down: Mutex::default(),
+            unmoved: Mutex::default(),
         }
     }
 
@@ -278,17 +282,24 @@ impl Elsewhere for OwnHerds {
 impl Reserve for OwnHerds {
     /// Through the authority, so that `loopherd host` grants the name. While
     /// either is down, this machine checks its own records: no other grants
-    /// names in the herds it publishes (D508 item 16).
+    /// names in the herds it publishes (D508 item 16). It stops unless they
+    /// hold every name granted in `herd` (D510 item 1).
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
         let file = crate::config::read(&self.config.join("config.toml"))
             .context("feed can't tell where to reserve names")?;
-        let url = match file.authority {
-            Some(AuthoritySetting::Hosts(url)) => url,
-            Some(AuthoritySetting::Joined(url)) if file.shared.contains_key(herd) => url,
+        // One on the old form says nothing of itself.
+        let (url, host_says) = match file.authority {
+            Some(AuthoritySetting::Hosts(url)) => (url, false),
+            Some(AuthoritySetting::Joined(url)) if file.shared.contains_key(herd) => (url, true),
             // Nobody else starts its members.
             _ => return Ok((Reserved::Granted, CheckedBy::Authority)),
         };
-        let why = match self.known_down()? {
+        let grants = Grants::new(&self.state, &url);
+        let host_runs = crate::host_loop::host_running(&self.state)?;
+        if !host_runs {
+            self.refuse_moved(herd, &grants)?;
+        }
+        let why = match self.known_down(host_runs) {
             Some(why) => why,
             None => match self.through_authority(herd, member, card)? {
                 Ok(reserved) => return Ok((reserved, CheckedBy::Authority)),
@@ -298,16 +309,16 @@ impl Reserve for OwnHerds {
                 }
             },
         };
+        if host_runs && host_says && !crate::share::records_grants(&self.state) {
+            bail!(
+                "names can't be checked on this machine, as the `loopherd host` that runs here \
+                 is an older one, which keeps no record of those it grants; restart it, and feed \
+                 again once it has reached the authority"
+            );
+        }
         let stores = EmbeddedAuthority::new(&self.state, Some(&self.config));
         let asks = Asks::ThisFeed(self.shared.label());
-        let taken = Grants::new(&self.state, &url).take(
-            stores.ledger(),
-            herd,
-            member,
-            card,
-            asks,
-            SystemTime::now(),
-        )?;
+        let taken = grants.take(stores.ledger(), herd, member, card, asks, SystemTime::now())?;
         let reserved = taken.map_or_else(Reserved::HeldBy, |_| Reserved::Granted);
         Ok((reserved, CheckedBy::Here(why)))
     }
@@ -315,15 +326,32 @@ impl Reserve for OwnHerds {
 
 impl OwnHerds {
     /// Why asking the authority is no use now, if that is known already.
-    fn known_down(&self) -> Result<Option<String>> {
-        if !crate::host_loop::host_running(&self.state)? {
-            return Ok(Some(
-                "no `loopherd host` runs here; start it to publish them".into(),
-            ));
+    fn known_down(&self, host_runs: bool) -> Option<String> {
+        if !host_runs {
+            return Some("no `loopherd host` runs here; start it to publish them".into());
         }
         let down = self.down.lock().unwrap();
         let lately = down.as_ref().filter(|(at, _)| at.elapsed() < DOWN_FOR);
-        Ok(lately.map(|(_, why)| why.clone()))
+        lately.map(|(_, why)| why.clone())
+    }
+
+    /// Fails when the authority says another machine publishes `herd` now,
+    /// which no `loopherd host` was here to see. One that can't be asked says nothing.
+    fn refuse_moved(&self, herd: &str, grants: &Grants) -> Result<()> {
+        let mut unmoved = self.unmoved.lock().unwrap();
+        if (unmoved.as_ref()).is_some_and(|(at, known)| known == herd && at.elapsed() < DOWN_FOR) {
+            return Ok(());
+        }
+        if let Ok(pairing) = (self.shared.pairing)()
+            && let Ok(listing) = pairing.log.listing()
+            && let Some(device) = listing.published_by.get(herd)
+            && *device != pairing.device
+        {
+            grants.doubt(herd)?;
+            bail!("{device} publishes {herd} now, so its names are granted there, not here");
+        }
+        *unmoved = Some((Instant::now(), herd.into()));
+        Ok(())
     }
 
     /// `loopherd host`'s answer, or why none came. Fails when it refuses for
@@ -620,6 +648,41 @@ mod tests {
     }
 
     const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_herd_another_device_took_over_while_no_host_ran_here_isnt_fed_even_once_it_cant_be_asked()
+    {
+        let dir = TempDir::new().unwrap();
+        let people = crate::test_fakes::cloud_people();
+        let mut remote = crate::test_fakes::RemoteAuthority::hosting(dir.path(), people, "p-dana");
+        let pairing = serve::joined(dir.path()).unwrap();
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        let published = pairing.log.append("alpha", "desk-adopt-1", defined);
+        published.unwrap();
+        let authority = dir.path().join("authority");
+        let kept = json!({"url": pairing.url, "herds": {"alpha": {}}});
+        std::fs::write(authority.join("grants.json"), kept.to_string()).unwrap();
+        let reserve = |member| {
+            let own = OwnHerds::new(dir.path().into(), dir.path().into(), "laptop".into());
+            own.reserve("alpha", member, "7")
+        };
+
+        let (ours, by) = reserve("pr-7").unwrap();
+        // This machine is another device now, so the publisher is a stranger to it.
+        let client = authority.join("client.json");
+        let mut paired: Value =
+            serde_json::from_str(&std::fs::read_to_string(&client).unwrap()).unwrap();
+        paired["device"] = "laptop".into();
+        std::fs::write(&client, paired.to_string()).unwrap();
+        let moved = reserve("pr-8").unwrap_err().to_string();
+        remote.stop();
+        let down = reserve("pr-8").unwrap_err().to_string();
+
+        assert_eq!(ours, Reserved::Granted);
+        assert!(matches!(by, CheckedBy::Here(_)), "{by:?}");
+        assert!(moved.starts_with("desk publishes alpha now"), "{moved}");
+        assert!(down.contains("no full record"), "{down}");
+    }
 
     #[test]
     fn a_name_nobody_holds_is_granted_here_and_a_serve_started_after_finds_it_reserved() {

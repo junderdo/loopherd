@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::herd_log::{HerdLog, LogError};
+use crate::herd_log::{Event, HerdLog};
 use crate::herd_state::{self, Reservation};
 use crate::host_loop::requests::{Writer, may_yet_land};
 use crate::ledger::{AgentRecord, Ledger};
@@ -28,17 +28,26 @@ struct Grant {
     card: Value,
     host: String,
     at: String,
-    /// This machine's feed took it by itself, and its herd's log doesn't have it yet.
+    /// This machine's feed took it by itself. It is kept until its member
+    /// starts or it is cleared, even once its herd's log no longer holds it: an
+    /// earlier run's record landing there ends it (D510 item 5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    taken: bool,
+    /// One taken, which its herd's log wasn't sent yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unpublished: bool,
 }
 
 /// Each herd's grants by member. A herd's are its log's reservations as last
-/// read, and what was granted since.
+/// read, and what was granted since. One with no entry was never read.
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Kept {
     url: String,
     herds: BTreeMap<String, BTreeMap<String, Grant>>,
+    /// Herds whose entry may lack names granted there, until `loopherd host`
+    /// reads their log again. What it does hold still holds its names.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unsure: BTreeSet<String>,
 }
 
 /// Who asks for a name.
@@ -67,7 +76,8 @@ impl Grants {
 
     /// Records `member` of `herd` as granted for the task `card`, on disk
     /// before it returns, and gives the grant's time; else who holds the name:
-    /// another machine, by a grant in any herd or an unreleased record.
+    /// another machine, by a grant in any herd or an unreleased record. Fails
+    /// for this feed when the names granted in `herd` aren't all known here.
     pub fn take(
         &self,
         ledger: &dyn Ledger,
@@ -77,12 +87,19 @@ impl Grants {
         asks: Asks,
         now: SystemTime,
     ) -> Result<Result<String, String>> {
-        let (host, unpublished) = match asks {
+        let (host, taken) = match asks {
             Asks::Device(device) => (device, false),
             Asks::ThisFeed(label) => (label, true),
         };
         let _held = self.lock()?;
         let mut kept = self.read()?;
+        if taken && !kept.knows(herd) {
+            bail!(
+                "names can't be checked on this machine, which has no full record of those \
+                 granted in {herd}; start `loopherd host` if none runs, and feed again once it \
+                 has reached the authority"
+            );
+        }
         let entries = ledger.entries().context("ledger")?;
         let recorded = (entries.get(member))
             .filter(|record| record.released_at.is_none())
@@ -101,8 +118,12 @@ impl Grants {
             card: card.into(),
             host: host.into(),
             at: at.clone(),
-            unpublished,
+            taken,
+            unpublished: taken,
         };
+        if !kept.herds.contains_key(herd) {
+            kept.unsure.insert(herd.into());
+        }
         let names = kept.herds.entry(herd.into()).or_default();
         names.insert(member.into(), grant);
         self.write(&kept)?;
@@ -149,60 +170,111 @@ impl Grants {
         Ok(forgotten)
     }
 
-    /// Whether this machine's feed took a name in `herd` that its log doesn't have yet.
-    pub fn has_unpublished(&self, herd: &str) -> Result<bool> {
+    /// Whether `herd` needs [`Grants::settle`] though its log is unchanged:
+    /// this machine's feed took a name its log wasn't sent yet, or the names
+    /// granted there aren't all known here.
+    pub fn unsettled(&self, herd: &str) -> Result<bool> {
         let kept = self.read()?;
         let names = kept.herds.get(herd);
-        Ok(names.is_some_and(|names| names.values().any(|grant| grant.unpublished)))
+        let unpublished = names.is_some_and(|names| names.values().any(|grant| grant.unpublished));
+        Ok(unpublished || !kept.knows(herd))
     }
 
-    /// Publishes the names this machine's feed took in `herd` by itself, less
-    /// those whose member started, as its record holds the name; then keeps
-    /// what `log` holds of the herd's reservations. For the one runner that
-    /// grants in `herd`, once all it granted is logged. Returns why each name
-    /// the authority refused for good stays unpublished.
+    /// Stops this feed taking names in `herd` by itself until the next
+    /// [`Grants::settle`], as another machine may grant them.
+    pub fn doubt(&self, herd: &str) -> Result<()> {
+        if !self.read()?.knows(herd) {
+            return Ok(());
+        }
+        let _held = self.lock()?;
+        let mut kept = self.read()?;
+        kept.unsure.insert(herd.into());
+        self.write(&kept)
+    }
+
+    /// Forgets the grants that `events` of `herd`'s log clear. One this feed
+    /// took is ended by nothing else in the log.
+    pub fn end_cleared(&self, herd: &str, events: &[Event]) -> Result<()> {
+        let mut cleared = (events.iter())
+            .map(|event| &event.body)
+            .filter(|body| body["kind"] == "reservation.cleared")
+            .peekable();
+        if cleared.peek().is_none() {
+            return Ok(());
+        }
+        let _held = self.lock()?;
+        let before = self.read()?;
+        let mut kept = before.clone();
+        if let Some(names) = kept.herds.get_mut(herd) {
+            for body in cleared {
+                let member = body["member"].as_str().unwrap_or_default();
+                let ends = |grant: &Grant| body["host"] == *grant.host && body["at"] == *grant.at;
+                if names.get(member).is_some_and(ends) {
+                    names.remove(member);
+                }
+            }
+        }
+        match kept == before {
+            true => Ok(()),
+            false => self.write(&kept),
+        }
+    }
+
+    /// Publishes the names this machine's feed took in `herd` by itself that
+    /// `log` lacks, less those whose member started, as its record holds the
+    /// name; then keeps those and what `log` holds of the herd's reservations.
+    /// For the one runner that grants in `herd`, once all it granted is logged
+    /// and it has read `log` through `read`. Returns why each name the
+    /// authority refused for good stays unpublished.
     pub fn settle(
         &self,
         log: &dyn HerdLog,
         herd: &str,
         ledger: &dyn Ledger,
         writer: &Writer,
+        read: u64,
     ) -> Result<Vec<String>> {
-        let state = match log.snapshot(herd) {
-            Ok(snapshot) => snapshot.state,
-            Err(LogError::UnknownHerd(_)) => return Ok(vec![]),
-            Err(e) => return Err(anyhow!(e).context(format!("read herd {herd}"))),
-        };
+        let failed = || format!("read herd {herd}");
+        let snapshot = (log.snapshot(herd).map_err(|e| anyhow!(e))).with_context(failed)?;
+        let state = snapshot.state;
+        if snapshot.cursor > read {
+            // Else a name cleared since would look dropped by a record, and be published again.
+            let since =
+                (log.read_after(herd, read).map_err(|e| anyhow!(e))).with_context(failed)?;
+            self.end_cleared(herd, &since)?;
+        }
         let mut logged = logged(&state);
         let mut refused = vec![];
         let entries = ledger.entries().context("ledger")?;
         let taken = self.read()?.herds.remove(herd).unwrap_or_default();
         let taken: BTreeMap<String, Grant> = (taken.into_iter())
-            .filter(|(_, grant)| grant.unpublished)
+            .filter(|(_, grant)| grant.taken)
             .collect();
         for (member, grant) in &taken {
             if grant.started(entries.get(member), ledger.host()) {
                 continue;
             }
             let Grant { card, host, at, .. } = grant;
+            let sent = Grant {
+                unpublished: false,
+                ..grant.clone()
+            };
+            let held = logged.insert(member.clone(), sent);
+            if held.is_some_and(|held| held.host == *host && held.at == *at) {
+                continue;
+            }
             let body = json!({"kind": "reservation", "member": member, "card": card, "host": host, "at": at});
-            // The same each try, so one whose answer was lost lands once.
-            let id = writer.id(&format!("taken-{member}-{at}"));
+            // The same each try, so one whose answer was lost lands once, but
+            // another once the log has dropped it, which takes a newer event.
+            let id = writer.id(&format!("taken-{member}-{at}-{}", snapshot.cursor));
             match log.append(herd, &id, body) {
-                Ok(_) => {
-                    let unpublished = false;
-                    logged.insert(
-                        member.clone(),
-                        Grant {
-                            unpublished,
-                            ..grant.clone()
-                        },
-                    );
-                }
+                Ok(_) => {}
                 Err(e) if may_yet_land(&e) => {
                     return Err(anyhow!(e).context(format!("publish {member}'s reservation")));
                 }
-                Err(e) => refused.push(format!("publish {member}'s reservation, dropped: {e}")),
+                Err(e) => refused.push(format!(
+                    "publish {member}'s reservation, kept on this machine alone: {e}"
+                )),
             }
         }
         // One published after its member's record would hold the name for good.
@@ -226,12 +298,14 @@ impl Grants {
         let before = self.read()?;
         let mut kept = before.clone();
         let since = kept.herds.remove(herd).unwrap_or_default();
+        // One released here meanwhile isn't brought back.
+        logged.retain(|member, grant| !grant.taken || since.contains_key(member));
         let since = (since.into_iter())
-            .filter(|(member, grant)| grant.unpublished && taken.get(member) != Some(grant));
+            .filter(|(member, grant)| grant.taken && taken.get(member) != Some(grant));
         logged.extend(since);
-        if !logged.is_empty() {
-            kept.herds.insert(herd.into(), logged);
-        }
+        // Even with no name, as an entry says every name granted there is known.
+        kept.herds.insert(herd.into(), logged);
+        kept.unsure.remove(herd);
         if kept != before {
             self.write(&kept)?;
         }
@@ -269,6 +343,11 @@ impl Grants {
 }
 
 impl Kept {
+    /// Whether every name granted in `herd` is in its entry.
+    fn knows(&self, herd: &str) -> bool {
+        self.herds.contains_key(herd) && !self.unsure.contains(herd)
+    }
+
     /// Who holds `member`, whose record is `record`, by a grant that `holds`.
     /// One of `here`'s own whose member started holds nothing: its record does.
     fn holder(
@@ -316,6 +395,7 @@ fn logged(state: &Value) -> BTreeMap<String, Grant> {
                 card: body["card"].clone(),
                 host: reserved.host.into(),
                 at: reserved.at.into(),
+                taken: false,
                 unpublished: false,
             };
             Some((member.clone(), grant))
@@ -371,8 +451,8 @@ mod tests {
         };
 
         assert!(ask("https://old.example:443", Asks::Device("phone")).is_ok());
-        let held = ask("https://old.example:443", Asks::ThisFeed("laptop"));
+        let held = ask("https://old.example:443", Asks::Device("desk"));
         assert_eq!(held, Err("phone".to_string()));
-        assert!(ask("https://new.example:443", Asks::ThisFeed("laptop")).is_ok());
+        assert!(ask("https://new.example:443", Asks::Device("desk")).is_ok());
     }
 }

@@ -129,6 +129,14 @@ impl Machine {
         fs::write(cursors.join("alpha"), synced.to_string()).unwrap();
     }
 
+    /// Keeps `herds` as the names granted in the herds published to `url`.
+    fn granted(&self, url: &str, herds: Value) {
+        let authority = self.state().join("authority");
+        fs::create_dir_all(&authority).unwrap();
+        let kept = json!({"url": url, "herds": herds});
+        fs::write(authority.join("grants.json"), kept.to_string()).unwrap();
+    }
+
     fn members(&self) -> Vec<String> {
         let Ok(text) = fs::read(self.state().join("ledger.json")) else {
             return vec![];
@@ -241,8 +249,16 @@ fn a_joined_machines_lead_feeds_nothing_while_the_authority_is_down() {
 const NO_HOST: &str = "warning: names were checked on this machine, as no `loopherd host` runs \
                        here; start it to publish them";
 
-/// A machine that joined the authority at `url` and shares herd `alpha` there.
+/// A machine that joined the authority at `url` and shares herd `alpha` there,
+/// whose `loopherd host` found no name granted in it.
 fn sharing_alpha(url: &str) -> Machine {
+    let desk = sharing_alpha_unread(url);
+    desk.granted(url, json!({"alpha": {}}));
+    desk
+}
+
+/// As [`sharing_alpha`], before any `loopherd host` that keeps its grants read its log.
+fn sharing_alpha_unread(url: &str) -> Machine {
     let config = format!("authority = {url:?}\nhost = \"desk\"\n[shared]\nalpha = true\n");
     let desk = Machine::new(&config);
     desk.pair("client.json", url);
@@ -327,15 +343,8 @@ fn a_shared_herds_lead_feeds_through_its_broker_with_the_authority_down() {
 fn a_shared_herds_feed_skips_a_name_loopherd_host_granted_another_machine() {
     let url = hangs_up();
     let desk = sharing_alpha(&url);
-    let granted = json!({"url": url, "herds": {"alpha": {"pr-1": {
-        "card": "1", "host": "laptop", "at": "2026-12-01T10:00:00Z",
-    }}}});
-    fs::create_dir_all(desk.state().join("authority")).unwrap();
-    fs::write(
-        desk.state().join("authority/grants.json"),
-        granted.to_string(),
-    )
-    .unwrap();
+    let grant = json!({"card": "1", "host": "laptop", "at": "2026-12-01T10:00:00Z"});
+    desk.granted(&url, json!({"alpha": {"pr-1": grant}}));
 
     let out = desk.feed();
 
@@ -366,9 +375,54 @@ fn a_host_of_every_herd_here_feeds_too_while_the_remote_authority_is_down() {
     let desk = Machine::new(&config);
     desk.pair("client.json", &url);
 
+    let unread = desk.feed();
+    desk.granted(&url, json!({"alpha": {}}));
     let out = desk.feed();
 
+    stopped_for_want_of_a_record(&unread);
     fed_both(&desk, &out, NO_HOST);
+}
+
+/// Whether `out` is a feed that stopped as nothing here says which names are granted.
+fn stopped_for_want_of_a_record(out: &Output) {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = lines(out);
+    let why = "error: 1: reserve pr-1: names can't be checked on this machine, which has no full \
+               record of those granted in alpha; start `loopherd host`";
+    assert!(said[0].starts_with(why), "{said:?}");
+    assert_eq!(said[1], "alpha: 0 retired, 0 added, 0 skipped, 1 error");
+}
+
+#[test]
+fn a_shared_herds_feed_with_no_record_of_its_grants_starts_nobody() {
+    let url = hangs_up();
+    let desk = sharing_alpha_unread(&url);
+
+    let without_host = desk.feed();
+    let _host = hosting(&desk, "sharing herds of this machine's");
+    let with_host = desk.feed();
+
+    stopped_for_want_of_a_record(&without_host);
+    stopped_for_want_of_a_record(&with_host);
+    assert!(desk.members().is_empty());
+}
+
+#[test]
+fn a_shared_herds_feed_beside_an_older_loopherd_host_starts_nobody() {
+    let url = hangs_up();
+    let desk = sharing_alpha(&url);
+    let _host = hosting(&desk, "sharing herds of this machine's");
+    let file = desk.state().join("authority/host.json");
+    let mut told: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    told.as_object_mut().unwrap().remove("records_grants");
+    fs::write(&file, told.to_string()).unwrap();
+
+    let out = desk.feed();
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let said = lines(&out);
+    assert!(said[0].contains("is an older one"), "{said:?}");
+    assert!(desk.members().is_empty());
 }
 
 /// Whether `out` is a feed that stopped at its first reserve, starting nobody.
