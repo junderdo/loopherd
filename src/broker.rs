@@ -5564,6 +5564,17 @@ mod tests {
             serving
         }
 
+        /// Waits for a broker served inside a `thread::scope`, whose test holds a
+        /// [`RetireOnDrop`] so that giving up here ends the scope too. The bound is long for a
+        /// loaded machine, and only a broker that never starts waits it out.
+        fn wait_until_running(&self) {
+            let given_up = Instant::now() + Duration::from_secs(30);
+            while !running(&self.paths, "lead-h") {
+                assert!(Instant::now() < given_up, "the broker never started");
+                std::thread::sleep(POLL);
+            }
+        }
+
         fn retire(&self, name: &str) {
             self.ledger()
                 .update(name, &mut |r| {
@@ -8947,9 +8958,7 @@ mod tests {
                 )
             });
             let _retire = RetireOnDrop(&world);
-            while !running(&world.paths, "lead-h") {
-                std::thread::sleep(POLL);
-            }
+            world.wait_until_running();
             let fed = feeding(&world, &entered);
             reinstalled.store(true, Ordering::SeqCst);
             let client = Client {
@@ -9978,9 +9987,8 @@ mod tests {
                     None,
                 )
             });
-            while !running(&world.paths, "lead-h") {
-                std::thread::sleep(POLL);
-            }
+            let _retire = RetireOnDrop(&world);
+            world.wait_until_running();
             let corrupt = corrupt_ledger(&world);
             let client = Client {
                 answer_within: Some(Duration::from_millis(300)),
@@ -10029,9 +10037,8 @@ mod tests {
                     None,
                 )
             });
-            while !running(&world.paths, "lead-h") {
-                std::thread::sleep(POLL);
-            }
+            let _retire = RetireOnDrop(&world);
+            world.wait_until_running();
             let client = world.client();
 
             for n in 0..3 {
@@ -10103,11 +10110,7 @@ mod tests {
                 )
             });
             let _retire = RetireOnDrop(&world);
-            let given_up = Instant::now() + Duration::from_secs(5);
-            while !running(&world.paths, "lead-h") {
-                assert!(Instant::now() < given_up, "the broker never started");
-                std::thread::sleep(POLL);
-            }
+            world.wait_until_running();
             let client = world.client();
             let given_up = Instant::now() + Duration::from_secs(10);
             let wait_for_note = |count: usize, at: &str| {
