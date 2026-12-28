@@ -384,9 +384,9 @@ impl Lead {
         match std::fs::read_to_string(&file) {
             Ok(text) => serde_json::from_str(&text)
                 .map(Some)
-                .with_context(|| format!("parse {}", file.display())),
+                .with_context(|| format!("parse {}", private_names::path(&file))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+            Err(e) => Err(e).with_context(|| format!("read {}", private_names::path(&file))),
         }
     }
 }
@@ -456,10 +456,14 @@ pub fn calling_lead(
                 return Ok(Some(name));
             }
             if at.join(format!("{name}.lead.json")).is_file() {
+                let lead = match private_names::is_answering() {
+                    // This ledger can't tell whether another loopherd's lead is a private one.
+                    true => "a lead from another config dir".into(),
+                    false => format!("lead {name} from {}", at.display()),
+                };
                 bail!(
-                    "refused: an ancestor Claude runs lead {name} from {}, not from this \
-                     loopherd's config dir {}",
-                    at.display(),
+                    "refused: an ancestor Claude runs {lead}, not from this loopherd's config \
+                     dir {}",
                     paths.config_dir().display()
                 );
             }
@@ -690,6 +694,7 @@ impl Guard {
             None => Lead::kept(&self.paths, caller)?.map(|lead| lead.herd),
         };
         Ok((own.is_none() || herd != own.as_deref()).then(|| {
+            let caller = private_names::member(caller);
             format!("{name} isn't a member of {caller}'s herd, and {caller} runs this loopherd")
         }))
     }

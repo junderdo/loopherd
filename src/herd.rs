@@ -1029,6 +1029,27 @@ pub fn resolve(paths: &Paths, req: &AddRequest) -> Result<SpawnRequest> {
     Ok(planned.asked_by(&asker))
 }
 
+/// A param's value that a name, branch or worktree can't hold.
+#[derive(Debug)]
+pub struct BadParam {
+    template: String,
+    key: String,
+    pub value: String,
+}
+
+impl std::fmt::Display for BadParam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "template {}: param {} is {:?}; a param in a name, branch or worktree \
+             must match [A-Za-z0-9][A-Za-z0-9._-]* without \"..\"",
+            self.template, self.key, self.value
+        )
+    }
+}
+
+impl std::error::Error for BadParam {}
+
 /// What `req` would spawn, from the named herd file alone.
 pub fn planned(paths: &Paths, req: &AddRequest) -> Result<Planned> {
     let herd = load(paths, &req.herd).context("herd")?;
@@ -1066,11 +1087,11 @@ pub fn planned(paths: &Paths, req: &AddRequest) -> Result<Planned> {
                 .flatten()
                 .any(|pattern| pattern.uses(key));
         if reaches_a_path && !is_plain_word(value) {
-            bail!(
-                "template {}: param {key} is {value:?}; a param in a name, branch or worktree \
-                 must match [A-Za-z0-9][A-Za-z0-9._-]* without \"..\"",
-                req.template
-            );
+            bail!(BadParam {
+                template: req.template.clone(),
+                key: key.clone(),
+                value: value.clone(),
+            });
         }
     }
     let mut values: HashMap<&str, &str> = params

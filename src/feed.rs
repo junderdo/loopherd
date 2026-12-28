@@ -11,7 +11,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::authority::ShepherdRecord;
 use crate::away::{Away, Wait, waiting_line};
 use crate::broker::{ELSEWHERE_WAIT, Elsewhere};
-use crate::herd::{AddRequest, Paths, Planned, Queue, holds_slot, lead_switches, members, queue};
+use crate::herd::{
+    AddRequest, BadParam, Paths, Planned, Queue, holds_slot, lead_switches, members, queue,
+};
 use crate::herdr::Herdr;
 use crate::host_loop::requests::{Done, Request, Unanswered};
 use crate::ledger::{AfterMerge, AgentRecord, Ledger, Outcome, Process};
@@ -23,9 +25,9 @@ use crate::report::{Body, Entry, Mailboxes};
 use crate::retire::retire_and_close;
 use crate::sandbox::{self, Guard};
 use crate::shell::{posix, posix_path, run_tree_within, snippet};
-use crate::spawn::{BLOCKED_EXIT, SpawnRequest, validate_name};
+use crate::spawn::{BLOCKED_EXIT, Checkout, SpawnRequest, validate_name};
 use crate::tool_hook::{Pane, Switch, lead_in, needs};
-use crate::worktree::same_dir;
+use crate::worktree::{same_dir, worktree_path};
 
 /// Feed's exit code when every error was a malformed source line.
 pub const LINE_ERRORS_EXIT: i32 = 4;
@@ -459,12 +461,14 @@ pub fn feed(
                     .is_some()
                     || e.downcast_ref::<crate::trust::Untrusted>().is_some() =>
             {
-                lines.push(format!("not started: {shown}: {}", e.root_cause()));
+                let why = shown_why(&spawn_req, &e.root_cause().to_string());
+                lines.push(format!("not started: {shown}: {why}"));
                 errors += 1;
                 free += 1;
             }
             Err(e) => {
-                lines.push(format!("error: {shown}: {e:#}; stopping"));
+                let why = shown_why(&spawn_req, &format!("{e:#}"));
+                lines.push(format!("error: {shown}: {why}; stopping"));
                 errors += 1;
                 code = 1;
                 break;
@@ -706,7 +710,12 @@ fn wanted_locks(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let command = card.render(names, params, &req.herd, name)?;
-    let (text, _) = run_in_repo(&command, &queue.repo, req.command_timeout)?;
+    // The params are the source's own words.
+    let params: Vec<String> = (params.iter())
+        .map(|param| private_names::quoted(param).into_owned())
+        .collect();
+    let shown = card.render(names, &params, &req.herd, name)?;
+    let (text, _) = run_shown_as(&shown, &command, &queue.repo, req.command_timeout)?;
     match crate::lfs_lock::wanted_in(&text, &queue.repo) {
         Ok(Wanted::Nothing) => Ok(Ok(vec![])),
         Ok(Wanted::Paths(paths)) => Ok(Ok(paths)),
@@ -2093,9 +2102,32 @@ fn task_request(
             sandbox,
             requester: None,
         },
-    )?;
-    validate_name(&request.name).context(BadName)?;
+    )
+    .map_err(|e| match e.downcast::<BadParam>() {
+        // The value is the source's own word, not one a sender typed.
+        Ok(mut bad) => {
+            bad.value = private_names::quoted(&bad.value).into_owned();
+            bad.into()
+        }
+        Err(e) => e,
+    })?;
+    // A name with a cut in it is as bad, and what's said of it holds no private one.
+    validate_name(&request.name)
+        .or_else(|_| validate_name(&private_names::quoted(&request.name)))
+        .context(BadName)?;
     Ok(request)
+}
+
+/// `why` `request` can't start, with the worktree its task's words name as an answer may show it.
+fn shown_why(request: &SpawnRequest, why: &str) -> String {
+    let (Some(Checkout::Branch(slug)) | Some(Checkout::Detached(slug))) = &request.worktree else {
+        return why.into();
+    };
+    let worktree = worktree_path(&request.repo, slug);
+    why.replace(
+        &worktree.display().to_string(),
+        &private_names::path(&worktree),
+    )
 }
 
 /// Marks the error for a task whose member name breaks the name rule.
@@ -2120,17 +2152,27 @@ pub(crate) fn run_in_repo(
     repo: &Path,
     timeout: Duration,
 ) -> Result<(String, String)> {
+    run_shown_as(command, command, repo, timeout)
+}
+
+/// [`run_in_repo`], whose failure names `command` as `shown`.
+fn run_shown_as(
+    shown: &str,
+    command: &str,
+    repo: &Path,
+    timeout: Duration,
+) -> Result<(String, String)> {
     let output = snippet(command)
         .and_then(|mut sh| run_tree_within(sh.current_dir(repo), timeout))
         .with_context(|| format!("run in {}", repo.display()))?
         .with_context(|| {
             format!(
-                "{command:?} timed out after {}",
+                "{shown:?} timed out after {}",
                 humantime::format_duration(timeout)
             )
         })?;
     if !output.status.success() {
-        let failed = format!("{command:?} failed ({})", output.status);
+        let failed = format!("{shown:?} failed ({})", output.status);
         match String::from_utf8_lossy(&output.stderr).trim() {
             "" => bail!(failed),
             stderr => bail!("{failed}: {}", private_names::quoted(stderr)),
@@ -2248,7 +2290,6 @@ mod tests {
     use crate::lfs_lock::LockServer;
     use crate::lfs_lock::fake::{FakeLfs, FakeUser};
     use crate::process::FakeProcs;
-    use crate::spawn::Checkout;
 
     /// The process each test feed runs as, live in [`LIVE`].
     const OWNER: Process = Process { pid: 7, start: 70 };

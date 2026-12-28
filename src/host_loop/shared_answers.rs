@@ -1,7 +1,7 @@
 //! What a machine that shares some of its herds answers to a request in one's log (D508).
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -12,8 +12,10 @@ use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd::Paths;
 use crate::herd_log::{HerdLog, InProcessLog};
 use crate::herdr::fake::{FAKE_SOCKET, FakeHerdr};
+use crate::ledger::Process;
 use crate::lfs_lock::fake::{FakeLfs, commit_files};
 use crate::lfs_lock::{LockServer, Taker, Taking};
+use crate::process::FakeProcs;
 use crate::share::Sharing;
 use crate::worktree::testing::git;
 
@@ -37,11 +39,11 @@ const ORDINARY: [&str; 10] = [
 /// The tasks of alpha's queue: `7`'s name a retired private member has,
 /// `21`'s worktree the live one works in, `24`'s delta's dl-4 does, `31` to
 /// `33` want a lock held by the private member, by dl-4 and by another git
-/// user, `34`'s card is malformed and `35`'s names no lockable path, and the
-/// last line has a param too many.
+/// user, `34`'s card is malformed and `35`'s names no lockable path, `37` has
+/// a param too many and the last line's param can't be in a name.
 fn tasks(private: Private) -> String {
     let Private { herd, member } = private;
-    format!("7\n21\n24\n31\n32\n33\n34\n35\n36\n37 {herd} {member}\n")
+    format!("7\n21\n24\n31\n32\n33\n34\n35\n36\n37 {herd} {member}\n{member}/38\n")
 }
 
 /// A laptop that shares alpha and delta and keeps the herd of a [`Private`] to itself.
@@ -54,6 +56,8 @@ struct Laptop {
     log: Arc<InProcessLog>,
     herdr: FakeHerdr,
     lfs: FakeLfs,
+    /// What its process and the ones that process came from are, if not the test's own.
+    procs: Option<(FakeProcs, Process)>,
     requests: Requests,
 }
 
@@ -172,6 +176,7 @@ impl Laptop {
             log,
             herdr,
             lfs,
+            procs: None,
             requests,
         };
         laptop.pass();
@@ -194,13 +199,33 @@ impl Laptop {
         std::fs::write(file, edit(text)).unwrap();
     }
 
+    /// Has it answer from the session of the lead with `settings`.
+    fn run_by_lead(&mut self, settings: &Path) {
+        let mut procs = FakeProcs::pane();
+        procs.set_cmdline(30, &["claude", "--settings", settings.to_str().unwrap()]);
+        procs.add(40, "/usr/bin/loopherd", 30, 400);
+        let process = Process {
+            pid: 40,
+            start: 400,
+        };
+        self.procs = Some((procs, process));
+    }
+
+    /// Has alpha's source print `lines`.
+    fn queue(&self, lines: &str) {
+        std::fs::write(self.root.path().join("repo/tasks"), lines).unwrap();
+    }
+
     fn pass(&mut self) {
         let paths = Paths::under(&self.home());
         let ours = self.lfs.as_user("me");
-        let desk = Desk {
+        let mut desk = Desk {
             lfs: &ours,
             ..crate::test_fakes::desk(self.stores(), &paths, &self.herdr, self.people)
         };
+        if let Some((procs, process)) = &self.procs {
+            (desk.procs, desk.process) = (procs, *process);
+        }
         let failed = self.requests.pass(&*self.log, &desk);
         assert!(failed.is_empty(), "{failed:?}");
     }
@@ -662,4 +687,135 @@ fn what_a_requests_verb_reads_stays_in_its_answer_and_what_it_doesnt_is_no_excus
     assert!(told[8].ends_with("not \"my-1\""), "{}", told[8]);
     assert!(told[9].ends_with("not \"my-1\""), "{}", told[9]);
     assert!(told[10].contains("is in use by [private]"), "{}", told[10]);
+}
+
+#[test]
+fn a_feed_run_from_a_private_leads_session_doesnt_name_that_lead() {
+    let mut laptop = Laptop::new(TOPSECRET);
+    laptop.redefine(|text| text.replace("cat notes >&2; exit 3", "true"));
+    let mut lead = laptop.stores().ledger().entries().unwrap()["my-1"].clone();
+    lead.name = "lead-topsecret".into();
+    lead.role = Some(crate::ledger::Role::Lead);
+    laptop.stores().ledger_mut().record(lead).unwrap();
+    let sandbox = laptop.home().join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    laptop.run_by_lead(&sandbox.join("lead-topsecret.json"));
+    let kept = sandbox.join("lead-topsecret.lead.json");
+
+    std::fs::write(&kept, r#"{"herd": "topsecret", "args": []}"#).unwrap();
+    let (_, refused) = laptop.answer(feed(false));
+    std::fs::write(&kept, "not json").unwrap();
+    let (_, unparsed) = laptop.answer(feed(false));
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::create_dir(&kept).unwrap();
+    let (_, unread) = laptop.answer(feed(false));
+    // Another config dir's lead, which this ledger knows nothing of.
+    let elsewhere = laptop.root.path().join("lead-other/sandbox");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("lead-other.lead.json"), "{}").unwrap();
+    laptop.run_by_lead(&elsewhere.join("lead-other.json"));
+    let (_, others) = laptop.answer(feed(false));
+
+    for (answer, said) in [
+        (
+            refused,
+            "error: retire pr-9: error: refused: pr-9 isn't a member of [private]'s herd, and \
+             [private] runs this loopherd",
+        ),
+        (unparsed, "parse <root>/home/sandbox/[private].lead.json: "),
+        (unread, "read <root>/home/sandbox/[private].lead.json: "),
+        (
+            others,
+            "refused: an ancestor Claude runs a lead from another config dir, not from this \
+             loopherd's config dir <root>/home",
+        ),
+    ] {
+        assert!(answer.contains(said), "{said:?} isn't in {answer}");
+        for name in ["lead-topsecret", "lead-other"] {
+            assert!(!answer.contains(name), "{answer}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_queue_line_is_cut_in_its_own_error_too_and_what_an_adds_sender_typed_isnt() {
+    let rule = "a param in a name, branch or worktree must match";
+    let mut laptop = Laptop::new(TOPSECRET);
+    laptop.queue("topsecret/7\n");
+    let (_, param) = laptop.answer(feed(true));
+    let said = format!("error: [private]/7: template pr: param n is \"[private]/7\"; {rule}");
+    assert!(param.contains(&said), "{param}");
+    let (_, typed) = laptop.answer(add("topsecret/7", true));
+    let said = format!("template pr: param n is \"topsecret/7\"; {rule}");
+    assert!(typed.contains(&said), "{typed}");
+
+    laptop.redefine(|text| text.replace("name = \"pr-{n}\"", "name = \"{n}\""));
+    laptop.queue("topsecret.x\n");
+    let (_, name) = laptop.answer(feed(true));
+    let said = "error: [private].x: name: \"[private].x\" must match [a-z]";
+    assert!(name.contains(said), "{name}");
+    let (_, typed) = laptop.answer(add("topsecret.x", false));
+    assert!(
+        typed.contains("\"topsecret.x\" must match [a-z]"),
+        "{typed}"
+    );
+}
+
+#[test]
+fn an_error_starting_a_queue_lines_member_doesnt_show_the_name_the_line_held() {
+    let mut laptop = Laptop::new(TOPSECRET);
+    laptop.queue("topsecret\n");
+    let (_, unlocked) = laptop.answer(feed(true));
+    let said = "error: [private]: locks: \"cat cards/'[private]'\" failed (exit status: 1): cat: ";
+    assert!(unlocked.contains(said), "{unlocked}");
+    assert!(!unlocked.contains("topsecret"), "{unlocked}");
+
+    for checkout in ["branch", "worktree"] {
+        let mut laptop = Laptop::new(TOPSECRET);
+        laptop.queue("topsecret\n");
+        laptop.redefine(|text| {
+            text.replace("branch = \"pr-{n}\"", &format!("{checkout} = \"{{n}}\""))
+                .replace("name = \"pr-{n}\"", "name = \"pr-x\"")
+                .replace("locks = \"cat cards/{n}\"\n", "")
+        });
+        let repo = laptop.root.path().join("repo");
+        let there = laptop.root.path().join("repo-worktrees/topsecret");
+        let at = there.to_str().unwrap();
+        let why = match checkout {
+            // A clone made for this repo while it had another origin.
+            "branch" => {
+                git(&repo, &["clone", "--quiet", ".", at]).unwrap();
+                let main = repo.canonicalize().unwrap();
+                let marker = ["loopherd.checkout", main.to_str().unwrap()];
+                git(&there, &[&["config"][..], &marker].concat()).unwrap();
+                let moved = ["remote", "set-url", "origin", "https://git.example/old"];
+                git(&there, &moved).unwrap();
+                "is a clone of https://git.example/old, not of origin "
+            }
+            _ => {
+                git(&repo, &["worktree", "add", "--quiet", "-b", "old", at]).unwrap();
+                std::fs::write(there.join("a.unity"), "changed").unwrap();
+                "has commits or changes not on origin/"
+            }
+        };
+
+        let (_, refused) = laptop.answer(feed(false));
+
+        let said = format!("error: [private]: worktree: <root>/repo-worktrees/[private] {why}");
+        assert!(refused.contains(&said), "{said:?} isn't in {refused}");
+        assert!(!refused.contains("topsecret"), "{refused}");
+
+        // Claude's trust in the new clone can't be written.
+        let args = ["worktree", "remove", "--force", at];
+        match checkout {
+            "branch" => std::fs::remove_dir_all(&there).unwrap(),
+            _ => drop(git(&repo, &args).unwrap()),
+        }
+        std::fs::write(Paths::under(&laptop.home()).claude_json, "not json").unwrap();
+        let (_, untrusted) = laptop.answer(feed(false));
+        let said =
+            "not started: [private]: its trust in <root>/repo-worktrees/[private] can't be written";
+        assert!(untrusted.contains(said), "{said:?} isn't in {untrusted}");
+        assert!(!untrusted.contains("topsecret"), "{untrusted}");
+    }
 }
