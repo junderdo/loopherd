@@ -2606,7 +2606,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
         .try_for_each(|line| writeln!(out, "{line}"))
         .and_then(|()| out.flush())
         .context("print the wake; left it unread")?;
-    (woke.wake).mark_read(&mut |warning| eprintln!("loopherd watch: warning: {warning}"))?;
+    woke.mark_read(&mut |warning| eprintln!("loopherd watch: warning: {warning}"))?;
     Ok(0)
 }
 
@@ -2620,7 +2620,33 @@ enum FollowedEnd {
 /// What woke a watch of followed herds, and their locks, held until it is marked read.
 struct FollowedWake {
     wake: joined::Wake,
+    /// This machine's copy of the herds' mailboxes, whose marks say what was notified of.
+    mailboxes: Arc<dyn report::Mailboxes>,
     _held: Vec<lock::Lock>,
+}
+
+impl FollowedWake {
+    /// Sends the notifications due here, then marks it read.
+    fn mark_read(&self, warn: &mut dyn FnMut(&str)) -> Result<()> {
+        if !self.wake.waiting.is_empty() {
+            let sent = notify_followed(&self.wake.waiting, &*self.mailboxes);
+            if let Err(e) = sent {
+                warn(&format!("sent no notification: {e:#}"));
+            }
+        }
+        self.wake.mark_read(warn)
+    }
+}
+
+/// Sends the notifications `config.toml` asks for of followed herds' members.
+/// One that fails is noted to this machine's shepherd, as their mailboxes are
+/// another machine's.
+fn notify_followed(waiting: &[notify::Waiting], marks: &dyn report::Mailboxes) -> Result<()> {
+    let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+    let own = EmbeddedAuthority::from_env()?;
+    let noted = (own.shepherd().name(), own.mailboxes());
+    notify_noting(waiting, &config.join("config.toml"), marks, Some(noted));
+    Ok(())
 }
 
 /// The shepherd's watch the followed herds are read beside.
@@ -2682,7 +2708,18 @@ fn watch_followed(
         refuse_out_of_scope(&over, herds, name)?;
     }
     let config = herd::config_dir_from_env();
+    let roster = (config.as_deref().filter(|_| lead.is_none())).and_then(|config| {
+        keeper::Roster::followed(config, &pairing.url)
+            .inspect_err(|e| {
+                eprintln!(
+                    "loopherd watch: warning: who keeps the followed herds can't be told, so this \
+                     watch acts on none of them: {e:#}"
+                )
+            })
+            .ok()
+    });
     let watcher = joined::Watcher {
+        roster: roster.as_ref(),
         lead: lead.as_deref(),
         here: label.as_deref(),
         herd_host: joined::url_host(&pairing.url),
@@ -2785,6 +2822,7 @@ fn watch_followed(
     Ok(match woke {
         joined::Ended::Woke(wake) => FollowedEnd::Woke(Box::new(FollowedWake {
             wake: *wake,
+            mailboxes: authority.mailboxes().shared(),
             _held: held,
         })),
         joined::Ended::TimedOut => FollowedEnd::TimedOut,
@@ -2903,7 +2941,8 @@ impl watch::Beside for FollowedWatch {
                     return Some(watch::BesideWake {
                         lines,
                         messages,
-                        mark_read: Box::new(move |warn| woke.wake.mark_read(warn)),
+                        waiting: woke.wake.waiting.clone(),
+                        mark_read: Box::new(move |warn| woke.mark_read(warn)),
                     });
                 }
             }
@@ -5417,6 +5456,17 @@ fn merge_lookups<'a>(config: &Path, gh: &'a dyn github::Merges) -> Option<&'a dy
 /// Launches each notification `config` asks for as its own `notify-run`,
 /// so neither a slow command nor its failure holds up the watch.
 fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &dyn report::Mailboxes) {
+    notify_noting(waiting, config, mailboxes, None);
+}
+
+/// As [`notify_waiting`], noting a failure to the member `noted` names, in
+/// its mailbox there, rather than to the one waiting.
+fn notify_noting(
+    waiting: &[notify::Waiting],
+    config: &Path,
+    mailboxes: &dyn report::Mailboxes,
+    noted: Option<(&str, &dyn report::Mailboxes)>,
+) {
     if waiting.is_empty() {
         return;
     }
@@ -5431,7 +5481,14 @@ fn notify_waiting(waiting: &[notify::Waiting], config: &Path, mailboxes: &dyn re
     let exe = broker::runnable_exe().unwrap_or_else(|_| PathBuf::from("loopherd"));
     #[cfg(windows)]
     keep_std_handles_from_children();
-    let sent = notify::send(&config, mailboxes, waiting, &mut |launch| {
+    let sent = notify::send(&config, mailboxes, waiting, &mut |mut launch| {
+        let mailboxes = match noted {
+            Some((name, own)) => {
+                launch.member = name.to_string();
+                own
+            }
+            None => mailboxes,
+        };
         let sender = match launch.sender {
             notify::Sender::Herdr => "herdr",
             notify::Sender::Command => "command",

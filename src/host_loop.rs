@@ -14,21 +14,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, SystemTime};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 
-use crate::authority::Authority;
+use crate::authority::{Authority, EmbeddedAuthority};
+use crate::herd::Paths;
 use crate::herd_log::HerdLog;
 use crate::herdr::Agent;
 use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
 use crate::lock::{self, Lock};
 use crate::share::Sharing;
 use crate::tui::watcher::{Signal, Watch};
-use mirror::{Mirror, Pass, Published, PushedAgents};
+use crate::watch::loop_checks;
+use mirror::{Loops, Mirror, Pass, Published, PushedAgents};
 use outbox::Outbox;
 use requests::{Desk, Requests, Writer};
 
@@ -62,6 +64,7 @@ impl HostLoop<'_> {
     /// so a long `feed` never holds up the panes; a request running when the
     /// stop comes finishes and is answered first. If either panics, the other
     /// stops and the panic goes on, so no client waits on a loop half dead.
+    /// The herds' loops are checked in a third thread, which a stop doesn't wait for.
     pub fn run(&self, stop: Arc<AtomicBool>) {
         let mut requests = Requests::new(self.label.clone(), self.places.clone())
             .stopping(stop.clone())
@@ -69,6 +72,10 @@ impl HostLoop<'_> {
         let (log, desk, poll) = (self.log, &self.desk, self.request_poll);
         let mirror = Mirror::new(&desk.authority, log, &desk.paths.home, self.label.clone())
             .sharing(self.sharing.clone());
+        let (herds, published) = mpsc::channel();
+        let loops = Arc::new(Loops::default());
+        let mirror = mirror.telling(loops.clone());
+        check_loops(desk, loops, published, stop.clone());
         let followed = Following::default();
         let _stop_following = followed.stopping();
         let passed = |pass: Pass| {
@@ -82,6 +89,8 @@ impl HostLoop<'_> {
                     stop.store(true, Ordering::SeqCst);
                 }
             }
+            let published = pass.published.iter().map(|p| p.herd.clone());
+            let _ = herds.send(published.collect());
             if let Some(hosting) = &self.hosting {
                 followed.open(pass.published, hosting, poll);
             }
@@ -119,6 +128,75 @@ impl HostLoop<'_> {
             }
         });
     }
+}
+
+/// Checks the loop of each herd last heard on `published`, once every
+/// [`loop_checks::EVERY`], and keeps what it found in `loops`. The thread owns
+/// what it reads and is left to end by itself, since a herd's command may take
+/// long; a failure is told once until it changes.
+fn check_loops(
+    desk: &Desk,
+    loops: Arc<Loops>,
+    published: mpsc::Receiver<BTreeSet<String>>,
+    stop: Arc<AtomicBool>,
+) {
+    let (authority, paths) = (desk.authority.clone(), desk.paths.clone());
+    let mut told: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let checks = move || {
+        let mut next = Instant::now();
+        while let Ok(mut herds) = published.recv() {
+            while let Ok(newer) = published.try_recv() {
+                herds = newer;
+            }
+            if herds.is_empty() || Instant::now() < next {
+                continue;
+            }
+            for herd in &herds {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let check = AssertUnwindSafe(|| check_loop(&authority, &paths, herd));
+                let checked = catch_unwind(check);
+                let checked = checked.unwrap_or_else(|_| bail!("the check panicked"));
+                let failure = match &checked {
+                    Ok(found) if found.failed.is_empty() => None,
+                    Ok(found) => Some(found.failed.join("; ")),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                let failure = failure.map(|why| {
+                    format!("warning: {herd}'s `out of work` and `merged` checks: {why}")
+                });
+                let last = told.entry(herd.clone()).or_default();
+                crate::watch::warn_once(last, failure, &mut |why| eprintln!("loopherd: {why}"));
+                let mut loops = loops.lock().unwrap_or_else(PoisonError::into_inner);
+                loops.insert(herd.clone(), checked.unwrap_or_default());
+            }
+            let mut loops = loops.lock().unwrap_or_else(PoisonError::into_inner);
+            loops.retain(|herd, _| herds.contains(herd));
+            next = Instant::now() + loop_checks::EVERY;
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("loop checks".into())
+        .spawn(checks)
+    {
+        eprintln!("loopherd: warning: herds' `out of work` and `merged` go unchecked: {e}");
+    }
+}
+
+fn check_loop(
+    authority: &EmbeddedAuthority,
+    paths: &Paths,
+    herd: &str,
+) -> Result<loop_checks::Loop> {
+    let locks = authority.watch_locks();
+    let ground = loop_checks::Ground {
+        paths,
+        ledger: authority.ledger(),
+        paused: authority.paused(),
+        lead_starting: &|herd| locks.lead_starting(herd).unwrap_or(false),
+    };
+    ground.check(herd, crate::worktree::remote_timeout()?)
 }
 
 /// The host loop of a machine joined to an authority, for its own members
@@ -478,6 +556,54 @@ mod tests {
             herdr.prompts(),
             [("lh-1".to_string(), "rebase".to_string())]
         );
+    }
+
+    #[test]
+    fn a_running_host_publishes_that_its_herd_is_out_of_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(dir.path());
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"app\"\n\
+             [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"echo\"\nmax = 1\n",
+            dir.path()
+        );
+        let herds = authority.herds();
+        herds.create("alpha", &definition, &[], &|| Ok(())).unwrap();
+        let herdr = FakeHerdr::new(&[("w9", "desk")]);
+        let paths = Paths::under(dir.path());
+        let log = InProcessLog::new(crate::herd_state::fold);
+        let host = HostLoop {
+            log: &log,
+            hosting: None,
+            label: Writer::Authority,
+            desk: crate::test_fakes::desk(authority, &paths, &herdr, People::Local),
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            places: None,
+            request_poll: Duration::from_millis(10),
+            sharing: None,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let out = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let out = loop {
+                    let state = log.snapshot("alpha").map(|s| s.state).unwrap_or_default();
+                    let out = state["loop"]["out_of_work"].clone();
+                    if !out.is_null() || Instant::now() > deadline {
+                        break out;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                stop.store(true, Ordering::SeqCst);
+                out
+            });
+            host.run(stop.clone());
+            waiting.join().unwrap()
+        });
+
+        assert_eq!(out["refused"], 0, "{out}");
     }
 
     /// Whether a loop whose `half` panics passes the panic on; an error if it's still running after 10 s.

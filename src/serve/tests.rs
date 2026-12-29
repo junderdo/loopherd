@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -3050,6 +3050,31 @@ fn a_device_cant_plant_state_in_a_herd_the_authority_defines_but_hasnt_published
     assert_eq!(log.herds().unwrap(), Vec::<String>::new());
     let elsewhere = laptop.append("beta", "laptop-adopt-1", lead_question());
     assert_eq!(elsewhere, Ok(Appended::New(1)));
+}
+
+#[test]
+fn the_listing_says_which_herds_any_device_of_the_asking_person_publishes() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let trust = trust(dir.path());
+    let paired = |person: Option<&str>, device: &str| {
+        let code = trust.issue(SystemTime::now(), person).unwrap().code;
+        client(&running, &pair(&running, &code, device).unwrap())
+    };
+    let owners = paired(None, "desk-2");
+    let (bobs, bobs_other) = (paired(Some("bob"), "bob-1"), paired(Some("bob"), "bob-2"));
+    let alices = paired(Some("alice"), "alice-1");
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    log.append("home", "authority:adopt-1", defined.clone())
+        .unwrap();
+    log.append("bobs", "bob-1-adopt-1", defined).unwrap();
+
+    let said = |asking: &RemoteLog| asking.listing().unwrap().published_by_you;
+    let only = |herd: &str| Some(BTreeSet::from([herd.to_string()]));
+    assert_eq!(said(&bobs), only("bobs"));
+    assert_eq!(said(&bobs_other), only("bobs"), "their other device");
+    assert_eq!(said(&alices), Some(BTreeSet::new()));
+    assert_eq!(said(&owners), only("home"), "what this machine publishes");
 }
 
 #[test]
@@ -6604,6 +6629,16 @@ fn a_feed_sent_to_an_away_laptops_herd_is_refused_and_runs_once_when_sent_again_
         .herds()
         .create("alpha", &definition, &[], &|| Ok(()))
         .unwrap();
+    // With a lead, only feed runs its source, not the host's check of its loop.
+    let mut lead: crate::ledger::AgentRecord = serde_json::from_value(json!({
+        "name": "lead-alpha", "pane_id": "w1:p1", "session_id": null, "repo": repo,
+        "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+        "created": "2026-12-17T00:00:00Z", "herd": "alpha",
+    }))
+    .unwrap();
+    lead.role = Some(crate::ledger::Role::Lead);
+    let mut stores = stores;
+    stores.ledger_mut().record(lead).unwrap();
     let paths = Paths::under(laptop_dir.path());
     let herdr = FakeHerdr::new(&[("w1", "lap")]);
     let (laptop, phone) = (client(&running, TOKEN), client(&running, "tok-phone"));

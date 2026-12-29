@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::authority::Authority;
 use crate::config::Share;
@@ -18,6 +19,7 @@ use crate::herdr::{Agent, AgentStatus, Herdr};
 use crate::host_loop::requests::{LastPublishers, Writer, may_not_have_landed, rate_limited_wait};
 use crate::share::{self, Left, Sharing};
 use crate::tui::watcher::{Signal, Watch};
+use crate::watch::loop_checks::Loop;
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
 /// shows a change, which is the only time herdr is asked for pane states.
@@ -169,6 +171,59 @@ pub struct Mirror<'a> {
     sharing: Option<Sharing>,
     /// How many events were sent, each landed or possibly landed.
     sent: Cell<u64>,
+    loops: Arc<Loops>,
+    loop_lines: LoopLines,
+}
+
+/// What the last check of each published herd's loop found, kept by the thread that checks them.
+pub type Loops = Mutex<BTreeMap<String, Loop>>;
+
+/// Holds back the loop lines an older authority can't keep.
+#[derive(Default)]
+struct LoopLines {
+    /// When the authority last refused one.
+    refused: Cell<Option<Instant>>,
+    /// Each herd's as last sent, for an authority that takes them but whose fold leaves them out.
+    sent: RefCell<BTreeMap<String, Vec<Value>>>,
+}
+
+impl LoopLines {
+    /// How long until an authority that refused one is tried again, as it may be updated.
+    const RETRY: Duration = Duration::from_secs(10 * 60);
+
+    /// `bodies` without the loop lines the authority of `herd`'s log refuses or was just sent.
+    fn cut(&self, herd: &str, bodies: Vec<Value>) -> Vec<Value> {
+        let (lines, mut bodies): (Vec<Value>, Vec<Value>) =
+            bodies.into_iter().partition(is_loop_line);
+        let mut sent = self.sent.borrow_mut();
+        // In step, or a log begun anew: whatever is due next is to be sent.
+        if lines.is_empty() || bodies.iter().any(|body| body["kind"] == "herd.defined") {
+            sent.remove(herd);
+        }
+        let refuses = (self.refused.get()).is_some_and(|at| at.elapsed() < LoopLines::RETRY);
+        if !refuses && sent.get(herd) != Some(&lines) {
+            bodies.extend(lines);
+        }
+        bodies
+    }
+
+    /// Whether `error`, the answer to `body`, says the authority doesn't know loop lines.
+    fn refuses(&self, body: &Value, error: &LogError) -> bool {
+        if !is_loop_line(body) || !error.forbidden() {
+            return false;
+        }
+        if self.refused.replace(Some(Instant::now())).is_none() {
+            eprintln!(
+                "loopherd: warning: the authority doesn't take `out of work` and `merged` lines \
+                 yet, so other machines' watches don't show them; update it ({error})"
+            );
+        }
+        true
+    }
+}
+
+fn is_loop_line(body: &Value) -> bool {
+    body["kind"] == herd_state::LOOP_STATE
 }
 
 /// A herd this host publishes, and its log's cursor when last read.
@@ -209,7 +264,20 @@ impl<'a> Mirror<'a> {
             mailboxes: RefCell::default(),
             sharing: None,
             sent: Cell::new(0),
+            loops: Arc::default(),
+            loop_lines: LoopLines::default(),
         }
+    }
+
+    /// Publishes the loop lines `loops` holds for each herd.
+    pub fn telling(self, loops: Arc<Loops>) -> Self {
+        Mirror { loops, ..self }
+    }
+
+    /// Sets `observed`'s loop lines to what `herd`'s last check found.
+    fn add_loop(&self, herd: &str, observed: &mut Value, folded: &Value) {
+        let loops = self.loops.lock().unwrap_or_else(PoisonError::into_inner);
+        add_loop(observed, folded, loops.get(herd));
     }
 
     /// Publishes only the herds of `sharing`, each cut to what goes up.
@@ -401,6 +469,7 @@ impl<'a> Mirror<'a> {
         let marks = self.authority.mailboxes().marks();
         let left = share::cut(&mut observed, folded, herd, share, here, &*marks)?;
         let panes = add_panes(&mut observed, folded, agents, here);
+        self.add_loop(herd, &mut observed, folded);
         Ok((observed, panes, left))
     }
 
@@ -477,7 +546,9 @@ impl<'a> Mirror<'a> {
     /// how many there were. Stops once `config.toml` no longer publishes it.
     fn append(&self, herd: &str, head: u64, bodies: Vec<Value>, pace: Pace) -> Result<usize> {
         let prefix = if head == 0 { "adopt" } else { "sync" };
+        let bodies = self.loop_lines.cut(herd, bodies);
         let count = bodies.len();
+        let lines: Vec<Value> = bodies.iter().filter(|b| is_loop_line(b)).cloned().collect();
         for (n, body) in (head + 1..).zip(bodies) {
             let id = self.writer.id(&format!("{prefix}-{n}"));
             let body = as_host(body);
@@ -496,7 +567,15 @@ impl<'a> Mirror<'a> {
                 Err(e) => may_not_have_landed(e),
             };
             self.sent.set(self.sent.get() + u64::from(landed));
-            appended.map_err(|e| anyhow!(e))?;
+            match appended {
+                // They come last, so nothing else is held back.
+                Err(e) if self.loop_lines.refuses(&body, &e) => return Ok(count - lines.len()),
+                appended => drop(appended.map_err(|e| anyhow!(e))?),
+            }
+        }
+        if !lines.is_empty() {
+            let mut sent = self.loop_lines.sent.borrow_mut();
+            sent.insert(herd.to_string(), lines);
         }
         Ok(count)
     }
@@ -528,6 +607,7 @@ impl<'a> Mirror<'a> {
         let mut observed = observer.observe(herd, &mut self.mailboxes.borrow_mut())?;
         let here = self.authority.ledger().host();
         let panes = add_panes(&mut observed, &folded, agents, here);
+        self.add_loop(herd, &mut observed, &folded);
         let changes = herd_state::diff(&folded, &observed);
         self.append(herd, head, changes, Pace::Fails)?;
         Ok((panes, head))
@@ -594,6 +674,48 @@ pub(super) fn add_panes(
         }
     }
     panes
+}
+
+/// Sets the loop lines: those `found`, else the ones the log holds. A streak
+/// the log holds stays as it is there, and so does a member's `merged`, which
+/// ends only with the member.
+fn add_loop(observed: &mut Value, folded: &Value, found: Option<&Loop>) {
+    if observed["herd"].is_null() {
+        return;
+    }
+    let was = &folded["loop"];
+    let out = match found.and_then(|found| found.out_of_work.as_ref()) {
+        None => was["out_of_work"].clone(),
+        Some(None) => Value::Null,
+        Some(Some(out)) => {
+            let newest = json!(out.newest_member);
+            let held = &was["out_of_work"];
+            match !held.is_null() && held["newest_member"] == newest {
+                true => held.clone(),
+                false => json!({"newest_member": newest, "refused": out.refused}),
+            }
+        }
+    };
+    let mut merged = serde_json::Map::new();
+    for (name, record) in observed["ledger"].as_object().into_iter().flatten() {
+        if record["retired"] == true {
+            continue;
+        }
+        let held = &was["merged"][name];
+        let found = found.and_then(|found| found.merged.get(name));
+        // One found of an earlier member of the name isn't this one's.
+        let found = found.filter(|merged| record["created"] == merged.created);
+        match found.map(|merged| json!(merged.prs)) {
+            Some(prs) if held["prs"] != prs => {
+                merged.insert(name.clone(), json!({"prs": prs}));
+            }
+            _ if !held.is_null() => {
+                merged.insert(name.clone(), held.clone());
+            }
+            _ => {}
+        }
+    }
+    observed["loop"] = json!({"out_of_work": out, "merged": merged});
 }
 
 /// What herdr shows in `pane`: `working`, `idle`, `blocked` on a dialog, or `gone`.
@@ -724,6 +846,198 @@ mod tests {
             observed["panes"] = state["panes"].clone();
             observed
         });
+    }
+
+    fn out_of_work(newest: &str, refused: usize) -> Loop {
+        Loop {
+            out_of_work: Some(Some(crate::watch::loop_checks::OutOfWork {
+                newest_member: Some(newest.into()),
+                refused,
+            })),
+            ..Loop::default()
+        }
+    }
+
+    fn merged(created: &str, prs: &[u64]) -> Loop {
+        let merged = crate::watch::loop_checks::Merged {
+            created: created.into(),
+            prs: prs.iter().copied().collect(),
+        };
+        Loop {
+            merged: [("ann".to_string(), merged)].into(),
+            ..Loop::default()
+        }
+    }
+
+    /// The loop lines passes of one mirror append to `log`, one pass after each check in `found`.
+    fn told_to(desk: &Desk, log: &dyn HerdLog, found: Vec<Loop>) -> Vec<Vec<Value>> {
+        let loops = Arc::new(Loops::default());
+        let mirror = Mirror::new(&desk.authority, log, desk.dir.path(), Writer::Authority)
+            .telling(loops.clone());
+        let told = || -> Vec<Value> {
+            // Unknown until its first event.
+            let events = log.read_after("alpha", 0).unwrap_or_default();
+            let bodies = events.into_iter().map(|event| event.body);
+            bodies.filter(is_loop_line).collect()
+        };
+        let mut before = told().len();
+        let mut each = vec![];
+        for found in found {
+            loops.lock().unwrap().insert("alpha".into(), found);
+            let pass = mirror.pass(None);
+            assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+            each.push(told().split_off(before));
+            before = told().len();
+        }
+        each
+    }
+
+    fn told(desk: &Desk, found: Vec<Loop>) -> Vec<Vec<Value>> {
+        told_to(desk, &desk.log, found)
+    }
+
+    #[test]
+    fn a_herd_out_of_work_is_told_once_a_streak_and_its_end() {
+        let desk = Desk::new();
+        let on = |newest: &str| {
+            json!({
+                "kind": "loop.state", "actor": "host", "line": "out_of_work", "on": true,
+                "newest_member": newest, "refused": 0,
+            })
+        };
+        let none = Loop {
+            out_of_work: Some(None),
+            ..Loop::default()
+        };
+        let found = vec![
+            out_of_work("t1", 0),
+            // More tasks feed refuses is the same streak, as is a check that can't tell.
+            out_of_work("t1", 3),
+            Loop::default(),
+            out_of_work("t2", 0),
+            none,
+        ];
+
+        let off =
+            json!({"kind": "loop.state", "actor": "host", "line": "out_of_work", "on": false});
+        assert_eq!(
+            told(&desk, found),
+            [vec![on("t1")], vec![], vec![], vec![on("t2")], vec![off]]
+        );
+        assert_eq!(told(&desk, vec![out_of_work("t2", 0)])[0].len(), 1);
+        // As after a restart, which has checked nothing yet.
+        desk.pass();
+        assert!(told(&desk, vec![out_of_work("t2", 0)])[0].is_empty());
+    }
+
+    #[test]
+    fn a_members_merge_is_told_once_until_a_later_one_and_not_of_an_earlier_member() {
+        let desk = Desk::new().with_member("ann");
+        let created = "2026-12-17T09:00:00Z";
+        let line = |prs: &[u64]| {
+            json!({
+                "kind": "loop.state", "actor": "host", "line": "merged", "member": "ann", "prs": prs,
+            })
+        };
+        let found = vec![
+            merged("2026-12-16T09:00:00Z", &[]),
+            merged(created, &[]),
+            merged(created, &[]),
+            Loop::default(),
+            merged(created, &[7]),
+        ];
+
+        assert_eq!(
+            told(&desk, found),
+            [vec![], vec![line(&[])], vec![], vec![], vec![line(&[7])]]
+        );
+    }
+
+    /// A log on an older authority, which refuses the loop lines or takes them and folds nothing.
+    struct Older {
+        log: InProcessLog,
+        refuses: bool,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Older {
+        fn new(refuses: bool) -> Older {
+            let fold = |state: &mut Value, event: &crate::herd_log::Event| {
+                if !is_loop_line(&event.body) {
+                    herd_state::fold(state, event);
+                }
+                state.as_object_mut().unwrap().remove("loop");
+            };
+            Older {
+                log: InProcessLog::new(fold),
+                refuses,
+                asked: Default::default(),
+            }
+        }
+    }
+
+    impl HerdLog for Older {
+        fn append(
+            &self,
+            herd: &str,
+            write_id: &str,
+            body: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            if is_loop_line(&body) {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                if self.refuses {
+                    return Err(LogError::Transport("forbidden: only its state".into()));
+                }
+            }
+            self.log.append(herd, write_id, body)
+        }
+
+        fn read_after(
+            &self,
+            herd: &str,
+            cursor: u64,
+        ) -> Result<Vec<crate::herd_log::Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    #[test]
+    fn an_authority_that_refuses_loop_lines_is_not_asked_each_pass_and_gets_all_else() {
+        let mut desk = Desk::new();
+        let older = Older::new(true);
+        let checks = || vec![out_of_work("t1", 0), out_of_work("t2", 0)];
+
+        assert!(told_to(&desk, &older, checks()).concat().is_empty());
+
+        assert_eq!(older.asked.load(Ordering::SeqCst), 1);
+        desk.authority.ledger_mut().record(member("ann")).unwrap();
+        assert!(told_to(&desk, &older, checks()).concat().is_empty());
+        let state = older.snapshot("alpha").unwrap().state;
+        assert!(state["ledger"]["ann"].is_object(), "{state}");
+    }
+
+    #[test]
+    fn an_authority_whose_fold_leaves_loop_lines_out_is_sent_each_once() {
+        let desk = Desk::new();
+        let older = Older::new(false);
+        let again = || out_of_work("t1", 0);
+
+        let sent = told_to(&desk, &older, vec![again(), again(), out_of_work("t2", 0)]);
+
+        let counts: Vec<usize> = sent.iter().map(Vec::len).collect();
+        assert_eq!(counts, [1, 0, 1]);
     }
 
     #[test]

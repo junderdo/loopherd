@@ -31,6 +31,7 @@ pub fn empty() -> Value {
         "gates": [],
         "handoffs": {},
         "panes": {},
+        "loop": {"out_of_work": null, "merged": {}},
         "hosts": {},
         "waiting": {},
         "reservations": {},
@@ -148,6 +149,7 @@ pub fn fold(state: &mut Value, event: &Event) {
             remove(&mut state["reservations"], member);
             if is_retired(state, member) {
                 remove(&mut state["waiting"], member);
+                remove(&mut state["loop"]["merged"], member);
                 mailboxes::retired(state, member);
             }
         }
@@ -156,6 +158,7 @@ pub fn fold(state: &mut Value, event: &Event) {
             for store in others.into_iter().chain(mailboxes::STORES) {
                 remove(&mut state[store], member);
             }
+            remove(&mut state["loop"]["merged"], member);
         }
         "mailbox.appended" => mailboxes::append(state, member, &body["index"], &body["entry"]),
         "marks.set" => state["marks"][member][mark_of(body)] = body["text"].clone(),
@@ -180,6 +183,7 @@ pub fn fold(state: &mut Value, event: &Event) {
         "handoff.written" => state["handoffs"][member] = json!({"written_at": body["written_at"]}),
         "handoff.set_aside" => remove(&mut state["handoffs"], member),
         "pane.state" => state["panes"][member] = body["state"].clone(),
+        LOOP_STATE => fold_loop(state, event),
         "host.state" => {
             let host = body["host"].as_str().unwrap_or_default();
             let mut link = json!({"connected": body["connected"], "since": body["since"]});
@@ -205,6 +209,29 @@ pub fn fold(state: &mut Value, event: &Event) {
         _ => {}
     }
     shepherd_mail::fold(state, event);
+}
+
+/// Folds a [`LOOP_STATE`] event, keeping its `seq` so that a watch which
+/// missed it can tell. One of a `line` this doesn't know changes nothing.
+fn fold_loop(state: &mut Value, event: &Event) {
+    let body = &event.body;
+    let member = body["member"].as_str().unwrap_or_default();
+    match body["line"].as_str().unwrap_or_default() {
+        "out_of_work" => {
+            state["loop"]["out_of_work"] = match body["on"] == true {
+                true => json!({
+                    "newest_member": body["newest_member"],
+                    "refused": body["refused"],
+                    "seq": event.seq,
+                }),
+                false => Value::Null,
+            }
+        }
+        "merged" if state["ledger"][member].is_object() && !is_retired(state, member) => {
+            state["loop"]["merged"][member] = json!({"prs": body["prs"], "seq": event.seq})
+        }
+        _ => {}
+    }
 }
 
 fn is_retired(state: &Value, member: &str) -> bool {
@@ -370,8 +397,11 @@ fn prompt_files(definition: &str) -> Vec<String> {
     files
 }
 
+/// The kind of a herd's loop lines, which its publishing machine's checks find (D514).
+pub const LOOP_STATE: &str = "loop.state";
+
 /// The kinds of event [`diff`] makes, which only a herd's publisher writes.
-const PUBLISHED_KINDS: [&str; 14] = [
+const PUBLISHED_KINDS: [&str; 15] = [
     "herd.defined",
     "herd.removed",
     "ledger.member_set",
@@ -386,6 +416,7 @@ const PUBLISHED_KINDS: [&str; 14] = [
     "handoff.written",
     "handoff.set_aside",
     "pane.state",
+    LOOP_STATE,
 ];
 
 pub fn is_published(kind: &str) -> bool {
@@ -457,6 +488,28 @@ pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
             bodies.push(json!({"kind": "ledger.member_removed", "member": member}));
         }
     }
+    // Last, so an authority that refuses the kind holds back nothing else.
+    bodies.extend(loop_changes(&folded["loop"], &observed["loop"]));
+    bodies
+}
+
+/// The loop lines that began or ended. A `merged` never ends before its member does.
+fn loop_changes(folded: &Value, observed: &Value) -> Vec<Value> {
+    let mut bodies = vec![];
+    if folded["out_of_work"] != observed["out_of_work"] {
+        bodies.push(match &observed["out_of_work"] {
+            Value::Null => json!({"kind": LOOP_STATE, "line": "out_of_work", "on": false}),
+            out => json!({
+                "kind": LOOP_STATE, "line": "out_of_work", "on": true,
+                "newest_member": out["newest_member"], "refused": out["refused"],
+            }),
+        });
+    }
+    let merged = entries(&observed["merged"])
+        .filter(|(member, merged)| folded["merged"][member.as_str()] != **merged);
+    bodies.extend(merged.map(|(member, merged)| {
+        json!({"kind": LOOP_STATE, "line": "merged", "member": member, "prs": merged["prs"]})
+    }));
     bodies
 }
 
@@ -569,6 +622,7 @@ mod tests {
             state["gates"] = json!([text]);
             state["handoffs"]["ann"] = json!({"written_at": text});
             state["panes"]["ann"] = json!(text);
+            state["loop"]["out_of_work"] = json!({"newest_member": text, "refused": 0});
             state
         };
         let mut bare = empty();
@@ -579,6 +633,63 @@ mod tests {
             bodies.iter().map(|b| b["kind"].as_str().unwrap()).collect();
 
         assert_eq!(made, PUBLISHED_KINDS.into_iter().collect());
+    }
+
+    fn merged(member: &str, prs: &[u64]) -> Value {
+        json!({"kind": LOOP_STATE, "line": "merged", "member": member, "prs": prs})
+    }
+
+    fn set(member: &str, retired: bool) -> Value {
+        let record = json!({"name": member, "retired": retired});
+        json!({"kind": "ledger.member_set", "member": member, "record": record})
+    }
+
+    #[test]
+    fn a_loop_state_folds_with_its_seq_until_it_ends_or_its_member_does() {
+        let out = json!({
+            "kind": LOOP_STATE, "line": "out_of_work", "on": true,
+            "newest_member": "2026-12-29T10:00:00Z", "refused": 2,
+        });
+        let mut told = vec![set("ann", false), set("bob", false), out];
+        told.extend([merged("ann", &[]), merged("bob", &[7])]);
+        let state = folded(told.clone());
+        assert_eq!(
+            state["loop"],
+            json!({
+                "out_of_work": {"newest_member": "2026-12-29T10:00:00Z", "refused": 2, "seq": 3},
+                "merged": {"ann": {"prs": [], "seq": 4}, "bob": {"prs": [7], "seq": 5}},
+            })
+        );
+
+        told.push(json!({"kind": LOOP_STATE, "line": "out_of_work", "on": false}));
+        told.push(set("ann", true));
+        told.push(json!({"kind": "ledger.member_removed", "member": "bob"}));
+        assert_eq!(folded(told.clone())["loop"], empty()["loop"]);
+
+        // One found before its member retired, and a line a later loopherd may add.
+        told.extend([merged("ann", &[]), merged("zed", &[])]);
+        told.push(json!({"kind": LOOP_STATE, "line": "saturated", "on": true}));
+        assert_eq!(folded(told)["loop"], empty()["loop"]);
+    }
+
+    #[test]
+    fn a_loop_line_in_a_state_from_before_the_kind_folds_and_diffs_as_in_a_new_one() {
+        let mut before = folded(vec![set("ann", false)]);
+        before.as_object_mut().unwrap().remove("loop");
+        let mut after = before.clone();
+        after["loop"] = json!({"out_of_work": null, "merged": {"ann": {"prs": []}}});
+
+        assert_eq!(diff(&before, &after), [merged("ann", &[])]);
+        let event = Event {
+            seq: 9,
+            write_id: "w-9".into(),
+            body: merged("ann", &[]),
+        };
+        fold(&mut before, &event);
+        assert_eq!(
+            before["loop"]["merged"]["ann"],
+            json!({"prs": [], "seq": 9})
+        );
     }
 
     fn reserving(member: &str, host: &str, at: &str) -> Value {

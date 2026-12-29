@@ -2462,10 +2462,22 @@ fn joined_with(
     pinned: bool,
     pair: &[&str],
 ) -> String {
+    joined_as("laptop", desktop, laptop, url, pinned, pair)
+}
+
+/// As [`joined_with`], pairing `laptop` as `device`.
+fn joined_as(
+    device: &str,
+    desktop: &Machine,
+    laptop: &Machine,
+    url: &str,
+    pinned: bool,
+    pair: &[&str],
+) -> String {
     let (said, err, code) = desktop.run(pair, "");
     assert_eq!(code, Some(0), "{err}");
     let pin = pin_in(&said);
-    let mut args = vec!["join", url, "--device", "laptop"];
+    let mut args = vec!["join", url, "--device", device];
     if pinned {
         args.extend(["--pin", &pin]);
     }
@@ -3290,6 +3302,80 @@ fn a_shepherd_replies_to_a_claimed_phone_message_from_the_host_and_a_joined_mach
         err.contains("replying to a phone message is the shepherd's"),
         "{err}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_keepers_joined_machine_prints_a_merge_untagged_and_notifies_of_a_question_from_there() {
+    let desktop = desktop_with_a_herd();
+    let prs = desktop.0.path().join("prs");
+    std::fs::write(&prs, "").unwrap();
+    let definition = format!(
+        "repo = {:?}\nworkspace = \"w\"\nkeeper = \"alice\"\n[template.card]\nparams = [\"n\"]\n\
+         name = \"lh-{{n}}\"\nprompt = \"work\"\nmerged = \"grep . '{}'\"\n",
+        desktop.0.path(),
+        prs.display()
+    );
+    std::fs::write(desktop.config().join("herds/alpha.toml"), definition).unwrap();
+    let ledger = desktop.state().join("ledger.json");
+    let mut members: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    members["lh-1"]["template"] = "card".into();
+    members["lh-1"]["params"] = serde_json::json!({"n": "1"});
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    let (served, url) = serve(&desktop);
+    let machine_of = |person: &str| {
+        let laptop = Machine::new();
+        let told = laptop.0.path().join("told");
+        let command = laptop.bin().join("tell-human");
+        std::fs::create_dir_all(laptop.bin()).unwrap();
+        fakes::executable(
+            &command,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", told.display()),
+        );
+        let pair = ["pair", "--person", person];
+        joined_as(&format!("{person}s"), &desktop, &laptop, &url, true, &pair);
+        let config = laptop.config().join("config.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+        text.push_str(&format!(
+            "\n[notify]\nenabled = true\nherdr = false\n\
+             command = \"{} {{kind}} {{herd}} {{member}} {{text}}\"\n",
+            command.display()
+        ));
+        std::fs::write(&config, text).unwrap();
+        status_once(&laptop, "working");
+        let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+        assert_eq!(code, Some(2), "{out}{err}");
+        (laptop, told)
+    };
+    let (alices, alice_told) = machine_of("alice");
+    let (bobs, bob_told) = machine_of("bob");
+    drop(served);
+
+    std::fs::write(&prs, "7\n").unwrap();
+    report(&desktop, "question", "which base?");
+    let (_served, _) = serve_on(&desktop, url.strip_prefix("https://").unwrap());
+    // One wake may hold the question alone.
+    let seen = |laptop: &Machine| {
+        let mut seen = String::new();
+        for _ in 0..3 {
+            seen += &laptop.run_loopherd(&["watch", "--timeout", "20"], "").0;
+            if seen.contains("lh-1 merged") && seen.contains("which base?") {
+                break;
+            }
+        }
+        seen
+    };
+
+    let lines = seen(&alices);
+    assert!(lines.contains("lh-1 merged\n"), "{lines}");
+    assert_eq!(
+        once_written(&alice_told, 1),
+        "question alpha lh-1 which base?\n"
+    );
+    let lines = seen(&bobs);
+    assert!(lines.contains("lh-1 merged (keeper: alice)\n"), "{lines}");
+    assert!(lines.contains("which base?"), "{lines}");
+    assert!(!bob_told.exists(), "only the keeper is notified");
 }
 
 /// `serve` takes a claim from no device, so this shows only that the hosting

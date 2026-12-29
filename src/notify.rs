@@ -164,6 +164,7 @@ fn check(table: Table) -> Result<Option<Config>> {
 }
 
 /// Something waiting on the human that a watch just read.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Waiting {
     pub herd: Option<String>,
     pub member: String,
