@@ -6,7 +6,8 @@
 //!
 //! A test hook: with `LOOPHERD_BROKER_LEASH_PID` naming a pid, the broker
 //! stops as on retirement once that process is gone, so a killed test's
-//! brokers don't serve on. Production never sets it.
+//! brokers don't serve on. A leashed broker never has gh renew a token (D512).
+//! Production never sets it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -1705,6 +1706,8 @@ pub struct Host<'a> {
     pub path: Option<String>,
     pub elsewhere: Option<&'a (dyn Elsewhere + Sync)>,
     pub reserve: Option<&'a (dyn crate::feed::Reserve + Sync)>,
+    /// Has gh renew the lead's expiring token, which its sandbox stops gh doing (D512).
+    pub gh: Option<crate::gh_renewal::Renewing>,
 }
 
 /// How a broker follows a reinstall of the loopherd on its PATH.
@@ -1740,6 +1743,9 @@ pub struct Follow<'a> {
 /// When `host.follow` finds a new loopherd installed while no request is in
 /// flight, the broker re-execs it; one that can't take over is noted in the
 /// lead's mailbox once, and the broker serves on.
+///
+/// With `host.gh`, it has gh renew the lead's token on a thread of its own,
+/// which holds up no request and no stop.
 pub fn serve<A: Authority + Clone + Send>(
     host: &Host,
     authority: &A,
@@ -1838,6 +1844,7 @@ pub fn serve<A: Authority + Clone + Send>(
         }
         let mut in_flight: HashMap<String, Lane> = HashMap::new();
         let mut unleashed_at: Option<Instant> = None;
+        let mut renewals = host.gh.clone().map(crate::gh_renewal::Renewals::new);
         loop {
             let mut answered = false;
             for (name, decided) in done.try_iter() {
@@ -1895,9 +1902,17 @@ pub fn serve<A: Authority + Clone + Send>(
                 std::thread::sleep(poll);
                 continue;
             }
-            // Only between requests, so a move never holds up a lane behind a long feed.
+            if let Some(renewals) = renewals.as_mut()
+                && !stopping
+                && let Some(why) = renewals.tick(|| crate::gh_renewal::account(paths, &herd))
+            {
+                note_unrenewed(authority.mailboxes(), lead, &why);
+            }
+            // Only between requests, so a move never holds up a lane behind a long feed. And
+            // only between renewals, as nothing would reap a gh the old image started.
             if let Some(installs) = installs.as_mut()
                 && in_flight.is_empty()
+                && !renewals.as_ref().is_some_and(|r| r.running())
                 && (answered || installs.due())
                 && let Some(failed) = installs.move_onto_newer(authority.mailboxes(), lead, &lock)
             {
@@ -1941,6 +1956,18 @@ pub fn serve<A: Authority + Clone + Send>(
             std::thread::sleep(poll);
         }
     })
+}
+
+/// Tells the shepherd, by a note in `lead`'s mailbox, that gh couldn't renew the lead's
+/// token, and `why`.
+fn note_unrenewed(mailboxes: &dyn Mailboxes, lead: &str, why: &str) {
+    let text = format!(
+        "{lead}'s broker couldn't renew {why} Until it is renewed, {lead}'s gh and git fetch may \
+         fail with HTTP 401. If it stays so, the human runs gh auth login, or gh auth login \
+         --no-expiring for a token that doesn't expire"
+    );
+    let note = crate::report::Entry::new(SystemTime::now(), Body::Note { text });
+    let _ = mailboxes.append(lead, &note);
 }
 
 /// Answers requests `names`, still in a lane past [`LEASH_GRACE`], and removes
@@ -5621,6 +5648,53 @@ mod tests {
             serving
         }
 
+        /// A broker renewing its lead's token with the gh at `program`, every [`POLL`].
+        fn serve_renewing(&self, program: PathBuf) -> JoinHandle<Result<Served>> {
+            let (paths, ledger) = (self.paths.clone(), self.ledger());
+            let serving = std::thread::spawn(move || {
+                let herdr = FakeHerdr::new(&[]);
+                let mailboxes = crate::report::local::dir(paths.state_dir());
+                let gh = crate::gh_renewal::Renewing {
+                    program,
+                    every: POLL,
+                    limit: Duration::from_secs(60),
+                };
+                serve(
+                    &Host {
+                        gh: Some(gh),
+                        ..host(&herdr)
+                    },
+                    &MemAuthority::new(ledger).with_mailboxes(&mailboxes),
+                    &paths,
+                    "lead-h",
+                    POLL,
+                    None,
+                )
+            });
+            self.wait_until_running();
+            serving
+        }
+
+        /// The notes in lead-h's mailbox.
+        fn notes(&self) -> Vec<String> {
+            let mailboxes = FileMailboxes::in_state(self.paths.state_dir());
+            let (entries, _) = mailboxes.history("lead-h").unwrap();
+            let notes = entries.into_iter().filter_map(|e| match e.body {
+                Body::Note { text } => Some(text),
+                _ => None,
+            });
+            notes.collect()
+        }
+
+        /// Waits until the stand-in gh in `dir` has run `count` times.
+        fn wait_for_gh(&self, dir: &Path, count: usize) {
+            let given_up = Instant::now() + Duration::from_secs(30);
+            while crate::gh_renewal::testing::runs(dir).len() < count {
+                assert!(Instant::now() < given_up, "gh never ran {count} times");
+                std::thread::sleep(POLL);
+            }
+        }
+
         /// Waits for a broker served inside a `thread::scope`, whose test holds a
         /// [`RetireOnDrop`] so that giving up here ends the scope too. The bound is long for a
         /// loaded machine, and only a broker that never starts waits it out.
@@ -5689,6 +5763,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_broker_keeps_renewing_its_leads_token_and_reports_a_failure_once() {
+        use crate::gh_renewal::testing::{expiring, gh, runs};
+        let w = World::new();
+        let herd = w.paths.herds_dir().join("h.toml");
+        let text = std::fs::read_to_string(&herd).unwrap();
+        std::fs::write(&herd, format!("gh_account = \"acme\"\n{text}")).unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let left = Duration::from_secs(5 * 60);
+        let failing = expiring(
+            left,
+            "Could not refresh the token of account acme: timeout.",
+        );
+
+        let serving = w.serve_renewing(gh(bin.path(), &failing));
+        w.wait_for_gh(bin.path(), 5);
+        w.retire("lead-h");
+
+        assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
+        assert!(
+            runs(bin.path())
+                .iter()
+                .all(|r| r == "auth token --user acme")
+        );
+        let notes = w.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with(
+                "lead-h's broker couldn't renew gh's token for acme, which expires: Could not \
+                 refresh the token of account acme: timeout."
+            ),
+            "{notes:?}"
+        );
+        assert!(!notes[0].contains("gho_secret"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_gh_that_hangs_holds_up_neither_requests_nor_a_retire() {
+        let w = World::new();
+        let bin = tempfile::tempdir().unwrap();
+        let hung = crate::gh_renewal::testing::gh(bin.path(), "exec sleep 60");
+
+        let serving = w.serve_renewing(hung);
+        w.wait_for_gh(bin.path(), 1);
+        let began = Instant::now();
+        let report = Op::Report {
+            kind: Kind::Question,
+            text: "which?".into(),
+        };
+        run_here(&FakeHerdr::new(&[]), &w, Some(&w.client()), &report).unwrap();
+        w.retire("lead-h");
+        serving.join().unwrap().unwrap();
+
+        assert!(began.elapsed() < Duration::from_secs(30), "waited on gh");
+        assert_eq!(crate::gh_renewal::testing::runs(bin.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_credentials_leads_token_is_left_alone() {
+        let w = World::new();
+        assert_eq!(crate::gh_renewal::account(&w.paths, "h"), Some(None));
+        let herd = w.paths.herds_dir().join("h.toml");
+        let text = std::fs::read_to_string(&herd).unwrap();
+        std::fs::write(&herd, format!("{text}merge_guard = \"credentials\"\n")).unwrap();
+
+        assert_eq!(crate::gh_renewal::account(&w.paths, "h"), None);
+    }
+
     /// The `PATH` lead-h's broker takes on from its launch record, as `loopherd broker` does.
     fn kept_path(paths: &Paths) -> Option<String> {
         let kept = sandbox::Lead::kept(paths, "lead-h").ok().flatten()?;
@@ -5723,6 +5865,7 @@ mod tests {
             path: None,
             elsewhere: None,
             reserve: None,
+            gh: None,
         }
     }
 
@@ -15163,6 +15306,7 @@ mod windows_tests {
                 path: None,
                 elsewhere: None,
                 reserve: None,
+                gh: None,
             };
             let authority = MemAuthority::new(ledger).with_mailboxes(&mailboxes);
             let served = serve(&host, &authority, &paths, "lead-h", POLL, None);

@@ -440,7 +440,8 @@ refuses.
   the human for it, and `loopherd config set
   herdr_plugin.revive_on_startup` sets it (only when the human says so).
   Off, it resumes, prompts and notes nothing. herdr shows you nothing of the hook's run, so it
-  copies each lead's line, unless that lead's watch is running, into the
+  copies each lead's line, unless that lead's watch is running inside its
+  sandbox (`loopherd docs revive`), into the
   lead's mailbox as a `note` starting `herdr's startup revive:`; your
   next watch surfaces them. herdr starts a restored pane only once a
   client attaches, so after a headless restart a lead's note can read
@@ -450,7 +451,8 @@ refuses.
   saying so on stderr, and gives up after 10 minutes and says so; run it
   again then. A live handoff runs it too, where nothing was lost: it
   tells one from a restart by the panes' shells outliving the server, and
-  then prompts no alive lead and leaves it no note. Where it can't tell
+  then prompts no alive lead and leaves it no note, unless it runs outside
+  its sandbox. Where it can't tell
   it treats it as a restart, and notes a `herdr's startup revive:
   warning:` line saying why; a lead between watches then gets the re-arm
   prompt unless its handoff is waiting.

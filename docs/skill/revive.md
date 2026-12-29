@@ -58,6 +58,36 @@ With the plugin's startup
 revive on, this follows every herdr restart without anyone running
 `revive`, so check for a `handoff` before any restart that refuses.
 
+## A lead outside its sandbox
+
+herdr resumes a Claude without its launch args, so a lead it brings back
+runs without its settings and its sandbox. Revive reads each live lead's
+command line and says so, exiting 1 and not prompting it (D511):
+
+    alive lead-h w1:p1 (running outside its sandbox: its Claude, pid 4242,
+    was started without --settings …/lead-h.json; quit its Claude, then run
+    loopherd revive --name lead-h; not prompted to re-arm its watch)
+
+- Do what it says: have the human quit that Claude, then revive the lead by
+  name, which resumes it sandboxed. Don't `tell` it to go on first. When its
+  line also says it handed off, restart it only after that revive.
+- The startup revive notes this in the lead's mailbox even while the lead's
+  own watch runs, so your next watch shows it.
+- In a herd with `[lead] sandbox = "prefer"` the lead is still prompted, and
+  the line only tells you.
+- On native Windows, which has no sandbox, the line reads `running without
+  its settings`, or says why the herd can't run a lead there.
+- `its sandbox couldn't be checked: …` means revive couldn't read its
+  Claude's command line, no live Claude is claimed for it in its pane, or
+  herdr hasn't started that pane. That alone doesn't stop the prompt: the
+  rest of the line says whether it was prompted. `loopherd doctor` checks it
+  again.
+
+A lead `blocked` at the end of a revive, such as at Claude's question
+whether to resume a large session from a summary, isn't prompted: its line
+names the pane to answer it in. Have the human answer there, then run
+`loopherd revive --name <lead>`.
+
 ## A fault on a waiting lead's watch lock
 
 A waiting handoff doesn't excuse a fault on a lead's watch lock. Its

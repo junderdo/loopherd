@@ -1843,6 +1843,40 @@ impl Drop for Leash {
 }
 
 impl World {
+    #[cfg(unix)] // PR_SET_PDEATHSIG
+    /// lead-k's broker with an unusable `leash`, or none, and [`World::noted_gh`]. It is
+    /// killed with this test's thread instead.
+    fn unleashed_broker(&self, leash: Option<&str>) -> Broker {
+        self.noted_gh();
+        let mut loopherd = self.loopherd(None, &[]);
+        match leash {
+            Some(value) => loopherd.env(LEASH_ENV, value),
+            None => loopherd.env_remove(LEASH_ENV),
+        };
+        // SAFETY: prctl is async-signal-safe.
+        unsafe {
+            loopherd.pre_exec(
+                || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                },
+            );
+        }
+        Broker::start(loopherd, &self.config(), "lead-k", "k")
+    }
+
+    #[cfg(unix)] // unleashed_broker
+    /// Puts a stand-in gh first on the brokers' PATH, and gives the file each run of it notes
+    /// its arguments in.
+    fn noted_gh(&self) -> std::path::PathBuf {
+        let noted = self.root.path().join("gh-runs");
+        executable(
+            &self.root.path().join("bin/gh"),
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", sh_path(&noted)),
+        );
+        noted
+    }
+
     fn broker_leashed_to(&self, leash: &Leash) -> Broker {
         let mut loopherd = self.loopherd(None, &[]);
         loopherd.env(LEASH_ENV, leash.pid());
@@ -2037,22 +2071,7 @@ fn a_broker_broker_restart_starts_carries_the_leash_it_was_run_with() {
 fn a_broker_with_no_usable_leash_serves_as_it_did_before() {
     let world = World::new();
     for leash in [None, Some(""), Some("not-a-pid"), Some("0")] {
-        let mut loopherd = world.loopherd(None, &[]);
-        match leash {
-            Some(value) => loopherd.env(LEASH_ENV, value),
-            None => loopherd.env_remove(LEASH_ENV),
-        };
-        // Unleashed by design, so killed with this test's thread instead.
-        // SAFETY: prctl is async-signal-safe.
-        unsafe {
-            loopherd.pre_exec(
-                || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) {
-                    -1 => Err(std::io::Error::last_os_error()),
-                    _ => Ok(()),
-                },
-            );
-        }
-        let mut broker = Broker::start(loopherd, &world.config(), "lead-k", "k");
+        let mut broker = world.unleashed_broker(leash);
 
         assert!(!broker.wait_exited(Duration::from_millis(500)), "{leash:?}");
         assert_eq!(
@@ -2061,6 +2080,35 @@ fn a_broker_with_no_usable_leash_serves_as_it_did_before() {
             "{leash:?}"
         );
     }
+}
+
+#[cfg(unix)] // World::unleashed_broker
+#[test]
+fn only_an_unleashed_broker_has_gh_renew_its_leads_token() {
+    let world = World::new();
+    let noted = world.noted_gh();
+    let unleashed = world.unleashed_broker(None);
+    let given_up = Instant::now() + STOPS_WITHIN;
+    while !fs::read_to_string(&noted).is_ok_and(|runs| runs.contains("auth token")) {
+        assert!(Instant::now() < given_up, "the broker never ran gh");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(unleashed);
+    fs::remove_file(&noted).unwrap();
+    // Three answers take it rounds past the first, which would have started gh.
+    let served_without_gh = || {
+        for _ in 0..3 {
+            let read = world.run(Some("w1:p1"), &["read", "lh-1"]);
+            assert_eq!(stdout(&read), "served\n");
+        }
+        assert!(!noted.exists(), "a test's broker ran gh");
+    };
+
+    let leashed = world.broker();
+    served_without_gh();
+    drop(leashed);
+    stdout(&world.run(None, &["broker-restart", "lead-k"]));
+    served_without_gh();
 }
 
 /// Ctrl+Break on a broker's console, as one of its console children could raise it.
