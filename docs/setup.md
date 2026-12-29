@@ -285,10 +285,11 @@ herd file setting `shepherd = "<name>"`, else `shepherd`, for a prompt that
 pings it ([D355](decisions/D355.md)). A param used in `name`,
 `branch` or `worktree`, or any param of a template with no `name`, must be a
 plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`). No param may have the name
-of a placeholder loopherd fills, such as `name` or `requested_by`: the herd
-file is refused with `param <name> is a built-in placeholder`. A `[queue]`, a `[lead]`
-table and the rest are what `init` writes; start from its output or from
-[herd-file.md](herd-file.md).
+of a placeholder loopherd fills: `name`, `herd`, `branch`, `worktree`, `pane`,
+`gh_account`, `requested_by` or `shepherd`, nor `shepherd_pane` in a template
+with `attended = true`. The herd file is refused with `param <name> is a
+built-in placeholder`. A `[queue]`, a `[lead]` table and the rest are what
+`init` writes; start from its output or from [herd-file.md](herd-file.md).
 
 An optional top-level `stalled_after = <minutes>` (default 30, at least 1)
 sets how long a member may sit idle after a paused stop before a watch

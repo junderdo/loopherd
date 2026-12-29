@@ -1026,7 +1026,8 @@ nor what a name did in another herd.
 It refuses, changing nothing and saying what to do, when:
 
 - this machine isn't paired, or is paired as an operator's device;
-- no `loopherd host` runs here, or the one running is from an older loopherd;
+- no `loopherd host` runs here, or the one running is from an older loopherd or
+  was started before this machine joined that authority;
 - another device publishes a herd of that name. Rename this one with
   `loopherd herd rename`;
 - an event is over 65,536 bytes, unless the authority is a machine's own
@@ -1051,9 +1052,10 @@ alpha = "2026-12-27T10:00:00Z"
 
 `true` in place of the time also sends what had ended before the share.
 `loopherd host` reads the table again before each event it sends and each
-request it runs, and publishes nothing while `config.toml` can't be read. A herd you take off the list by hand stays on
-the authority as it was last published: nothing updates or removes it, and
-requests sent to it get no answer.
+request it runs, and publishes nothing while `config.toml` can't be read. A
+herd you take off the list by hand stays on the authority as it was last
+published: nothing updates or removes it, and requests sent to it get no
+answer.
 
 - **Feeding a shared herd** goes on while the authority or `loopherd host` is
   down, from your shell or its lead ([D510](decisions/D510.md)). No other
@@ -1069,6 +1071,16 @@ requests sent to it get no answer.
   authority again. It is `loopherd release` that needs the authority, to free
   a name another machine was granted and never used. A private herd's feed
   needs neither and prints nothing.
+
+  With the authority or `loopherd host` down, a shared herd's feed still
+  stops, saying what to do, when this machine can't check names safely:
+  - the `loopherd host` running here is from an older loopherd, which keeps no
+    record of the names it grants. Restart it;
+  - this machine has no full record of the names granted in the herd, as until
+    `loopherd host` has first read the herd's log on the authority. Feed again
+    once it has;
+  - no `loopherd host` runs here, and the authority says another machine
+    publishes the herd now.
 - **`herd rename`** keeps the herd shared under its new name, and **`herd
   remove`** publishes the removal, then takes it off the list. Both need the
   authority, and change nothing without it. If either is interrupted, run it
@@ -1153,8 +1165,10 @@ Other machines `join` the same authority as in step 5.
   alpha: hosted on laptop, unreachable since 2026-12-21T10:00:00Z
   ```
 
-  **Update every hosting laptop together with the desktop,** then restart
-  its `loopherd host`. One from v0.3.0 or before never counts as connected,
+  **Update every hosting laptop together with the desktop, the laptops
+  first,** then restart each one's `loopherd host`. An older laptop sends a
+  long mailbox to an updated desktop again every second
+  ([D509](decisions/D509.md)). One from v0.3.0 or before never counts as connected,
   so until it is updated the updated `serve` refuses its herds' requests,
   though the laptop is on and its herds keep running:
 
@@ -1206,11 +1220,13 @@ Other machines `join` the same authority as in step 5.
 
 Joined machines reach the herd only through the host's `serve`. When the
 host sleeps, shuts down, loses its network, or `serve` stops, every
-connection to it drops. Then `reports` on a joined machine, and `join`,
-fail with the authority unreachable and the reason, such as `Connection refused` (nothing listens at that port) or
-`Connection timed out`. `herds` and `status` say the same, then show the
-followed herds as this machine last synced them, each marked `stale since
-<T>`, and exit 1:
+connection to it drops. Then `join`, and `reports` on a machine with no herds
+of its own, fail with the authority unreachable and the reason, such as
+`Connection refused` (nothing listens at that port) or `Connection timed out`.
+On a machine that has herds of its own and follows others, `reports` says the
+same, prints its own members' reports, marks them read, and exits 1. `herds`
+and `status` say it too, then show the followed herds as this machine last
+synced them, each marked `stale since <T>`, and exit 1:
 
 ```text
 loopherd status: list the authority's herds: the authority is unreachable: Connection refused (os error 111)
@@ -1218,9 +1234,11 @@ loopherd status: list the authority's herds: the authority is unreachable: Conne
 
 On a machine with no herds of its own, a `watch` fails too: one already
 waiting tries to reconnect a few times over about three seconds first. With
-herds of its own [it goes on](#your-own-herds-stay-private). `doctor`'s
-`authority` check fails with the same reason. Nothing is lost: once the host is back, each command
-picks up from where this machine last read, so a `watch` started again
+herds of its own a `watch` that names no herd
+[goes on](#your-own-herds-stay-private), and so does one that names any of
+them; `watch <followed herd>` fails as above. `doctor`'s `authority` check
+fails with the same reason. Nothing is lost: once the host is back, each
+command picks up from where this machine last read, so a `watch` started again
 wakes on what happened meanwhile. The herd's members on the host keep their
 state; they pause only if the host itself sleeps.
 

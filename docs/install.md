@@ -77,9 +77,13 @@ upgrade and says herds weren't offered new features.
 
 After an update, restart `loopherd authority serve`, `loopherd host`, any
 open `loopherd view` and the shepherd's `loopherd watch` on each machine that
-runs them, or the old binary keeps running. Update a laptop that [shares its
+runs them, or the old binary keeps running. On Windows, also run
+`loopherd broker-restart <lead>` for each running lead, whose broker keeps the
+old build until then. Update a laptop that [shares its
 herds on another machine's `serve`](authority.md#host-on-a-remote-authority)
-together with that machine, the laptop first.
+together with that machine, the laptop first. Update the machines that only
+follow herds too: an older loopherd there can print a report again or skip one
+once the authority has [cut a long mailbox](protocol.md#cut-mailboxes).
 
 ## Windows
 
