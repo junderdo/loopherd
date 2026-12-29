@@ -60,8 +60,9 @@ git over https still works. A `gh`
 token that expires (what `gh auth login` makes since gh 2.108) can't be
 renewed from inside the sandbox, as gh's own folders aren't writable
 there, so your broker has gh renew it outside, every 3 minutes (D512).
-It renews only the account your herd's `gh_account` names, or gh's active
-one when it names none. When gh and `git fetch` fail with HTTP 401, your
+It renews only one account: on a joined machine the one `[gh_accounts]`
+names for your herd, else the herd's `gh_account`, else the login its
+templates' `done` or `merged` checks name, else gh's active one. When gh and `git fetch` fail with HTTP 401, your
 broker isn't running, its renewal failed, which it notes in your mailbox
 for the shepherd, or your gh is using another account than the herd's, as
 a plain `gh` uses the active one: ask for `loopherd revive --name <you>`,

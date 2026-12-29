@@ -117,7 +117,7 @@ impl Renewals {
     /// in one that ended. Never waits on gh. Returns why the token couldn't be
     /// renewed, once until it is, and from the second failure in a row: the
     /// first may only be a machine that woke before its network did. A hung gh
-    /// is reported at once.
+    /// and a login GitHub rejected are reported at once.
     pub fn tick(&mut self, whose: impl FnOnce() -> Option<Account>) -> Option<String> {
         let Some(run) = &self.run else {
             if self.due() {
@@ -180,8 +180,20 @@ impl Renewals {
                 return None;
             }
             Token::Unknown(_) if !self.expiring => return None,
+            // Only a failure if the token goes on unrenewed, which a later run tells.
+            Token::Due => {
+                self.expiring = true;
+                self.failures += 1;
+                return None;
+            }
             // Its limit outlasts any wait for a network, so one is enough.
             Token::Hung(why) => {
+                self.failures += 1;
+                why
+            }
+            // GitHub answered, and the next run finds no login to say this of.
+            Token::Rejected(why) => {
+                self.expiring = true;
                 self.failures += 1;
                 why
             }
@@ -205,8 +217,13 @@ enum Token {
     Lasting,
     /// An expiring one that needs no renewal now.
     Fresh,
+    /// An expiring one gh should have renewed, and didn't say why not: another gh
+    /// may be renewing it.
+    Due,
     /// An expiring one gh couldn't renew, and why.
     Stale(String),
+    /// One whose renewal GitHub refused for good, as gh said. gh drops the login.
+    Rejected(String),
     /// gh was killed at its limit, which doesn't tell whether the token expires.
     Hung(String),
     /// gh gave none, and said why, which doesn't tell whether it had one that
@@ -269,9 +286,11 @@ fn token_in(output: &Output, now: SystemTime) -> Token {
         .partition(|line| line.starts_with(EXPIRES));
     let said: String = said.join("; ").chars().take(SAID_CHARS).collect();
     if !output.status.success() {
-        // Said of a refresh token GitHub refused, whose login gh then drops.
-        return match said.contains("has expired") || said.contains("rejected") {
-            true => Token::Stale(said),
+        let rejected = stderr.contains("has expired") || stderr.contains("rejected");
+        return match rejected {
+            // gh couldn't tell whether another gh had just renewed it.
+            true if stderr.contains("kept the stored credential") => Token::Stale(said),
+            true => Token::Rejected(said),
             false => Token::Unknown(said),
         };
     }
@@ -294,7 +313,7 @@ fn token_in(output: &Output, now: SystemTime) -> Token {
             "gh left it to expire at {}",
             humantime::format_rfc3339_seconds(at)
         )),
-        true => Token::Fresh,
+        true => Token::Due,
     }
 }
 
@@ -423,6 +442,36 @@ mod tests {
     }
 
     #[test]
+    fn a_login_github_rejects_is_reported_at_once_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        // As gh 2.108 says it, dropping the login, so that its next run finds none.
+        let rejected = "echo '! The refresh token of account acme on github.com was rejected, so \
+                        gh removed the stored credential.' >&2\n\
+                        echo 'the token for github.com has expired for account acme' >&2; exit 1";
+        let mut renewals = renewals(gh(dir.path(), rejected));
+
+        let report = run_once(&mut renewals, Some("acme")).unwrap();
+
+        assert!(report.contains("was rejected, so gh removed"), "{report}");
+        let none = "echo 'no oauth token found for github.com account acme' >&2; exit 1";
+        gh(dir.path(), none);
+        assert_eq!(run_once(&mut renewals, Some("acme")), None);
+        assert_eq!(run_once(&mut renewals, Some("acme")), None);
+    }
+
+    #[test]
+    fn a_gh_that_doesnt_say_a_renewal_failed_is_reported_before_the_token_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut renewals = renewals(gh(dir.path(), &expiring(5 * MINUTE, "")));
+        assert_eq!(run_once(&mut renewals, Some("acme")), None);
+
+        gh(dir.path(), &expiring(MINUTE, ""));
+        let report = run_once(&mut renewals, Some("acme")).unwrap();
+
+        assert!(report.contains("gh left it to expire at"), "{report}");
+    }
+
+    #[test]
     fn no_gh_an_older_gh_and_a_lasting_token_report_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut missing = renewals(dir.path().join("gh"));
@@ -490,7 +539,7 @@ mod tests {
 
         assert_eq!(said(0, expiry(HOUR)), Token::Fresh);
         assert_eq!(said(0, expiry(HOUR) + "! other\n"), Token::Fresh);
-        assert_eq!(said(0, expiry(5 * MINUTE)), Token::Fresh, "another gh's");
+        assert_eq!(said(0, expiry(5 * MINUTE)), Token::Due, "another gh's");
         assert!(matches!(said(0, expiry(MINUTE)), Token::Stale(_)));
         assert_eq!(
             said(0, expiry(5 * MINUTE) + "! Skipped refreshing\n"),
@@ -500,7 +549,10 @@ mod tests {
         assert_eq!(said(0, undated.clone()), Token::Fresh);
         assert_eq!(said(0, undated + "! no\n"), Token::Stale("no".into()));
         let refused = "the token for github.com has expired; please run 'gh auth login'";
-        assert_eq!(said(1, refused.into()), Token::Stale(refused.into()));
+        assert_eq!(said(1, refused.into()), Token::Rejected(refused.into()));
+        let kept =
+            format!("! The refresh token was rejected. gh kept the stored credential.\n{refused}");
+        assert!(matches!(said(1, kept), Token::Stale(_)), "another gh's");
     }
 
     #[test]
