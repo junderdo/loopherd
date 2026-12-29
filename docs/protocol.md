@@ -314,7 +314,8 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "waiting": {"<member>": {"step": "after_merge", "host": "<host>"}},
   "reservations": {"<member>": {"card": "<task>", "host": "<label>", "at": "2026-12-19T10:00:00Z"}},
   "shepherd_messages": [{"seq": 41, "from": "olive", "at": "2026-12-21T10:00:00Z", "about": null, "text": "…", "state": "replied", "host": "<label>"}],
-  "shepherd_replies": [{"seq": 45, "message": 41, "from": "shepherd", "host": "<label>", "at": "2026-12-21T10:05:00Z", "text": "…"}]
+  "shepherd_replies": [{"seq": 45, "message": 41, "from": "shepherd", "host": "<label>", "at": "2026-12-21T10:05:00Z", "text": "…"}],
+  "shepherd_size": [1, 1, 215]
 }
 ```
 
@@ -332,16 +333,18 @@ each name's latest reservation until that name's `ledger.member_set` or a
 reader's clock, either way, is no longer live, which each reader checks, as
 the fold never reads a clock (D379). It still holds its name against other
 machines (D417).
-`shepherd_messages` holds the latest 50 messages an owner
+`shepherd_messages` holds the latest messages an owner
 sent the herd's shepherd, oldest first ([Messages to the
 shepherd](#messages-to-the-shepherd)): `seq` is its event's, `state` is
 `waiting`, `read`, `replied` or `withdrawn`, and only a read or replied one
 has `host`, the machine whose watch claimed it. `shepherd_replies` holds the
-shepherd's latest 50 replies, oldest first: `message` is the `seq` of the
+shepherd's replies to them, oldest first: `message` is the `seq` of the
 message answered, `from` the shepherd's name and `host` the machine it
 replied from. A message may have `work` and a reply `seen`, left out until
 there is one ([What the shepherd does, and
-receipts](#what-the-shepherd-does-and-receipts)). `mailboxes` holds only each member's newest entries;
+receipts](#what-the-shepherd-does-and-receipts)). How many are kept, and
+`shepherd_size`, are described under [Kept messages](#kept-messages).
+`mailboxes` holds only each member's newest entries;
 `mailbox_cuts` and `mailbox_sizes` are described under [Cut
 mailboxes](#cut-mailboxes). The other per-member keys hold only members in `ledger`,
 and only those with something to hold. `hosts` and `waiting` are
@@ -371,10 +374,10 @@ described under [Host states](#host-states).
 | `wait.cleared` | `member` | `member` leaves `waiting` |
 | `reservation` | `member`; `card`; `host`, the reserving device; `at`, RFC 3339 to the second | `reservations[member]` becomes `{card, host, at}` |
 | `reservation.cleared` | `member`; `host` and `at`, the reservation's | `member` leaves `reservations` if its entry has that `host` and `at` |
-| `shepherd.message` | `from`, a person's name; `at`, RFC 3339 to the second; `about`, a herd or `null`; `text` | added to `shepherd_messages` as `waiting`, dropping the oldest past 50 |
+| `shepherd.message` | `from`, a person's name; `at`, RFC 3339 to the second; `about`, a herd or `null`; `text` | added to `shepherd_messages` as `waiting`, and the messages are [cut](#kept-messages) to their limits |
 | `shepherd.claimed` | `message`, a message's `seq`; `host`, the claiming device; `at` | that message, if `waiting`, becomes `read`, with `host`, and `claim`, the `seq` of the `shepherd_claim` it grants, read from the end of the event's write ID, `…shepherd-claimed-<seq>` |
 | `shepherd.withdrawn` | `message`; `at` | that message, if `waiting`, becomes `withdrawn` |
-| `shepherd.replied` | `message`; `from`, the shepherd's name; `host`, the replying device; `at`; `text` | that message, if `read` or `replied`, becomes `replied`, and the reply is added to `shepherd_replies`, dropping the oldest past 50 |
+| `shepherd.replied` | `message`; `from`, the shepherd's name; `host`, the replying device; `at`; `text` | that message, if `read` or `replied`, becomes `replied`, and the reply is added to `shepherd_replies`, and the messages are [cut](#kept-messages) to their limits |
 | `shepherd.working` | `message`; `at` | that message, if `read` with no `work`, gets `work`, `{"state": "working", "at": …}` |
 | `shepherd.stopped` | `message`; `at` | that message, if `read` and not `stopped`, gets `work`, `{"state": "stopped", "at": …}` |
 | `shepherd.seen` | `reply`, a reply's `seq`; `person`, a person's ID; `name`, theirs; `at` | that reply gets `{person, name, at}` at the end of its `seen`, unless it has one of that `person` or holds 20 |
@@ -555,6 +558,49 @@ whole one:
   pass, and appends all of it again each second. Update the loopherd that
   publishes a herd before the authority that folds it.
 
+### Kept messages
+
+The fold keeps a herd's newest messages to its shepherd, each with its replies
+([D516](decisions/D516.md)). They are in the state and nowhere else, so a
+snapshot holds them all, and compaction keeps those the state holds.
+
+**The limits.** After an event adds a message or a reply, or makes one larger,
+and while the state holds more than 1,000 messages or their size is over
+9,437,184 bytes (9 MiB), one of these is dropped, the first there is:
+
+1. the oldest message that isn't `waiting`, and with it every reply whose
+   `message` the state no longer holds;
+2. the oldest reply;
+3. the oldest message.
+
+The message and the reply that the event adds or is about are never dropped,
+nor is the message that reply answers. So a `shepherd.claimed`, `.working` or
+`.stopped` spares its message, and a `shepherd.seen` its reply and the message
+answered. The choice is made again for each one
+dropped.
+
+**Size.** An entry of `shepherd_messages` or `shepherd_replies` counts for its
+length in UTF-8 bytes as compact JSON, written as for [a mailbox's
+size](#cut-mailboxes), and 1 more. All its fields count, `work` and `seen` too.
+
+**`shepherd_size`** is `[messages, replies, bytes]`: how many of each the state
+holds, and their size together, so that an event measures only what it changes.
+It is `null` before the first message. When it is absent, or its counts don't
+match, the fold measures them all again at the next event about a message.
+Readers can ignore it.
+
+**An event about a message or a reply that was dropped** changes nothing, a
+`shepherd.working`, `shepherd.stopped` or `shepherd.seen` included, and what was
+dropped takes its `work` or `seen` along. A reply to a dropped message is refused, as the herd doesn't hold it.
+
+**A snapshot** is one frame. A loopherd client takes one of up to 64 MiB, and
+one from before D516 up to 16 MiB. Mailboxes may take 4 MiB of it and messages
+9 MiB. Nothing limits the ledger.
+
+**An older loopherd** cuts its own copy to the newest 50 messages and 50 replies
+at the next one it folds. An older authority keeps only those, and refuses a
+tell when it holds 50 and the oldest still waits.
+
 ### Host states
 
 `serve` keeps each host's connection to each herd and publishes it there
@@ -724,14 +770,14 @@ per message or withdrawal in the herd.
   a `shepherd.claimed` or `shepherd.replied` only from the device that
   publishes the herd, under the ID above with that device's own name, and
   refuses any other with `forbidden`. It checks a message as the runner does:
-  its length, and that the oldest of 50 isn't still waiting.
+  its length, and that fewer than 50 are `waiting`.
 - **Who sends.** On `serve`, `shepherd_tell` and `shepherd_withdraw` are taken
   only by the phone page's `POST`, from an owner's device paired as a phone.
   Any other sender, and either verb on the log socket, is `forbidden`, with
   nothing appended.
 - **A tell is refused** with `code` 2 when `about` names no herd on the
-  authority, or when the herd holds 50 messages and the oldest still waits,
-  so no unread one is dropped. A host on a remote authority refuses every
+  authority, or when 50 of the herd's messages are `waiting`,
+  so reading or withdrawing any of them makes room ([D516](decisions/D516.md)). A host on a remote authority refuses every
   tell and withdraw with `code` 2, whoever sent it.
 - **A claim is granted once,** `claimed <herd>/<seq> for <device>`, to a
   device of the person who keeps the herd, sending the shepherd name the
@@ -1172,7 +1218,7 @@ request without a paired device's token is `unauthorized` first.
   be read), its `keeper`, `{"id": …, "name": …, "mine": …}`, the person whose
   devices may claim its messages, `mine` when that is the phone's own person,
   and its `shepherd_messages` and `shepherd_replies`, as the fold keeps
-  them; an operator's leaves all four out. The page merges them into one
+  them but only the newest 50 of each and any older message still `waiting`; an operator's leaves all four out. The page merges them into one
   thread per keeper and shepherd and shows its latest 50 entries. With `?since=<version>` equal to the current version, the
   server holds the reply until a herd's log moves or 25 seconds pass.
 - **`POST /v1/phone/herds/<herd>/requests`** takes
@@ -1312,7 +1358,7 @@ future cloud authority. They cover numbering from 1 with no gaps, reading
 after a cursor, refusing a cursor ahead, applying a repeated write ID once,
 refusing a reused ID with a different body, a retry with its object keys
 reordered as a duplicate, per-herd write IDs, snapshots
-as the fold up to their cursor, following a snapshot without missing or
+as the fold up to their cursor, a snapshot of 13 MiB read whole, following a snapshot without missing or
 repeating an event, compaction (snapshots and numbering unchanged across it,
 a cursor below it refused, retries of compacted writes applied once, and
 compaction per herd, compacting past the end refused, and compacting at or

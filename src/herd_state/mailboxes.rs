@@ -239,7 +239,7 @@ fn size(entries: &[Value]) -> usize {
 }
 
 /// The bytes `entry` takes as compact JSON.
-fn length(entry: &Value) -> usize {
+pub fn length(entry: &Value) -> usize {
     struct Counted(usize);
     impl std::io::Write for Counted {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

@@ -983,6 +983,22 @@ pub mod conformance {
         assert_eq!(snapshot.state, json!(["one", "two"]));
     }
 
+    /// What a herd's mailboxes and its messages to the shepherd may take
+    /// together, 13 MiB, in bodies no larger than an authority may cap them at.
+    pub fn a_snapshot_as_large_as_a_herds_limits_allow_is_read_whole(make: Make) {
+        let log = new(make);
+        let text = "x".repeat(60_000);
+        let count = 13 * 1024 * 1024 / text.len() + 1;
+        for n in 0..count {
+            append(&*log, "alpha", &format!("w{n}"), json!([n, text]));
+        }
+        let snapshot = log.snapshot("alpha").unwrap();
+        assert_eq!(snapshot.cursor, count as u64);
+        let state = snapshot.state.as_array().unwrap();
+        assert_eq!(state.len(), count);
+        assert!((0..).zip(state).all(|(n, body)| *body == json!([n, text])));
+    }
+
     pub fn following_a_snapshot_misses_and_repeats_nothing(make: Make) {
         let log = new(make);
         append(&*log, "alpha", "w1", json!(1));
@@ -1169,6 +1185,7 @@ macro_rules! herd_log_conformance {
             a_retry_with_its_object_keys_reordered_is_a_duplicate,
             write_ids_are_per_herd,
             a_snapshot_is_the_fold_of_every_event_up_to_its_cursor,
+            a_snapshot_as_large_as_a_herds_limits_allow_is_read_whole,
             following_a_snapshot_misses_and_repeats_nothing,
             a_snapshot_taken_during_writes_matches_its_cursor,
             a_herd_never_written_is_unknown,

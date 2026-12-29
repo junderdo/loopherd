@@ -74,8 +74,8 @@ pub fn state(
                 let definition = definition_of(&state);
                 view["shepherd"] = json!(definition.as_ref().and_then(shepherd_of));
                 view["keeper"] = keeper_of(definition.as_ref(), roster, holder);
-                view["shepherd_messages"] = json!(shepherd_mail::messages(&state));
-                view["shepherd_replies"] = json!(shepherd_mail::replies(&state));
+                view["shepherd_messages"] = json!(shepherd_mail::latest_messages(&state));
+                view["shepherd_replies"] = json!(shepherd_mail::latest_replies(&state));
             }
             herds.push(view);
         }

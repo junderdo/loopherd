@@ -17,13 +17,15 @@ use rustls::{
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::client::ClientHandshake;
-use tungstenite::protocol::CloseFrame;
+use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::tls::{fingerprint_of, provider};
 use super::turned_away::{self, paused_wait_ms};
 use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, Listing, LogError, Snapshot};
 
+/// The longest frame taken, as a snapshot is one (D516): the longest message tungstenite takes by default.
+const MAX_FRAME: usize = 64 << 20;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Without it, a host that drops packets holds the connect for the OS's own limit, over two minutes on Linux.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -232,8 +234,9 @@ impl RemoteLog {
                 .map_err(transport)?,
         );
         let stream = self.tls_stream()?;
-        let (socket, _) =
-            tungstenite::client(request, stream).map_err(|e| handshake_error(e, herd, write_id))?;
+        let config = WebSocketConfig::default().max_frame_size(Some(MAX_FRAME));
+        let (socket, _) = tungstenite::client::client_with_config(request, stream, Some(config))
+            .map_err(|e| handshake_error(e, herd, write_id))?;
         Ok(socket)
     }
 }
