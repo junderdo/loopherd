@@ -14,11 +14,18 @@ use crate::serve::{Holder, Role};
 /// How many of a herd's messages, and of its replies, its fold keeps, the latest.
 pub const KEPT: usize = 50;
 const MAX_CHARS: usize = 4000;
+/// How many people's receipts a reply keeps, the first (D515).
+const SEEN_KEPT: usize = 20;
 
 pub const SENT: &str = "shepherd.message";
 pub const CLAIMED: &str = "shepherd.claimed";
 pub const WITHDRAWN: &str = "shepherd.withdrawn";
 pub const REPLIED: &str = "shepherd.replied";
+/// The shepherd's turn on a message it read, and that turn's end without a reply (D515).
+pub const WORKING: &str = "shepherd.working";
+pub const STOPPED: &str = "shepherd.stopped";
+/// That a person has seen a reply (D515).
+pub const SEEN: &str = "shepherd.seen";
 /// What the kinds above start with, which `serve` takes from no device.
 pub const KIND_PREFIX: &str = "shepherd.";
 
@@ -105,6 +112,16 @@ pub fn granted_claim(state: &Value, message: u64) -> Option<u64> {
     kept.iter().find(|m| m["seq"] == message)?["claim"].as_u64()
 }
 
+/// The messages read on `host` and neither replied to nor said to be stopped
+/// on, by `seq`, each with whether the shepherd is said to work on it.
+pub fn unanswered(state: &Value, host: Option<&str>) -> Vec<(u64, bool)> {
+    let kept = state[MESSAGES].as_array().into_iter().flatten();
+    let here = kept.filter(|m| m["state"] == "read" && m["host"].as_str() == host);
+    here.filter(|m| m["work"]["state"] != "stopped")
+        .filter_map(|m| Some((m["seq"].as_u64()?, m["work"]["state"] == "working")))
+        .collect()
+}
+
 /// The replies `state`, a herd's fold, keeps, oldest first.
 pub fn replies(state: &Value) -> Vec<Reply> {
     listed(&state[REPLIES])
@@ -140,6 +157,57 @@ pub fn checked_text(what: &str, text: &str) -> Result<String, String> {
             "refused: {what} is at most {MAX_CHARS} characters, not {long}"
         )),
     }
+}
+
+/// Folds `event`, one of [`WORKING`], [`STOPPED`] and [`SEEN`], in (D515). A
+/// message is worked on once and then stopped, for good, while it is read and
+/// not replied to: whether a later turn is about it can't be told.
+fn fold_receipt(state: &mut Value, event: &Event) {
+    let body = &event.body;
+    let at = &body["at"];
+    match body["kind"].as_str().unwrap_or_default() {
+        WORKING => {
+            settle(state, body, &["read"], |m| {
+                if m["work"].is_null() {
+                    m["work"] = json!({"state": "working", "at": at});
+                }
+            });
+        }
+        STOPPED => {
+            settle(state, body, &["read"], |m| {
+                if m["work"]["state"] != "stopped" {
+                    m["work"] = json!({"state": "stopped", "at": at});
+                }
+            });
+        }
+        SEEN => {
+            let person = body["person"].as_str().unwrap_or_default();
+            let replies = state[REPLIES].as_array_mut().into_iter().flatten();
+            let reply = { replies }.find(|r| r["seq"] == body["reply"]);
+            let Some(reply) = reply.filter(|_| !person.is_empty()) else {
+                return;
+            };
+            let seen = reply["seen"].as_array().map_or(&[][..], Vec::as_slice);
+            if seen.len() < SEEN_KEPT && seen.iter().all(|s| s["person"] != person) {
+                let mut seen = seen.to_vec();
+                seen.push(json!({"person": person, "name": body["name"], "at": at}));
+                reply["seen"] = json!(seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names of who has seen reply `seq` of `state`, a herd's fold, the first first.
+fn seen_by(state: &Value, seq: u64) -> Vec<&str> {
+    let replies = state[REPLIES].as_array().into_iter().flatten();
+    let reply = { replies }.find(|r| r["seq"] == seq);
+    let seen = reply.and_then(|r| r["seen"].as_array());
+    let names = seen
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["name"].as_str());
+    names.collect()
 }
 
 /// Folds `event` into the messages and replies `state` keeps, and into who
@@ -183,7 +251,10 @@ pub fn fold(state: &mut Value, event: &Event) {
         }
         REPLIED => {
             let answered = settle(state, body, &["read", "replied"], |m| {
-                m["state"] = json!("replied")
+                m["state"] = json!("replied");
+                if let Some(m) = m.as_object_mut() {
+                    m.remove("work");
+                }
             });
             if answered {
                 keep(
@@ -195,13 +266,13 @@ pub fn fold(state: &mut Value, event: &Event) {
                 );
             }
         }
-        _ => {}
+        _ => fold_receipt(state, event),
     }
 }
 
 /// Whether an event of `kind` written as `write_id` is from someone who may
-/// write it: the authority any, and the device that publishes the herd a claim
-/// or a reply under its runner's own ID for one. Any paired device can append
+/// write it: the authority any, and the device that publishes the herd a claim,
+/// a reply or what its shepherd does under its own ID for one. Any paired device can append
 /// an event, so another's counts for nothing.
 fn counts(state: &Value, kind: &str, write_id: &str) -> bool {
     if write_id.starts_with("authority:") {
@@ -213,7 +284,7 @@ fn counts(state: &Value, kind: &str, write_id: &str) -> bool {
     let Some((name, request)) = write_id.rsplit_once('-') else {
         return false;
     };
-    matches!(kind, CLAIMED | REPLIED)
+    matches!(kind, CLAIMED | REPLIED | WORKING | STOPPED)
         && request.parse::<u64>().is_ok()
         && name == Writer::Device(publisher.into()).id(&kind.replace('.', "-"))
 }
@@ -286,8 +357,12 @@ pub fn earlier(states: &[(String, Value)], herd: &str, message: &Message) -> Vec
             }
         }
         for r in replies(state) {
+            let seen = match seen_by(state, r.seq) {
+                names if names.is_empty() => String::new(),
+                names => format!(", seen by {}", names.join(", ")),
+            };
             let head = format!(
-                "{}, {}, replying to {of}/{}",
+                "{}, {}, replying to {of}/{}{seen}",
                 r.from,
                 minute(&r.at),
                 r.message
@@ -770,6 +845,153 @@ mod tests {
             ("laptop-shepherd-claimed-3", claimed()),
         ]);
         assert_eq!(states(&state), [State::Waiting]);
+    }
+
+    fn doing(kind: &str, at: &str) -> Value {
+        json!({"kind": kind, "message": 2, "at": at})
+    }
+
+    /// What `state`'s only message says its shepherd does.
+    fn work(state: &Value) -> Value {
+        state[MESSAGES][0]["work"].clone()
+    }
+
+    #[test]
+    fn a_read_message_says_that_its_shepherd_works_on_it_then_stopped_until_the_reply() {
+        let claim = ("desk-shepherd-claimed-3", claimed());
+        let works = ("desk-shepherd-working-2", doing(WORKING, "T1"));
+        let stops = ("desk-shepherd-stopped-2", doing(STOPPED, "T2"));
+        let again = ("authority:shepherd-working-2", doing(WORKING, "T3"));
+        let reply = ("desk-shepherd-replied-7", replied());
+        let mut told = vec![claim.clone(), works];
+        assert_eq!(
+            work(&on_a_cloud(&told)),
+            json!({"state": "working", "at": "T1"})
+        );
+        // What it does after that turn isn't known to be about the message.
+        told.extend([stops.clone(), again]);
+        let stopped = on_a_cloud(&told);
+        assert_eq!(work(&stopped), json!({"state": "stopped", "at": "T2"}));
+        let host = "laptop".to_string();
+        assert_eq!(states(&stopped), [State::Read { host }]);
+        told.push(reply);
+        assert_eq!(work(&on_a_cloud(&told)), Value::Null);
+
+        let never_began = on_a_cloud(&[claim, stops]);
+        assert_eq!(work(&never_began), json!({"state": "stopped", "at": "T2"}));
+    }
+
+    #[test]
+    fn work_on_a_message_not_being_read_or_from_another_than_the_publisher_changes_nothing() {
+        let claim = ("desk-shepherd-claimed-3", claimed());
+        let before = [
+            vec![],
+            vec![claim.clone()],
+            vec![claim, ("desk-shepherd-replied-4", replied())],
+        ];
+        for (events, ids) in before.into_iter().zip([
+            &["desk-shepherd-working-2"][..],
+            &[
+                "laptop-shepherd-working-2",
+                "desk-shepherd-stopped-2",
+                "desk-shepherd-working-x",
+            ],
+            &["desk-shepherd-working-2"],
+        ]) {
+            let unchanged = on_a_cloud(&events);
+            for id in ids {
+                let mut events = events.clone();
+                events.push((id, doing(WORKING, "T1")));
+                assert_eq!(on_a_cloud(&events), unchanged, "{id}");
+            }
+        }
+    }
+
+    fn receipt(reply: u64, person: &str, at: &str) -> Value {
+        json!({"kind": SEEN, "reply": reply, "person": person, "name": person.trim_start_matches("p-"), "at": at})
+    }
+
+    /// A cloud herd whose message 2 was answered by reply 4, after `events`.
+    fn answered(events: &[(&str, Value)]) -> Value {
+        let first = [
+            ("desk-shepherd-claimed-3", claimed()),
+            ("desk-shepherd-replied-4", replied()),
+        ];
+        on_a_cloud(&[&first, events].concat())
+    }
+
+    #[test]
+    fn a_reply_keeps_who_saw_it_once_per_person_and_when_they_first_did() {
+        let state = answered(&[
+            (
+                "authority:shepherd-seen-4-p-olive",
+                receipt(4, "p-olive", "T1"),
+            ),
+            ("authority:shepherd-seen-4-p-dan", receipt(4, "p-dan", "T2")),
+            (
+                "authority:shepherd-seen-4-again",
+                receipt(4, "p-olive", "T3"),
+            ),
+        ]);
+        assert_eq!(
+            state[REPLIES][0]["seen"],
+            json!([
+                {"person": "p-olive", "name": "olive", "at": "T1"},
+                {"person": "p-dan", "name": "dan", "at": "T2"},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_receipt_from_a_device_for_no_kept_reply_or_naming_nobody_changes_nothing() {
+        let unseen = answered(&[]);
+        for (id, body) in [
+            ("desk-shepherd-seen-4", receipt(4, "p-olive", "T1")),
+            ("laptop-shepherd-seen-4", receipt(4, "p-olive", "T1")),
+            // The message's own number, and one dropped or never there.
+            (
+                "authority:shepherd-seen-2-p-olive",
+                receipt(2, "p-olive", "T1"),
+            ),
+            (
+                "authority:shepherd-seen-9-p-olive",
+                receipt(9, "p-olive", "T1"),
+            ),
+            ("authority:shepherd-seen-4-", receipt(4, "", "T1")),
+        ] {
+            assert_eq!(answered(&[(id, body)]), unseen, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_reply_keeps_the_first_20_people_who_saw_it() {
+        let ids: Vec<String> = (1..=21)
+            .map(|n| format!("authority:shepherd-seen-{n}"))
+            .collect();
+        let receipts = ids.iter().enumerate();
+        let receipts = receipts.map(|(n, id)| (id.as_str(), receipt(4, &format!("p-{n}"), "T1")));
+        let state = answered(&receipts.collect::<Vec<_>>());
+        let seen = state[REPLIES][0]["seen"].as_array().unwrap();
+        assert_eq!(seen.len(), 20);
+        assert_eq!(seen[19]["person"], "p-19");
+    }
+
+    #[test]
+    fn an_earlier_reply_prints_who_saw_it() {
+        let state = answered(&[
+            (
+                "authority:shepherd-seen-4-p-olive",
+                receipt(4, "p-olive", "T1"),
+            ),
+            ("authority:shepherd-seen-4-p-dan", receipt(4, "p-dan", "T2")),
+        ]);
+        let mut next = message("and now?", None);
+        next.at = "2026-12-21T11:00:00Z".into();
+        let lines = earlier(&[("alpha".into(), state)], "alpha", &next);
+        assert_eq!(
+            lines[2],
+            "    shepherd, 2026-12-21 10:02 UTC, replying to alpha/2, seen by olive, dan: fed"
+        );
     }
 
     #[test]

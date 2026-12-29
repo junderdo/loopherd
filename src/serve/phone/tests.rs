@@ -892,6 +892,8 @@ fn only_an_owners_phone_messages_the_shepherd_and_every_other_sender_is_forbidde
         json!({"kind": "request", "verb": "shepherd_withdraw", "seq": 11}),
         json!({"kind": "shepherd.message", "from": "olive", "at": "2026-12-21T10:00:00Z", "text": "forged"}),
         json!({"kind": "shepherd.claimed", "message": 11, "host": "laptop"}),
+        json!({"kind": "shepherd.working", "message": 11, "at": "2026-12-21T10:00:00Z"}),
+        json!({"kind": "shepherd.seen", "reply": 11, "person": "p-1", "name": "olive", "at": "2026-12-21T10:00:00Z"}),
     ] {
         let refused = socket.append("alpha", "laptop-1", body);
         assert!(

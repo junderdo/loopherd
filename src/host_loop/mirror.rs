@@ -17,6 +17,7 @@ use crate::herd_log::{HerdLog, LogError};
 use crate::herd_state::{self, MailboxCache, Observer};
 use crate::herdr::{Agent, AgentStatus, Herdr};
 use crate::host_loop::requests::{LastPublishers, Writer, may_not_have_landed, rate_limited_wait};
+use crate::host_loop::shepherd_work::ShepherdWork;
 use crate::share::{self, Left, Sharing};
 use crate::tui::watcher::{Signal, Watch};
 use crate::watch::loop_checks::Loop;
@@ -173,6 +174,8 @@ pub struct Mirror<'a> {
     sent: Cell<u64>,
     loops: Arc<Loops>,
     loop_lines: LoopLines,
+    /// Says what the herds' shepherds do with their messages; `None` says nothing.
+    shepherds: Option<ShepherdWork<'a>>,
 }
 
 /// What the last check of each published herd's loop found, kept by the thread that checks them.
@@ -266,7 +269,37 @@ impl<'a> Mirror<'a> {
             sent: Cell::new(0),
             loops: Arc::default(),
             loop_lines: LoopLines::default(),
+            shepherds: None,
         }
+    }
+
+    /// Publishes what `shepherds` finds the herds' shepherds do.
+    pub fn with_shepherds(self, shepherds: ShepherdWork<'a>) -> Self {
+        let shepherds = Some(shepherds);
+        Mirror { shepherds, ..self }
+    }
+
+    /// Says in `herd`'s log, holding `folded`, what its shepherd does with
+    /// the messages it read here; adds its pane to `panes`.
+    fn tell_shepherd(
+        &self,
+        herd: &str,
+        folded: &Value,
+        agents: Option<&[Agent]>,
+        panes: &mut Vec<String>,
+    ) -> Result<()> {
+        let Some(shepherds) = &self.shepherds else {
+            return Ok(());
+        };
+        // Claims name the device, which for a herd's own host is its label.
+        let here = match &self.writer {
+            Writer::Device(device) => Some(device.as_str()),
+            Writer::Authority => self.authority.ledger().host(),
+        };
+        let check = || self.check(herd);
+        let pane = shepherds.tell(self.log, &self.writer, here, herd, folded, agents, &check)?;
+        panes.extend(pane);
+        Ok(())
     }
 
     /// Publishes the loop lines `loops` holds for each herd.
@@ -500,11 +533,13 @@ impl<'a> Mirror<'a> {
                  rename this one (`loopherd herd rename {herd} <name>`)"
             ));
         }
-        let (observed, panes, _) = self.observe_shared(observer, herd, share, &folded, agents)?;
+        let (observed, mut panes, _) =
+            self.observe_shared(observer, herd, share, &folded, agents)?;
         if observed["herd"].is_null() {
             return Ok(None);
         }
         let appended = self.append(herd, head, herd_state::diff(&folded, &observed), pace)?;
+        self.tell_shepherd(herd, &folded, agents, &mut panes)?;
         Ok(Some(Synced {
             panes,
             cursor: head,
@@ -606,10 +641,11 @@ impl<'a> Mirror<'a> {
         let (folded, head) = self.folded(herd)?;
         let mut observed = observer.observe(herd, &mut self.mailboxes.borrow_mut())?;
         let here = self.authority.ledger().host();
-        let panes = add_panes(&mut observed, &folded, agents, here);
+        let mut panes = add_panes(&mut observed, &folded, agents, here);
         self.add_loop(herd, &mut observed, &folded);
         let changes = herd_state::diff(&folded, &observed);
         self.append(herd, head, changes, Pace::Fails)?;
+        self.tell_shepherd(herd, &folded, agents, &mut panes)?;
         Ok((panes, head))
     }
 }

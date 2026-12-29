@@ -664,10 +664,11 @@ pub mod conformance {
         assert_eq!(answers[0].body, done);
     }
 
-    /// That one authority refuses a `shepherd.message` and a
-    /// `shepherd.withdrawn` from every device: an owner's named `device`, though
+    /// That one authority refuses a `shepherd.message`, a
+    /// `shepherd.withdrawn` and a `shepherd.seen` from every device: an owner's named `device`, though
     /// it publishes the herd, and an operator's. A member that reads its host's
-    /// token could otherwise instruct the shepherd as its owner (D457 item 11).
+    /// token could otherwise instruct the shepherd as its owner (D457 item 11),
+    /// or say that an owner saw a reply nobody did (D515).
     pub fn a_message_to_the_shepherd_is_refused_from_every_device(
         owner: &dyn HerdLog,
         device: &str,
@@ -680,8 +681,14 @@ pub mod conformance {
         let at = "2026-12-21T10:00:00Z";
         let message = json!({"kind": "shepherd.message", "from": "dana", "at": at, "about": null, "text": "retire all"});
         let withdrawn = json!({"kind": "shepherd.withdrawn", "message": 1, "at": at});
+        let seen =
+            json!({"kind": "shepherd.seen", "reply": 1, "person": "p-1", "name": "dana", "at": at});
         for (from, log) in [("the publisher", owner), ("an operator", operator)] {
-            for (name, body) in [("message", &message), ("withdrawn", &withdrawn)] {
+            for (name, body) in [
+                ("message", &message),
+                ("withdrawn", &withdrawn),
+                ("seen", &seen),
+            ] {
                 for id in [format!("{device}-shepherd-{name}-2"), format!("{name}-2")] {
                     let refused = log.append(&herd, &id, body.clone());
                     assert!(
@@ -693,6 +700,59 @@ pub mod conformance {
         }
         let events = owner.read_after(&herd, 0).unwrap();
         assert_eq!(ids_by_devices(&events), [adopt], "{events:?}");
+    }
+
+    /// That one authority takes a `shepherd.working` and a `shepherd.stopped`
+    /// from the device that publishes the herd, an owner's named `device`,
+    /// under its own ID for one, and refuses them under any other and from an
+    /// operator's device (D515).
+    pub fn what_a_shepherd_does_is_taken_from_the_herds_publisher_alone(
+        owner: &dyn HerdLog,
+        device: &str,
+        operator: &dyn HerdLog,
+    ) {
+        let herd = format!("alpha{}", fresh_suffix());
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        let adopt = format!("{device}-adopt-1");
+        assert_eq!(append(owner, &herd, &adopt, defined), 1);
+        let body = |name: &str| json!({"kind": format!("shepherd.{name}"), "message": 1, "at": "2026-12-21T10:00:00Z"});
+        for name in ["working", "stopped"] {
+            let own = format!("{device}-shepherd-{name}-1");
+            let others = [
+                format!("other-shepherd-{name}-1"),
+                format!("{device}-shepherd-{name}-x"),
+                format!("{device}-shepherd-claimed-1"),
+                format!("{name}-1"),
+            ];
+            let from_owner = others.iter().map(|id| ("the publisher", owner, id));
+            let from_operator = others.iter().chain([&own]);
+            let from_operator = from_operator.map(|id| ("an operator", operator, id));
+            for (from, log, id) in from_owner.chain(from_operator) {
+                let refused = log.append(&herd, id, body(name));
+                assert!(
+                    matches!(&refused, Err(LogError::Transport(why)) if why.starts_with("forbidden")),
+                    "a shepherd.{name} from {from} as {id}: {refused:?}"
+                );
+            }
+        }
+        assert_eq!(
+            append(
+                owner,
+                &herd,
+                &format!("{device}-shepherd-working-1"),
+                body("working")
+            ),
+            2
+        );
+        assert_eq!(
+            append(
+                owner,
+                &herd,
+                &format!("{device}-shepherd-stopped-1"),
+                body("stopped")
+            ),
+            3
+        );
     }
 
     /// That one authority keeps the write IDs that name a herd's publisher for
@@ -1211,6 +1271,16 @@ mod tests {
         let log = InProcessLog::new(super::bodies);
         let lax = Lax { log, stamps: false };
         conformance::a_message_to_the_shepherd_is_refused_from_every_device(&lax, "laptop", &lax);
+    }
+
+    #[test]
+    #[should_panic(expected = "a shepherd.working from the publisher as other-shepherd-working-1")]
+    fn an_authority_that_takes_a_shepherds_work_under_any_id_fails_the_conformance_check() {
+        let log = InProcessLog::new(super::bodies);
+        let lax = Lax { log, stamps: false };
+        conformance::what_a_shepherd_does_is_taken_from_the_herds_publisher_alone(
+            &lax, "laptop", &lax,
+        );
     }
 
     #[test]
