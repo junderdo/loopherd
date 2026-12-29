@@ -703,7 +703,11 @@ fn add_loop(observed: &mut Value, folded: &Value, found: Option<&Loop>) {
         }
         // One held of an earlier member of the name goes with it.
         let same = folded["ledger"][name]["created"] == record["created"];
-        let held = same.then(|| &was["merged"][name]).unwrap_or(&Value::Null);
+        let held = if same {
+            &was["merged"][name]
+        } else {
+            &Value::Null
+        };
         let found = found.and_then(|found| found.merged.get(name));
         // One found of an earlier member of the name isn't this one's.
         let found = found.filter(|merged| record["created"] == merged.created);
