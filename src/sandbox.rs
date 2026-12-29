@@ -2353,7 +2353,6 @@ pub fn check_running(
     let live = crate::process::live(procs, lead.process).and_then(|p| procs.cmdline(p.pid));
     // The live line judges only the launch flags: it starts with the program, not args.
     let launched = live.as_deref().unwrap_or(&lead.claude_args);
-    let (_, mode) = herd::lead_sandbox(paths, herd)?;
     refuse_on_windows(paths, name, herd)?;
     let file = settings_file(paths, name);
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
@@ -2384,23 +2383,9 @@ pub fn check_running(
         return Ok(Running::HookOnly(no_windows_sandbox().why, warnings));
     }
     if !launched_with_settings(paths, name, launched) {
-        let why = "it was started without its sandbox";
-        if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
-            return Err(credentials_refusal(
-                name,
-                &format!(
-                    "{why}, so it can read your GitHub credentials; {resume} to resume it \
-                     sandboxed"
-                ),
-            ));
-        }
-        return match mode {
-            SandboxMode::Prefer => Ok(Running::HookOnly(why.into(), warnings)),
-            SandboxMode::Require => Err(refusal(
-                name,
-                herd,
-                &format!("{why}; {resume} to resume it sandboxed"),
-            )),
+        return match unsandboxed_refusal(paths, name, herd)? {
+            Some(refusal) => Err(refusal),
+            None => Ok(Running::HookOnly(WITHOUT_SANDBOX.into(), warnings)),
         };
     }
     if let Some(why) = sockets_unblocked
@@ -2461,6 +2446,92 @@ pub fn check_running(
         ));
     }
     Ok(Running::Sandboxed(warnings))
+}
+
+const WITHOUT_SANDBOX: &str = "it was started without its sandbox";
+
+/// Why lead `name` of `herd`, running without its sandbox, mustn't go on;
+/// `None` where its herd lets it run so.
+fn unsandboxed_refusal(paths: &Paths, name: &str, herd: &str) -> Result<Option<anyhow::Error>> {
+    let (_, mode) = herd::lead_sandbox(paths, herd)?;
+    let resume =
+        format!("quit its Claude and run loopherd revive --name {name} to resume it sandboxed");
+    if herd::merge_guard(paths, herd)? == Some(MergeGuard::Credentials) {
+        return Ok(Some(credentials_refusal(
+            name,
+            &format!("{WITHOUT_SANDBOX}, so it can read your GitHub credentials; {resume}"),
+        )));
+    }
+    Ok(match mode {
+        SandboxMode::Prefer => None,
+        SandboxMode::Require => Some(refusal(name, herd, &format!("{WITHOUT_SANDBOX}; {resume}"))),
+    })
+}
+
+/// How a live lead's Claude was launched, by its own command line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LiveLaunch {
+    WithSettings,
+    /// Without its settings file, or in a herd that can't run a lead here.
+    Unsandboxed {
+        /// What is wrong, and the fix.
+        why: String,
+        /// Whether [`check_running`] refuses the lead for it.
+        refused: bool,
+    },
+    /// Why its command line can't be judged.
+    Unread(String),
+}
+
+/// Judges `lead`'s live claimed Claude by its command line alone, never by
+/// the `claude_args` its ledger entry records, which herdr's resume drops.
+pub fn live_launch(paths: &Paths, procs: &dyn Procs, lead: &AgentRecord) -> LiveLaunch {
+    let name = lead.name.as_str();
+    let Some(process) = crate::process::live(procs, lead.process) else {
+        return LiveLaunch::Unread(match lead.process {
+            Some(ended) => format!("its claimed Claude, pid {}, has ended", ended.pid),
+            None => "no Claude process is claimed for it".into(),
+        });
+    };
+    let pid = process.pid;
+    // An exited process not yet reaped has an empty one.
+    let Some(args) = procs.cmdline(pid).filter(|args| !args.is_empty()) else {
+        return LiveLaunch::Unread(format!(
+            "can't read the command line of its Claude, pid {pid}"
+        ));
+    };
+    // The record kept where the lead can't write wins over the ledger.
+    let herd = match Lead::kept(paths, name) {
+        Ok(Some(kept)) => Some(kept.herd),
+        _ => lead.herd.clone(),
+    };
+    if paths.native_windows
+        && let Some(herd) = &herd
+        && let Err(refused) = refuse_on_windows(paths, name, herd)
+    {
+        return LiveLaunch::Unsandboxed {
+            why: format!("{refused:#}"),
+            refused: true,
+        };
+    }
+    if launched_with_settings(paths, name, &args) {
+        return LiveLaunch::WithSettings;
+    }
+    let what = match paths.native_windows {
+        true => "running without its settings",
+        false => "running outside its sandbox",
+    };
+    // A herd whose switches can't be read lets nothing run unsandboxed.
+    let allowed = paths.native_windows
+        || herd.is_some_and(|herd| matches!(unsandboxed_refusal(paths, name, &herd), Ok(None)));
+    LiveLaunch::Unsandboxed {
+        why: format!(
+            "{what}: its Claude, pid {pid}, was started without --settings {}; quit its \
+             Claude, then run loopherd revive --name {name}",
+            settings_file(paths, name).display()
+        ),
+        refused: !allowed,
+    }
 }
 
 /// Refuses lead `name` of `herd` on native Windows when `install = true`,
