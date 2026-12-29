@@ -2623,6 +2623,8 @@ struct FollowedWake {
     wake: joined::Wake,
     /// This machine's copy of the herds' mailboxes, whose marks say what was notified of.
     mailboxes: Arc<dyn report::Mailboxes>,
+    /// Whose watch it is, to whom a notification that fails is noted.
+    shepherd: String,
     _held: Vec<lock::Lock>,
 }
 
@@ -2630,7 +2632,7 @@ impl FollowedWake {
     /// Sends the notifications due here, then marks it read.
     fn mark_read(&self, warn: &mut dyn FnMut(&str)) -> Result<()> {
         if !self.wake.waiting.is_empty() {
-            let sent = notify_followed(&self.wake.waiting, &*self.mailboxes);
+            let sent = notify_followed(&self.wake.waiting, &*self.mailboxes, &self.shepherd);
             if let Err(e) = sent {
                 warn(&format!("sent no notification: {e:#}"));
             }
@@ -2640,12 +2642,16 @@ impl FollowedWake {
 }
 
 /// Sends the notifications `config.toml` asks for of followed herds' members.
-/// One that fails is noted to this machine's shepherd, as their mailboxes are
-/// another machine's.
-fn notify_followed(waiting: &[notify::Waiting], marks: &dyn report::Mailboxes) -> Result<()> {
+/// One that fails is noted to `shepherd`, this machine's, as their mailboxes
+/// are another machine's.
+fn notify_followed(
+    waiting: &[notify::Waiting],
+    marks: &dyn report::Mailboxes,
+    shepherd: &str,
+) -> Result<()> {
     let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
     let own = EmbeddedAuthority::from_env()?;
-    let noted = (own.shepherd().name(), own.mailboxes());
+    let noted = (shepherd, own.mailboxes());
     notify_noting(waiting, &config.join("config.toml"), marks, Some(noted));
     Ok(())
 }
@@ -2824,6 +2830,7 @@ fn watch_followed(
         joined::Ended::Woke(wake) => FollowedEnd::Woke(Box::new(FollowedWake {
             wake: *wake,
             mailboxes: authority.mailboxes().shared(),
+            shepherd: name.unwrap_or_else(|| context::SHEPHERD.to_string()),
             _held: held,
         })),
         joined::Ended::TimedOut => FollowedEnd::TimedOut,

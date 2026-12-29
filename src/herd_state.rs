@@ -145,6 +145,10 @@ pub fn fold(state: &mut Value, event: &Event) {
         }
         "herd.removed" => state["herd"] = Value::Null,
         "ledger.member_set" => {
+            // Another member of the name: the last one's merge isn't its.
+            if state["ledger"][member]["created"] != body["record"]["created"] {
+                remove(&mut state["loop"]["merged"], member);
+            }
             state["ledger"][member] = body["record"].clone();
             remove(&mut state["reservations"], member);
             if is_retired(state, member) {

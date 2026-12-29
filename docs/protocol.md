@@ -350,7 +350,7 @@ described under [Host states](#host-states).
 |---|---|---|
 | `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
 | `herd.removed` | | `herd` becomes `null` |
-| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations`; a retired one's `question` leaves `mailbox_cuts`, and it leaves `loop.merged` |
+| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations`; a retired one's `question` leaves `mailbox_cuts`; one that is retired, or whose `created` differs from the record before, leaves `loop.merged` |
 | `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `mailbox_cuts`, `mailbox_sizes`, `marks`, `handoffs`, `panes`, `waiting` and `loop.merged` |
 | `mailbox.appended` | `member`; `index`, the entry's place from 0, counted from the mailbox's first entry ever; `entry`, one mailbox line | the entries of `mailboxes[member]` from `index` on are dropped, `entry` is added, and the mailboxes are [cut](#cut-mailboxes) to their limits |
 | `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |

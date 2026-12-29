@@ -506,7 +506,7 @@ its watches send no `[notify]` for that herd.
 The keeper can act from a machine that only follows the herd
 ([D514](decisions/D514.md)). Its shepherd's watch prints the herd's `out of
 work` and `merged` with no tag and sends its `[notify]` for `question` and
-`blocked`. The machine that publishes the herd runs the checks behind those
+`blocked`, in a led herd for the lead's own only. The machine that publishes the herd runs the checks behind those
 lines, so the keeper's needs neither the repo nor its logins. On every other
 machine that follows the herd, the lines end `(keeper: <name>)`, or `(on
 <device>)` when the publishing machine's own shepherd acts: the herd names no

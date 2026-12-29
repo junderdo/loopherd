@@ -2502,6 +2502,12 @@ pub fn watch(
                         && let Some(waits) = waits_on_a_human(&herd, &event.body, state)
                         && keepers.acts(&herd, keeper_in_file(state).as_deref()) == Acts::Here
                     {
+                        // Blocks read at one go are one wait.
+                        if waits.kind == notify::Kind::Blocked {
+                            waiting.retain(|w: &Waiting| {
+                                (w.kind, &w.member) != (waits.kind, &waits.member)
+                            });
+                        }
                         waiting.push(waits);
                     }
                     lines.extend(woken);
@@ -2832,10 +2838,12 @@ fn keeper_in_file(state: &Value) -> Option<String> {
 }
 
 /// What an event of `herd`'s has waiting on a human: a member's question or
-/// block, unless a human attends that member in its own pane.
+/// block, unless it has retired since or a human attends it in its own pane.
 fn waits_on_a_human(herd: &str, body: &Value, state: &Value) -> Option<Waiting> {
     let member = body["member"].as_str()?;
-    if body["kind"] != "mailbox.appended" || !state["ledger"][member]["attended"].is_null() {
+    let record = &state["ledger"][member];
+    let gone = record["retired"] == true || !record["attended"].is_null();
+    if body["kind"] != "mailbox.appended" || gone {
         return None;
     }
     let entry: Entry = serde_json::from_value(body["entry"].clone()).ok()?;
@@ -4926,6 +4934,33 @@ mod watch_tests {
         set_member(&desktop, "alpha", lead_record("lead-alpha", None));
 
         assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+    }
+
+    #[test]
+    fn blocks_a_watch_missed_are_one_notification_and_a_retired_members_none() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        for member in ["lh-1", "lh-2"] {
+            set_member(&desktop, "alpha", worker_record(member));
+        }
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        for (n, reason) in [(0, "Bash"), (1, "Edit")] {
+            let reason = Some(reason.to_string());
+            for member in ["lh-1", "lh-2"] {
+                let blocked = entry(Body::Blocked {
+                    reason: reason.clone(),
+                });
+                desktop.mailbox("alpha", member, n, blocked);
+            }
+        }
+        let mut retired = worker_record("lh-2");
+        retired["retired"] = json!(true);
+        set_member(&desktop, "alpha", retired);
+
+        let (_, waiting) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        let told: Vec<_> = waiting.iter().map(|w| (&*w.member, &*w.text)).collect();
+        assert_eq!(told, [("lh-1", "Edit")]);
     }
 
     #[test]

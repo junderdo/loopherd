@@ -189,6 +189,10 @@ fn check_loop(
     paths: &Paths,
     herd: &str,
 ) -> Result<loop_checks::Loop> {
+    // One removed here still has a log to publish, and nothing to check.
+    if !authority.herds().defines(herd)? {
+        return Ok(loop_checks::Loop::default());
+    }
     let locks = authority.watch_locks();
     let ground = loop_checks::Ground {
         paths,

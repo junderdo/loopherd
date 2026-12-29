@@ -191,18 +191,18 @@ impl LoopLines {
     /// How long until an authority that refused one is tried again, as it may be updated.
     const RETRY: Duration = Duration::from_secs(10 * 60);
 
-    /// `bodies` without the loop lines the authority of `herd`'s log refuses or was just sent.
-    fn cut(&self, herd: &str, bodies: Vec<Value>) -> Vec<Value> {
+    /// `bodies` without the loop lines the authority of `herd`'s log, begun
+    /// `anew` or not, refuses or was already sent.
+    fn cut(&self, herd: &str, anew: bool, bodies: Vec<Value>) -> Vec<Value> {
         let (lines, mut bodies): (Vec<Value>, Vec<Value>) =
             bodies.into_iter().partition(is_loop_line);
         let mut sent = self.sent.borrow_mut();
-        // In step, or a log begun anew: whatever is due next is to be sent.
-        if lines.is_empty() || bodies.iter().any(|body| body["kind"] == "herd.defined") {
-            sent.remove(herd);
-        }
+        let sent = sent.entry(herd.to_string()).or_default();
+        // One no longer due may be due again.
+        sent.retain(|line| !anew && lines.contains(line));
         let refuses = (self.refused.get()).is_some_and(|at| at.elapsed() < LoopLines::RETRY);
-        if !refuses && sent.get(herd) != Some(&lines) {
-            bodies.extend(lines);
+        if !refuses {
+            bodies.extend(lines.into_iter().filter(|line| !sent.contains(line)));
         }
         bodies
     }
@@ -546,7 +546,7 @@ impl<'a> Mirror<'a> {
     /// how many there were. Stops once `config.toml` no longer publishes it.
     fn append(&self, herd: &str, head: u64, bodies: Vec<Value>, pace: Pace) -> Result<usize> {
         let prefix = if head == 0 { "adopt" } else { "sync" };
-        let bodies = self.loop_lines.cut(herd, bodies);
+        let bodies = self.loop_lines.cut(herd, head == 0, bodies);
         let count = bodies.len();
         let lines: Vec<Value> = bodies.iter().filter(|b| is_loop_line(b)).cloned().collect();
         for (n, body) in (head + 1..).zip(bodies) {
@@ -575,7 +575,7 @@ impl<'a> Mirror<'a> {
         }
         if !lines.is_empty() {
             let mut sent = self.loop_lines.sent.borrow_mut();
-            sent.insert(herd.to_string(), lines);
+            sent.entry(herd.to_string()).or_default().extend(lines);
         }
         Ok(count)
     }
@@ -701,11 +701,15 @@ fn add_loop(observed: &mut Value, folded: &Value, found: Option<&Loop>) {
         if record["retired"] == true {
             continue;
         }
-        let held = &was["merged"][name];
+        // One held of an earlier member of the name goes with it.
+        let same = folded["ledger"][name]["created"] == record["created"];
+        let held = same.then(|| &was["merged"][name]).unwrap_or(&Value::Null);
         let found = found.and_then(|found| found.merged.get(name));
         // One found of an earlier member of the name isn't this one's.
         let found = found.filter(|merged| record["created"] == merged.created);
-        match found.map(|merged| json!(merged.prs)) {
+        // Once a later merge is closed out, only the first is found again, which was told.
+        let news = found.filter(|merged| held.is_null() || !merged.prs.is_empty());
+        match news.map(|merged| json!(merged.prs)) {
             Some(prs) if held["prs"] != prs => {
                 merged.insert(name.clone(), json!({"prs": prs}));
             }
@@ -945,12 +949,40 @@ mod tests {
             merged(created, &[]),
             Loop::default(),
             merged(created, &[7]),
+            // after_merge ran for it, and the member stays open.
+            merged(created, &[]),
+            merged(created, &[9]),
         ];
 
         assert_eq!(
             told(&desk, found),
-            [vec![], vec![line(&[])], vec![], vec![], vec![line(&[7])]]
+            [
+                vec![],
+                vec![line(&[])],
+                vec![],
+                vec![],
+                vec![line(&[7])],
+                vec![],
+                vec![line(&[9])]
+            ]
         );
+    }
+
+    #[test]
+    fn a_member_that_took_a_merged_ones_name_between_passes_has_its_own_merge_told() {
+        let mut desk = Desk::new().with_member("ann");
+        assert_eq!(
+            told(&desk, vec![merged("2026-12-17T09:00:00Z", &[])])[0].len(),
+            1
+        );
+        let created = "2026-12-18T09:00:00Z";
+        let mut again = member("ann");
+        again.created = created.into();
+        desk.authority.ledger_mut().record(again).unwrap();
+
+        let passes = told(&desk, vec![Loop::default(), merged(created, &[])]);
+
+        assert_eq!(passes.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1]);
     }
 
     /// A log on an older authority, which refuses the loop lines or takes them and folds nothing.
@@ -1030,14 +1062,19 @@ mod tests {
 
     #[test]
     fn an_authority_whose_fold_leaves_loop_lines_out_is_sent_each_once() {
-        let desk = Desk::new();
+        let desk = Desk::new().with_member("ann");
         let older = Older::new(false);
         let again = || out_of_work("t1", 0);
+        let and_merged = Loop {
+            merged: merged("2026-12-17T09:00:00Z", &[]).merged,
+            ..again()
+        };
 
-        let sent = told_to(&desk, &older, vec![again(), again(), out_of_work("t2", 0)]);
+        let checks = vec![again(), again(), and_merged, out_of_work("t2", 0)];
+        let sent = told_to(&desk, &older, checks);
 
         let counts: Vec<usize> = sent.iter().map(Vec::len).collect();
-        assert_eq!(counts, [1, 0, 1]);
+        assert_eq!(counts, [1, 0, 1, 1]);
     }
 
     #[test]
