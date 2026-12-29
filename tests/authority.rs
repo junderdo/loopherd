@@ -3492,8 +3492,10 @@ fn a_joined_leads_watch_holds_the_lock_its_machines_status_and_revive_read() {
 
     status_line(&laptop, |l| l.contains(name) && l.contains(" idle "));
     let shown = revive();
-    let running = format!("alive {name} w1:p-lead (watch running)");
-    assert!(shown.contains(&running), "{shown}");
+    // The claimed process is this test's, launched with no lead's settings, which the line says first.
+    let alive = format!("alive {name} w1:p-lead (");
+    assert!(shown.contains(&alive), "{shown}");
+    assert!(shown.contains("; watch running)"), "{shown}");
     let second = laptop
         .loopherd(&["watch", "--timeout", "1"])
         .env("HERDR_PANE_ID", "w1:p-lead")
