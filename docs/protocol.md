@@ -96,8 +96,8 @@ write IDs. Clients act on the desktop through `request` events (below).
   page](#the-phone-page)).
 - A device name is 1 to 64 ASCII letters, digits, `-`, `_` or `.`,
   starting with a letter or digit.
-- `loopherd authority join https://<host>:<port> [--pin <sha256>]`
-  connects and checks the certificate before asking for the code (D370).
+- `loopherd authority join https://<host>[:<port>] [--pin <sha256>]`, the
+  port 443 when left out (D513), connects and checks the certificate before asking for the code (D370).
   With `--pin`, 64 hex digits in either case, the leaf's fingerprint must
   match it, chained or not; a mismatch is refused without sending the code.
   Without `--pin`, the certificate must be public; any other is refused,

@@ -2087,6 +2087,126 @@ fn joining_another_url_empties_shared_naming_its_herds_and_rejoining_the_same_on
     assert_eq!(crate::config::joined_authority(&config).unwrap(), Some(url));
 }
 
+/// Joins `url`, whose address must be 127.0.0.1:443, which a test can't listen
+/// on: `running` answers there instead.
+fn joining_on_443(
+    running: &Running,
+    config_dir: &Path,
+    url: &str,
+    live: &[&str],
+    typed: &str,
+) -> (anyhow::Result<()>, String) {
+    let pin = super::hex(&running.fingerprint());
+    let serving = running.addrs()[0];
+    let reach = |url: &str| {
+        let address = Address::of_url(url)?;
+        assert_eq!(address.sockets(), ["127.0.0.1:443".parse().unwrap()]);
+        Ok(address.connecting_to(serving))
+    };
+    let mut out = Vec::new();
+    let joined = join::join_reaching(
+        &join::Join {
+            url,
+            device: Some("laptop-2"),
+            config_dir,
+            state: config_dir,
+            members: &live_in(live, Some("laptop-2")),
+            host: false,
+            pin: Some(&pin),
+        },
+        &reach,
+        &mut typed.as_bytes(),
+        &mut out,
+    );
+    (joined, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn joining_with_no_port_connects_to_443_and_keeps_the_address_with_it() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    for url in ["https://127.0.0.1", "https://127.0.0.1/"] {
+        let laptop = TempDir::new().unwrap();
+        let _ = trust(dir.path()).revoke("laptop-2");
+
+        let (joined, said) = joining_on_443(&running, laptop.path(), url, &[], &typed_code(&dir));
+
+        joined.unwrap();
+        assert!(
+            said.contains("joined https://127.0.0.1:443 as laptop-2"),
+            "{said}"
+        );
+        let read = |file: &str| std::fs::read_to_string(laptop.path().join(file)).unwrap();
+        assert_eq!(
+            read("config.toml"),
+            "authority = \"https://127.0.0.1:443\"\nhost = \"laptop-2\"\n"
+        );
+        for file in ["authority/client.json", "authority/private/token.json"] {
+            let kept: Value = serde_json::from_str(&read(file)).unwrap();
+            assert_eq!(kept["url"], "https://127.0.0.1:443", "{file}");
+        }
+    }
+}
+
+#[test]
+fn a_machine_joined_with_port_443_goes_on_as_it_was_and_joins_again_without_the_port() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    // Followed there, with a member here: joining another authority would refuse.
+    log.append("beta", "tower-adopt-1", json!({})).unwrap();
+    let laptop = TempDir::new().unwrap();
+    let with_port = "https://127.0.0.1:443";
+    let (joined, _) = joining_on_443(&running, laptop.path(), with_port, &[], &typed_code(&dir));
+    joined.unwrap();
+    define_herd(laptop.path(), "alpha");
+    let config = laptop.path().join("config.toml");
+    let before = "authority = \"https://127.0.0.1:443\"\nhost = \"laptop-2\"\n\n\
+                  [shared]\nalpha = true\n";
+    std::fs::write(&config, before).unwrap();
+    let client_json = laptop.path().join("authority/client.json");
+    let paired = std::fs::read_to_string(&client_json).unwrap();
+    // What `herd share`, `loopherd host` and `watch` go by.
+    let goes_on = || {
+        let pairing = super::joined(laptop.path()).unwrap();
+        assert_eq!(pairing.url, with_port);
+        for authority in [
+            crate::config::joined_authority(&config).unwrap(),
+            crate::config::publishing_authority(&config).unwrap(),
+            super::paired_url(laptop.path()),
+        ] {
+            assert_eq!(authority.as_deref(), Some(with_port));
+        }
+        let sharing = crate::share::Sharing {
+            config_dir: laptop.path().to_path_buf(),
+            state: laptop.path().to_path_buf(),
+            url: pairing.url,
+            key: pairing.key,
+            device: pairing.device,
+            hosted: None,
+        };
+        assert!(sharing.now().unwrap().contains_key("alpha"));
+    };
+    goes_on();
+
+    for again in ["https://127.0.0.1", with_port] {
+        trust(dir.path()).revoke("laptop-2").unwrap();
+        let live = ["alpha", "beta"];
+        let (joined, said) =
+            joining_on_443(&running, laptop.path(), again, &live, &typed_code(&dir));
+
+        joined.unwrap();
+        assert!(!said.contains("emptied"), "{again}: {said}");
+        assert!(!said.contains("replaces"), "{again}: {said}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before, "{again}");
+        assert_eq!(std::fs::read_to_string(&client_json).unwrap(), paired);
+        goes_on();
+    }
+
+    // Written by hand with no port, it is the same authority still.
+    std::fs::write(&config, before.replace(":443", "")).unwrap();
+    goes_on();
+}
+
 #[test]
 fn a_shared_herd_clashes_with_one_of_that_name_on_another_url() {
     let dir = TempDir::new().unwrap();

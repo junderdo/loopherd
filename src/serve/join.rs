@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, ErrorKind, Write};
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -33,6 +33,16 @@ pub struct Join<'a> {
 
 /// Pairs with the authority at `join.url`: checks its certificate against `join.pin`, or without one through this machine's roots, before reading the code from `input`, then writes the token to its own file, the URL, any pin and the device name to `authority/client.json`, and the URL to `config.toml`.
 pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
+    join_reaching(join, &Address::of_url, input, out)
+}
+
+/// [`join`], reaching the authority at the address `reach` gives for its URL.
+pub(super) fn join_reaching(
+    join: &Join,
+    reach: &dyn Fn(&str) -> Result<Address>,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
     let config = join.config_dir.join("config.toml");
     let file = crate::config::read(&config)?;
     let hosted = crate::config::hosted_authority(&config)?;
@@ -96,7 +106,7 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         .ok()
         .filter(|(client, _, _)| client.url == url)
         .map(|(_, certificate, _)| certificate);
-    let pairing = Pairing::connect(Address::of_url(&url)?, pin)
+    let pairing = Pairing::connect(reach(&url)?, pin)
         .with_context(|| format!("pair with the authority at {url}"))?;
     match pairing.certificate() {
         Certificate::Public => writeln!(
@@ -128,7 +138,7 @@ pub fn join(join: &Join, input: &mut dyn BufRead, out: &mut dyn Write) -> Result
         .pair(code.trim(), device)
         .context("pair with the authority")?;
     let trusted = pin.map_or(Certificate::Public, Certificate::Pinned);
-    let log = RemoteLog::new(Address::of_url(&url)?, trusted, token.clone())?;
+    let log = RemoteLog::new(reach(&url)?, trusted, token.clone())?;
     let rejoined = earlier.as_ref() == Some(&url);
     match log.herds() {
         // The herds an earlier `--host` publishes here are listed under their own names.
@@ -287,6 +297,7 @@ impl Joined {
 /// What `client.json` keeps, which every member may read; `local.json` holds its token too.
 #[derive(serde::Deserialize)]
 pub(super) struct Client {
+    #[serde(deserialize_with = "kept_url")]
     pub url: String,
     device: String,
     /// In a `client.json`, from a `join` before the token had a file of its own (D452).
@@ -297,6 +308,7 @@ pub(super) struct Client {
 /// The token's own file, naming the pairing it belongs to.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct KeptToken {
+    #[serde(deserialize_with = "kept_url")]
     url: String,
     device: String,
     token: String,
@@ -492,7 +504,7 @@ pub fn pairing_key(config_dir: &Path) -> Result<[u8; 32]> {
 pub fn paired_url(config_dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(config_dir.join("authority").join("client.json")).ok()?;
     let client: serde_json::Value = serde_json::from_str(&text).ok()?;
-    client["url"].as_str().map(str::to_string)
+    client["url"].as_str().map(with_port)
 }
 
 /// This machine's host label: `config.toml`'s `host`, else the device it
@@ -556,19 +568,49 @@ fn hostname() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
-/// `url` as `https://<host>:<port>`: the authority's address, with no path.
+/// `url` as `https://<host>:<port>`, the one form an authority's address is
+/// kept and compared in: 443 when it names no port, and no path (D513).
 pub fn authority_url(url: &str) -> Result<String> {
-    let shape = || format!("name the authority as https://<host>:<port>, got {url:?}");
+    let shape = || {
+        format!(
+            "name the authority as https://<host> or https://<host>:<port>, got {url:?}; \
+             the port may be left out and is then 443"
+        )
+    };
     let host_port = url
         .strip_prefix("https://")
         .with_context(shape)?
         .trim_end_matches('/');
-    let (host, port) = host_port.rsplit_once(':').with_context(shape)?;
-    let bare_ipv6 = host.contains(':') && !host.starts_with('[');
-    if host.is_empty() || host.contains('/') || bare_ipv6 || port.parse::<u16>().is_err() {
-        bail!(shape());
+    // The colons of an IPv6 address are inside its brackets.
+    let host_end = host_port.rfind(']').map_or(0, |bracket| bracket + 1);
+    let (host, port) = match host_port[host_end..].split_once(':') {
+        Some((rest, port)) => (&host_port[..host_end + rest.len()], port),
+        None => (host_port, "443"),
+    };
+    let is_host = match host.strip_prefix('[') {
+        Some(ipv6) => ipv6.strip_suffix(']').is_some_and(|ipv6| {
+            let address = ipv6.split_once('%').map_or(ipv6, |(address, _)| address);
+            address.parse::<Ipv6Addr>().is_ok()
+        }),
+        None => {
+            !host.is_empty() && !host.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c))
+        }
+    };
+    let digits = port.bytes().all(|b| b.is_ascii_digit());
+    match port.parse::<u16>() {
+        Ok(port) if digits && is_host => Ok(format!("https://{host}:{port}")),
+        _ => bail!(shape()),
     }
-    Ok(format!("https://{host_port}"))
+}
+
+/// `url`, read from a file, as [`authority_url`] gives it, so that one written
+/// with no port is the same authority; one that is no such address as it is.
+pub fn with_port(url: &str) -> String {
+    authority_url(url).unwrap_or_else(|_| url.to_string())
+}
+
+fn kept_url<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    <String as serde::Deserialize>::deserialize(from).map(|url| with_port(&url))
 }
 
 #[cfg(test)]
@@ -600,18 +642,83 @@ mod tests {
     }
 
     #[test]
-    fn a_url_names_an_https_host_and_port() {
-        assert_eq!(
-            authority_url("https://desktop.lan:7443/").unwrap(),
-            "https://desktop.lan:7443"
-        );
-        assert!(authority_url("http://desktop.lan:7443").is_err());
-        assert!(authority_url("https://desktop.lan").is_err());
-        assert!(authority_url("https://desktop.lan:7443/v1").is_err());
-        assert!(authority_url("https://::1:7443").is_err());
-        assert_eq!(
-            authority_url("https://[::1]:7443").unwrap(),
-            "https://[::1]:7443"
-        );
+    fn a_url_names_an_https_host_and_a_port_that_is_443_when_left_out() {
+        for (given, url) in [
+            ("https://desktop.lan:7443/", "https://desktop.lan:7443"),
+            ("https://[::1]:7443", "https://[::1]:7443"),
+            ("https://[fe80::1%2]:7443", "https://[fe80::1%2]:7443"),
+            ("https://cloud.example", "https://cloud.example:443"),
+            ("https://cloud.example/", "https://cloud.example:443"),
+            ("https://cloud.example:443", "https://cloud.example:443"),
+            ("https://192.0.2.7", "https://192.0.2.7:443"),
+            ("https://192.0.2.7/", "https://192.0.2.7:443"),
+            ("https://[2001:db8::1]", "https://[2001:db8::1]:443"),
+            ("https://[2001:db8::1]/", "https://[2001:db8::1]:443"),
+        ] {
+            assert_eq!(authority_url(given).unwrap(), url, "{given}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_a_path_no_host_a_bare_ipv6_address_or_a_bad_port_is_refused() {
+        for given in [
+            "http://cloud.example",
+            "http://desktop.lan:7443",
+            "cloud.example",
+            "https://desktop.lan:7443/v1",
+            "https://cloud.example/v1",
+            "https://cloud.example?a=b",
+            "https://cloud.example#a",
+            "https://me@cloud.example",
+            "https://",
+            "https:///",
+            "https://:443",
+            "https://[]",
+            "https://[]:443",
+            "https://[::1",
+            "https://[::1]x",
+            "https://[cloud.example]",
+            "https://::1",
+            "https://::1:7443",
+            "https://2001:db8::1",
+            "https://cloud.example:",
+            "https://cloud.example:port",
+            "https://cloud.example:+443",
+            "https://cloud.example:65536",
+            "https://[::1]:",
+        ] {
+            let refusal = authority_url(given).unwrap_err().to_string();
+            assert!(
+                refusal.contains("the port may be left out and is then 443"),
+                "{given}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pairing_kept_with_no_port_is_the_one_kept_with_443() {
+        let pairings = ["https://127.0.0.1:443", "https://127.0.0.1"].map(|url| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(token_dir(dir.path())).unwrap();
+            let client = json!({"url": url, "device": "laptop"}).to_string();
+            std::fs::write(dir.path().join("authority/client.json"), client).unwrap();
+            // The token's own file names the other form.
+            let token = json!({"url": "https://127.0.0.1", "device": "laptop", "token": "t"});
+            std::fs::write(token_file(dir.path()), token.to_string()).unwrap();
+            assert_eq!(
+                paired_url(dir.path()).as_deref(),
+                Some("https://127.0.0.1:443")
+            );
+            joined(dir.path()).unwrap()
+        });
+        for pairing in &pairings {
+            assert_eq!(pairing.url, "https://127.0.0.1:443");
+            // Names what this machine has kept of the authority since before a port could be left out.
+            assert_eq!(
+                pairing.key,
+                <[u8; 32]>::from(Sha256::digest("https://127.0.0.1:443"))
+            );
+        }
+        assert!(pairings[0].is(&pairings[1]));
     }
 }

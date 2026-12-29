@@ -811,13 +811,15 @@ enum AuthorityAction {
         /// that name yet; defaults to the owner person.
         #[arg(long)]
         person: Option<String>,
-        /// Where a phone reaches `serve`, as https://<host>:<port>; defaults to
-        /// the first `[authority] listen` address that isn't loopback, a
-        /// 0.0.0.0 one named by this machine's LAN address.
+        /// Where a phone reaches `serve`, as https://<host>:<port>, the port
+        /// 443 when left out; defaults to the first `[authority] listen`
+        /// address that isn't loopback, a 0.0.0.0 one named by this machine's
+        /// LAN address.
         #[arg(long)]
         url: Option<String>,
     },
-    /// Pair this machine with the authority at <url> (https://<host>:<port>):
+    /// Pair this machine with the authority at <url> (https://<host>:<port>,
+    /// where the port may be left out and is then 443):
     /// check its certificate, ask for the code `pair` printed there, keep the
     /// token in the config dir's authority/private/token.json and set
     /// `authority = "<url>"` in config.toml. Without --pin the certificate

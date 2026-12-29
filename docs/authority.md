@@ -134,7 +134,9 @@ name already in use picks that person. See
 On the machine that joins, run the command `pair` printed. It names the
 host's address, its LAN IP or a name this machine can resolve with the
 port, and the host's certificate fingerprint as `--pin`
-([D370](decisions/D370.md)):
+([D370](decisions/D370.md)). An address with no port, such as
+`https://cloud.example`, means port 443, and loopherd shows and keeps it as
+`https://cloud.example:443` ([D513](decisions/D513.md)):
 
 ```bash
 loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
@@ -1043,7 +1045,7 @@ and running the command again waits for it.
 it:
 
 ```toml
-authority = "https://cloud.example"
+authority = "https://cloud.example:443"
 
 [shared]
 alpha = "2026-12-27T10:00:00Z"
