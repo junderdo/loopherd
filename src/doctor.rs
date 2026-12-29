@@ -191,12 +191,15 @@ pub fn checks(
                 },
                 &BrokersOwn::of(install),
             ));
-            checks.extend(expiring_token_checks(
-                setup,
-                herd,
-                retire_from.as_deref(),
-                tokens,
-            ));
+            // A lead there has no sandbox, so its own gh renews.
+            if !install.native_windows {
+                checks.extend(expiring_token_checks(
+                    setup,
+                    herd,
+                    retire_from.as_deref(),
+                    tokens,
+                ));
+            }
         }
         Err(e) if herd.is_some() => bail!("can't find herd files: {e:#}"),
         Err(e) => checks.push(Check {
@@ -8047,6 +8050,26 @@ mod tests {
             ]
         );
         assert_eq!(warned(Some("h")), [warning("lead-h", "acme")]);
+    }
+
+    #[test]
+    fn an_expiring_gh_token_is_warned_of_except_on_native_windows() {
+        let mut m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file("h", &format!("repo = {repo:?}\n[lead]\nprompt = \"go\"\n"));
+        let mut lead = member("lead-h", "h", "w1:p1", None);
+        lead.role = Some(crate::ledger::Role::Lead);
+        m.ledger(&[lead]);
+
+        for (native_windows, warned) in [(false, true), (true, false)] {
+            m.install.native_windows = native_windows;
+            let tokens = Expiring(&[None]);
+            let (procs, logins) = (&m.procs, &m.logins);
+            let checks = checks(&m.install, &m.setup, None, &herdr(), procs, logins, &tokens);
+
+            let found = checks.unwrap().iter().any(|c| c.name == "gh token lead-h");
+            assert_eq!(found, warned, "native Windows: {native_windows}");
+        }
     }
 
     #[test]

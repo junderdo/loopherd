@@ -4570,7 +4570,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         path,
         elsewhere: elsewhere.as_deref(),
         reserve: reserver.as_deref(),
-        gh: Some(gh_renewal::Renewing::default()),
+        gh: gh_renewal::renewing(broker::leash()),
     };
     let served = broker::serve(
         &host,

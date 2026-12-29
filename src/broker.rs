@@ -6,7 +6,8 @@
 //!
 //! A test hook: with `LOOPHERD_BROKER_LEASH_PID` naming a pid, the broker
 //! stops as on retirement once that process is gone, so a killed test's
-//! brokers don't serve on. Production never sets it.
+//! brokers don't serve on. A leashed broker never has gh renew a token (D512).
+//! Production never sets it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;

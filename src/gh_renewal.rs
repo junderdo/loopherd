@@ -56,6 +56,14 @@ impl Default for Renewing {
     }
 }
 
+/// How a broker with `leash` renews its lead's token. `None` for a leashed one,
+/// which a test or a trial run started: its temp state folder is where gh keeps
+/// the lock of a renewal, so its gh could spend the human's refresh token
+/// beside another gh, which can log the human out.
+pub fn renewing(leash: Option<u32>) -> Option<Renewing> {
+    leash.is_none().then(Renewing::default)
+}
+
 /// Whose token a broker renews: a login, or gh's active account.
 pub type Account = Option<String>;
 
@@ -82,6 +90,8 @@ pub struct Renewals {
     account: Account,
     /// Whether `account`'s token was last seen to be one that expires.
     expiring: bool,
+    /// How many runs in a row failed.
+    failures: u32,
     /// Whether the failure under way was reported.
     reported: bool,
 }
@@ -94,6 +104,7 @@ impl Renewals {
             run: None,
             account: None,
             expiring: false,
+            failures: 0,
             reported: false,
         }
     }
@@ -104,7 +115,9 @@ impl Renewals {
 
     /// Begins a run when one is due, for the account `whose` gives, and takes
     /// in one that ended. Never waits on gh. Returns why the token couldn't be
-    /// renewed, once until it is.
+    /// renewed, once until it is, and from the second failure in a row: the
+    /// first may only be a machine that woke before its network did. A hung gh
+    /// is reported at once.
     pub fn tick(&mut self, whose: impl FnOnce() -> Option<Account>) -> Option<String> {
         let Some(run) = &self.run else {
             if self.due() {
@@ -124,8 +137,9 @@ impl Renewals {
             Some(login) => format!("gh's token for {login}"),
             None => "the token of gh's active account".into(),
         };
+        let expires = if self.expiring { ", which expires" } else { "" };
         let why = why.trim_end_matches('.');
-        Some(format!("{whose}, which expires: {why}."))
+        Some(format!("{whose}{expires}: {why}."))
     }
 
     fn due(&self) -> bool {
@@ -141,7 +155,7 @@ impl Renewals {
             return;
         };
         if account != self.account {
-            (self.expiring, self.reported) = (false, false);
+            (self.expiring, self.failures, self.reported) = (false, 0, false);
             self.account = account.clone();
         }
         let (done, run) = channel();
@@ -162,14 +176,23 @@ impl Renewals {
             Token::Unasked => return None,
             Token::Lasting | Token::Fresh => {
                 self.expiring = matches!(token, Token::Fresh);
-                self.reported = false;
+                (self.failures, self.reported) = (0, false);
                 return None;
             }
             Token::Unknown(_) if !self.expiring => return None,
-            Token::Unknown(why) | Token::Stale(why) => why,
+            // Its limit outlasts any wait for a network, so one is enough.
+            Token::Hung(why) => {
+                self.failures += 1;
+                why
+            }
+            Token::Stale(why) => {
+                self.expiring = true;
+                why
+            }
+            Token::Unknown(why) => why,
         };
-        self.expiring = true;
-        (!std::mem::replace(&mut self.reported, true)).then_some(why)
+        self.failures += 1;
+        (self.failures > 1 && !std::mem::replace(&mut self.reported, true)).then_some(why)
     }
 }
 
@@ -184,6 +207,8 @@ enum Token {
     Fresh,
     /// An expiring one gh couldn't renew, and why.
     Stale(String),
+    /// gh was killed at its limit, which doesn't tell whether the token expires.
+    Hung(String),
     /// gh gave none, and said why, which doesn't tell whether it had one that
     /// expires: it is older than `--user`, say, or not logged in.
     Unknown(String),
@@ -192,7 +217,7 @@ enum Token {
 fn renew(how: &Renewing, account: Option<&str>) -> Token {
     match ask(&how.program, account, &[], how.limit) {
         Ok(Some(output)) => token_in(&output, SystemTime::now()),
-        Ok(None) => Token::Stale(format!(
+        Ok(None) => Token::Hung(format!(
             "gh auth token didn't finish within {}",
             humantime::format_duration(how.limit)
         )),
@@ -264,7 +289,7 @@ fn token_in(output: &Output, now: SystemTime) -> Token {
     match said.is_empty() {
         _ if left > LEEWAY => Token::Fresh,
         false => Token::Stale(said),
-        // gh from before 2.104 doesn't say that a renewal failed.
+        // gh from before 2.107 doesn't say that asking GitHub failed.
         true if left <= LOCK_LEEWAY => Token::Stale(format!(
             "gh left it to expire at {}",
             humantime::format_rfc3339_seconds(at)
@@ -362,6 +387,7 @@ mod tests {
         let failing = expiring(5 * MINUTE, COULDNT);
         let mut renewals = renewals(gh(dir.path(), &failing));
 
+        assert_eq!(run_once(&mut renewals, Some("acme")), None, "one may pass");
         let report = run_once(&mut renewals, Some("acme"));
 
         assert_eq!(
@@ -375,6 +401,7 @@ mod tests {
         gh(dir.path(), &expiring(8 * HOUR, ""));
         assert_eq!(run_once(&mut renewals, Some("acme")), None);
         gh(dir.path(), &failing);
+        assert_eq!(run_once(&mut renewals, Some("acme")), None);
         assert_eq!(run_once(&mut renewals, Some("acme")), report);
     }
 
@@ -388,6 +415,7 @@ mod tests {
         gh(dir.path(), &expiring(8 * HOUR, ""));
         assert_eq!(run_once(&mut renewals, Some("acme")), None);
         gh(dir.path(), none);
+        assert_eq!(run_once(&mut renewals, Some("acme")), None);
         let report = run_once(&mut renewals, Some("acme")).unwrap();
 
         assert!(report.ends_with("no oauth token found for github.com account acme."));
@@ -423,11 +451,14 @@ mod tests {
 
         assert_eq!(
             report.as_deref(),
-            Some(
-                "the token of gh's active account, which expires: gh auth token didn't finish \
-                 within 100ms."
-            )
+            Some("the token of gh's active account: gh auth token didn't finish within 100ms.")
         );
+    }
+
+    #[test]
+    fn a_leashed_broker_renews_nothing() {
+        assert!(renewing(None).is_some());
+        assert!(renewing(Some(1)).is_none());
     }
 
     #[test]

@@ -131,7 +131,9 @@ research note, a decision record or a prototype) on a `docs/` branch.
    - Wayfinding cards also comment a three-line summary of the outcome.
    - Last, run `loopherd report --kind done "<summary>"`, with the PR link in
      the summary. This is the one loopherd command a member runs against the
-     real state dir; every other manual run uses a temp `XDG_STATE_HOME`.
+     real state dir; every other manual run uses a temp `XDG_STATE_HOME`,
+     and sets `LOOPHERD_BROKER_LEASH_PID=$$` when it can start a broker, which
+     otherwise runs gh on your real login (D512).
 5. **Stop cleanly** when you hit a question only the human can answer:
    - Run `scripts/trello label LH-<n> +need-human -ready-for-agent`.
    - Comment the specific question and the options you see.
