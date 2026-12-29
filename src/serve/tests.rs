@@ -3214,6 +3214,8 @@ fn only_a_herds_publisher_writes_its_loop_lines() {
         &running,
         &paired(&running, dir.path(), Some("alice"), "tower"),
     );
+    // An owner's, so refused by these IDs and not by its role.
+    let desk = client(&running, &paired(&running, dir.path(), None, "desk-2"));
     let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
     laptop.append("alpha", "laptop-adopt-1", defined).unwrap();
     let out = json!({
@@ -3222,6 +3224,9 @@ fn only_a_herds_publisher_writes_its_loop_lines() {
 
     for id in ["tower-sync-2", "laptop-sync-2", "tower-pane-2", "w-2"] {
         assert_forbidden(tower.append("alpha", id, out.clone()));
+    }
+    for id in ["laptop-sync-2", "w-2"] {
+        assert_forbidden(desk.append("alpha", id, out.clone()));
     }
     let published = laptop.append("alpha", "laptop-sync-2", out);
     assert!(matches!(published, Ok(Appended::New(_))), "{published:?}");

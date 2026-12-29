@@ -3416,6 +3416,59 @@ fn a_keepers_joined_machine_prints_a_merge_untagged_and_notifies_of_a_question_f
     assert_eq!((said.as_str(), code), ("", Some(2)), "it is said once");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_serve_told_to_stop_kills_the_check_command_it_was_running() {
+    let desktop = desktop_with_a_herd();
+    let pid = desktop.0.path().join("pid");
+    let definition = format!(
+        "repo = {:?}\nworkspace = \"w\"\n[template.card]\nparams = [\"n\"]\n\
+         name = \"lh-{{n}}\"\nprompt = \"work\"\n\
+         merged = \"echo $$ > pid.new; mv pid.new pid; sleep 50; true\"\n",
+        desktop.0.path(),
+    );
+    std::fs::write(desktop.config().join("herds/alpha.toml"), definition).unwrap();
+    let ledger = desktop.state().join("ledger.json");
+    let mut members: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    members["lh-1"]["template"] = "card".into();
+    members["lh-1"]["params"] = serde_json::json!({"n": "1"});
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    let (mut served, _) = serve(&desktop);
+    let within = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    within("no check ran", &mut || pid.exists());
+    let check: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // SAFETY: only sends a signal, to the child started above.
+    assert_eq!(
+        unsafe { libc::kill(served.0.id() as i32, libc::SIGTERM) },
+        0
+    );
+
+    let mut code = None;
+    within("serve still runs", &mut || {
+        code = served.0.try_wait().unwrap();
+        code.is_some()
+    });
+    // SAFETY: signal 0 only asks whether the process is there.
+    let runs = unsafe { libc::kill(check, 0) } == 0;
+    if runs {
+        // SAFETY: only sends a signal, to the check's own group.
+        unsafe { libc::killpg(check, libc::SIGKILL) };
+    }
+    assert!(!runs, "the check outlived serve, which ended with {code:?}");
+    assert_eq!(code.unwrap().code(), Some(0));
+}
+
 /// `serve` takes a claim from no device, so this shows only that the hosting
 /// machine's watch and reply reach its own runner through the authority; a
 /// claim that a cloud authority takes is tested in `src/shepherd_inbox.rs`.

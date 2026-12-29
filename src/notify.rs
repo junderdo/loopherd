@@ -317,6 +317,9 @@ fn failure_mark(sender: Sender) -> &'static str {
     }
 }
 
+/// How each note [`failed`] leaves ends, telling it from any other.
+const FAILURE_NOTE_END: &str = "; further failures go unnoted until it next succeeds";
+
 /// Notes in its member's mailbox that `launch` failed with `problem`, unless
 /// its sender failed since it last succeeded.
 pub fn failed(
@@ -334,8 +337,7 @@ pub fn failed(
     if !marks.create_new("", mark)? {
         return Ok(());
     }
-    let text =
-        format!("{what} failed ({problem}); further failures go unnoted until it next succeeds");
+    let text = format!("{what} failed ({problem}){FAILURE_NOTE_END}");
     let noted = mailboxes.append(&launch.member, &Entry::new(now, Body::Note { text }));
     if noted.is_err() {
         // Unmarked, so the next failure tries the note again.
@@ -356,10 +358,9 @@ pub fn untold_failure(mailboxes: &dyn Mailboxes, name: &str) -> Result<Option<En
         return Ok(None);
     }
     let (entries, _) = mailboxes.history(name)?;
-    let last = entries.into_iter().rev();
-    let last = last
-        .into_iter()
-        .find(|e| matches!(e.body, Body::Note { .. }));
+    let mut newest_first = entries.into_iter().rev();
+    let last = newest_first
+        .find(|e| matches!(&e.body, Body::Note { text } if text.ends_with(FAILURE_NOTE_END)));
     let told = marks.read(name, FAILURE_TOLD)?;
     Ok(last.filter(|note| told.as_ref() != Some(&note.at)))
 }
@@ -3029,6 +3030,30 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn another_members_failure_tells_no_older_note_as_untold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailboxes = crate::report::FileMailboxes::at(dir.path());
+        let text = "self-restart gave up".to_string();
+        let old = Entry::new(SystemTime::UNIX_EPOCH, Body::Note { text });
+        mailboxes.append("shepherd", &old).unwrap();
+        let failing = |member: &str| {
+            let launch = Launch {
+                sender: Sender::Command,
+                member: member.into(),
+                args: vec![],
+            };
+            failed(&launch, &mailboxes, "exit 3", SystemTime::now()).unwrap();
+        };
+
+        failing("own-1");
+        assert_eq!(untold_failure(&mailboxes, "shepherd").unwrap(), None);
+        let marks = mailboxes.marks();
+        marks.remove("", failure_mark(Sender::Command)).unwrap();
+        failing("shepherd");
+        assert!(untold_failure(&mailboxes, "shepherd").unwrap().is_some());
     }
 
     #[test]

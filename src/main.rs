@@ -6543,7 +6543,7 @@ fn run_authority_serve(listen: Vec<SocketAddr>) -> Result<i32> {
     serve_log(&paths, listen, Arc::new(log))
 }
 
-/// Serves `log` on `listen` and runs its host loop, until the loop ends in an error.
+/// Serves `log` on `listen` and runs its host loop, until told to stop or the loop ends in an error.
 fn serve_log(
     paths: &Paths,
     listen: Vec<SocketAddr>,
@@ -6561,9 +6561,11 @@ fn serve_log(
     for addr in running.addrs() {
         eprintln!("serving herd logs on {addr}, certificate sha256 {certificate}");
     }
-    let never = Arc::new(AtomicBool::new(false));
+    // Caught so that the loop kills the check command it runs, which would outlive this process.
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_signal::catch(stop.clone())?;
     let (label, people) = (Writer::Authority, People::Local);
-    run_host_loop(&*log, None, label, None, people, REQUEST_POLL, None, never)
+    run_host_loop(&*log, None, label, None, people, REQUEST_POLL, None, stop)
         .context("run requests and publish the herds")?;
     Ok(0)
 }

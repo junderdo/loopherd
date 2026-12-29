@@ -678,13 +678,18 @@ pub(super) fn add_panes(
 
 /// `newest`, when a herd's newest member was created, as far as `observed`,
 /// what goes up of the herd, tells: one that ended before the share stays here.
+/// A run whose name was used again since `newest` was read is under `earlier`.
 fn newest_going_up(observed: &Value, newest: Option<&str>) -> Value {
-    let going = observed["ledger"].as_object().into_iter().flatten();
-    let going = going.filter(|(_, record)| {
+    let records = observed["ledger"].as_object().into_iter().flatten();
+    let runs = records.flat_map(|(_, record)| {
+        let earlier = record["earlier"].as_array().into_iter().flatten();
+        earlier.chain([record])
+    });
+    let going = runs.filter(|record| {
         let slotless = record["no_slot"] == true || !record["attended"].is_null();
         !slotless
     });
-    let created = going.filter_map(|(_, record)| record["created"].as_str());
+    let created = going.filter_map(|record| record["created"].as_str());
     json!(created.filter(|created| Some(*created) <= newest).max())
 }
 
@@ -963,6 +968,21 @@ mod tests {
     }
 
     #[test]
+    fn a_check_from_before_a_name_was_used_again_is_no_new_streak() {
+        let mut desk = Desk::new().with_member("ann");
+        let before = || out_of_work("2026-12-17T09:00:00Z", 0);
+        assert_eq!(told(&desk, vec![before()])[0].len(), 1);
+        let mut ended = member("ann");
+        ended.retired = true;
+        desk.authority.ledger_mut().record(ended).unwrap();
+        let mut again = member("ann");
+        again.created = "2026-12-18T09:00:00Z".into();
+        desk.authority.ledger_mut().record(again).unwrap();
+
+        assert_eq!(told(&desk, vec![before()]), [Vec::<Value>::new()]);
+    }
+
+    #[test]
     fn out_of_work_names_no_member_that_doesnt_go_up() {
         let mut slotless = json!({"created": "t3"});
         slotless["no_slot"] = json!(true);
@@ -979,6 +999,11 @@ mod tests {
         assert_eq!(told(ledger), "t1");
         assert_eq!(told(json!({})), Value::Null);
         assert_eq!(told(json!({"zed": {"created": "t5"}})), "t5");
+        // Its name was used again after the check, so the run it found is an earlier one.
+        let reused = json!({"created": "t9", "earlier": [{"created": "t3"}, {"created": "t5"}]});
+        assert_eq!(told(json!({"ann": {"created": "t1"}, "zed": reused})), "t5");
+        let slotless = json!({"created": "t9", "earlier": [{"created": "t5", "no_slot": true}]});
+        assert_eq!(told(json!({"zed": slotless})), Value::Null);
     }
 
     #[test]
