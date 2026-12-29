@@ -15,6 +15,7 @@ use crate::context::{self, Limit, check_limit, check_tokens};
 use crate::herd::{self, SwitchValues};
 use crate::line_ending;
 use crate::replace;
+use crate::serve::with_port;
 use crate::tui::theme::Palette;
 use crate::view_pane::Layout;
 
@@ -134,6 +135,7 @@ fn instant(at: toml::value::Datetime) -> Option<SystemTime> {
 /// `authority`: `"embedded"`, the `https://` URL of an authority this
 /// machine joined, or an `[authority]` table: one that `listen`s serves an
 /// authority, and one naming a `url` hosts its herds on that remote authority.
+/// A URL written with no port is read as one with `:443` (D513).
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "toml::Value")]
 pub enum AuthoritySetting {
@@ -149,7 +151,9 @@ impl TryFrom<toml::Value> for AuthoritySetting {
     fn try_from(value: toml::Value) -> Result<Self, String> {
         match value {
             toml::Value::String(s) if s == "embedded" => Ok(AuthoritySetting::Embedded),
-            toml::Value::String(s) if s.starts_with("https://") => Ok(AuthoritySetting::Joined(s)),
+            toml::Value::String(s) if s.starts_with("https://") => {
+                Ok(AuthoritySetting::Joined(with_port(&s)))
+            }
             table @ toml::Value::Table(_) => {
                 let table: AuthorityConfig = table
                     .try_into()
@@ -160,7 +164,9 @@ impl TryFrom<toml::Value> for AuthoritySetting {
                         "[authority] either listens, serving one, or names the url of a remote one, not both"
                             .into(),
                     ),
-                    Some(url) if url.starts_with("https://") => Ok(AuthoritySetting::Hosts(url)),
+                    Some(url) if url.starts_with("https://") => {
+                        Ok(AuthoritySetting::Hosts(with_port(&url)))
+                    }
                     Some(url) => Err(format!("[authority] url must be an https:// URL, got {url:?}")),
                 }
             }
@@ -302,10 +308,11 @@ pub fn set_hosted_authority(config: &Path, url: &str) -> Result<()> {
 /// machine that serves.
 pub fn set_joined_authority(config: &Path, url: &str) -> Result<Vec<String>> {
     let mut unshared = vec![];
+    let same = |other: &str| with_port(other) == with_port(url);
     edit(config, |doc| {
         let authority = doc.get("authority");
         let hosted_on = hosted_url(doc);
-        if hosted_on == Some(url) {
+        if hosted_on.is_some_and(same) {
             return Ok(());
         }
         if hosted_on.is_none() && authority.is_some_and(Item::is_table_like) {
@@ -314,7 +321,7 @@ pub fn set_joined_authority(config: &Path, url: &str) -> Result<Vec<String>> {
                 config.display()
             );
         }
-        if authority.and_then(Item::as_str) != Some(url)
+        if !authority.and_then(Item::as_str).is_some_and(same)
             && let Some(shared) = doc.remove("shared")
         {
             let herds = shared.as_table_like().into_iter().flat_map(|t| t.iter());
@@ -331,7 +338,7 @@ pub fn set_joined_authority(config: &Path, url: &str) -> Result<Vec<String>> {
 /// item 14). Refuses, changing nothing, a config that no longer hosts on `url`.
 pub fn convert_hosted_authority(config: &Path, url: &str, published: &[String]) -> Result<()> {
     edit(config, |doc| {
-        if hosted_url(doc) != Some(url) {
+        if hosted_url(doc).map(with_port) != Some(with_port(url)) {
             bail!("{} no longer hosts on {url}", config.display());
         }
         join_in(doc, url);
@@ -2181,6 +2188,37 @@ mod authority_tests {
     }
 
     #[test]
+    fn an_authority_with_no_port_is_the_one_with_443() {
+        for text in [
+            "authority = \"https://cloud.example\"\n\n[shared]\nalpha = true\n",
+            "authority = \"https://cloud.example:443\"\n\n[shared]\nalpha = true\n",
+        ] {
+            let (_dir, config) = file(text);
+            assert_eq!(
+                joined_authority(&config).unwrap().as_deref(),
+                Some("https://cloud.example:443")
+            );
+            for url in ["https://cloud.example", "https://cloud.example:443"] {
+                let unshared = set_joined_authority(&config, url).unwrap();
+                assert_eq!(unshared, Vec::<String>::new(), "{url}: {text}");
+            }
+            assert_eq!(shares(&config).unwrap().len(), 1);
+        }
+        for url in ["https://cloud.example", "https://cloud.example:443"] {
+            let text = format!("[authority]\nurl = \"{url}\"\n");
+            let (_dir, config) = file(&text);
+            assert_eq!(
+                hosted_authority(&config).unwrap().as_deref(),
+                Some("https://cloud.example:443")
+            );
+            set_joined_authority(&config, "https://cloud.example:443").unwrap();
+            assert_eq!(fs::read_to_string(&config).unwrap(), text);
+            convert_hosted_authority(&config, "https://cloud.example:443", &[]).unwrap();
+            assert!(joined_authority(&config).unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn joining_the_url_a_table_hosts_on_keeps_the_table_and_another_url_replaces_it() {
         let text = "[authority]\nurl = \"https://cloud.example\"\n\n[view]\ntheme = \"dark\"\n";
         let (_dir, config) = file(text);
@@ -2189,7 +2227,7 @@ mod authority_tests {
         set_joined_authority(&config, "https://other.example").unwrap();
         assert_eq!(
             joined_authority(&config).unwrap().as_deref(),
-            Some("https://other.example")
+            Some("https://other.example:443")
         );
         assert_eq!(
             read(&config).unwrap().view.unwrap().theme.as_deref(),
@@ -2212,7 +2250,7 @@ mod authority_tests {
 
         let read = read(&config).unwrap();
         assert!(
-            matches!(&read.authority, Some(AuthoritySetting::Joined(url)) if url == "https://cloud.example")
+            matches!(&read.authority, Some(AuthoritySetting::Joined(url)) if url == "https://cloud.example:443")
         );
         assert_eq!(read.follow, Some(BTreeSet::new()));
         assert_eq!(

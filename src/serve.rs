@@ -38,7 +38,7 @@ use identity::Identity;
 pub use identity::hex;
 pub use join::{
     Join, Joined, PAIR_AGAIN, TokenHidden, has_served, host_label, join, joined, local,
-    paired_device, paired_url, pairing_key, token_dir, token_members_could_read,
+    paired_device, paired_url, pairing_key, token_dir, token_members_could_read, with_port,
 };
 pub use journal::{JournaledLog, is_served};
 pub use people::{RemotePeople, hosted_people, people_of, remote_people};

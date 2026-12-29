@@ -100,6 +100,20 @@ impl Address {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn sockets(&self) -> &[SocketAddr] {
+        &self.sockets
+    }
+
+    /// This address, connected to at `socket` instead.
+    #[cfg(test)]
+    pub(super) fn connecting_to(self, socket: SocketAddr) -> Self {
+        Address {
+            sockets: vec![socket],
+            ..self
+        }
+    }
+
     pub(super) fn waiting_at_most(self, io_timeout: Duration) -> Self {
         Address { io_timeout, ..self }
     }
