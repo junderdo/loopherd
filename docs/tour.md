@@ -11,7 +11,7 @@ walks a repo's setup.
 | `start` | Walk a first run, one step per run: doctor's checks, then the first setup step not done for the repo (init, Claude's trust, the herd file, the shepherd, its lead, a ready task, feed); it asks before running a step on a terminal, and only prints it without one. |
 | `setup` | Ask or set `config.toml`'s machine-wide settings (`--lead-defaults`, `--context`, `--revive-on-startup`, `--again`). |
 | `init` | Write a herd for the current repo (`--with groom\|wayfinding\|grill-batch` adds an optional template without asking); `--diff` shows what it would write now. |
-| `herds` | List herd files, each herd's shepherd and whether it is live, and their templates; exits 1 if any is invalid. |
+| `herds` | List herd files, each herd's shepherd and whether it is live, and their templates; exits 1 if any is invalid. On a joined machine it tags each herd `private`, `shared` or `followed from <device>`. |
 | `herd get\|set\|unset <herd> <key>` | Read or edit one value in a herd file, keeping its comments (`queue.max`, `lead.merge`); `herd set --help` lists every key. |
 | `herd upgrade [<herd>]` | Offer the herd, or every herd, each change newer `init` writes that it lacks, with a diff and `Apply? [Y/n]`; a no is kept in the herd file's `declined`. Without a terminal it changes nothing and lists each herd's pending ids. |
 | `herd remove <herd>` | Delete a finished herd's file, the prompt files it alone names in the herds dir, and every run of it in the ledger; a name holding another herd's run keeps that run and its files. |
@@ -35,7 +35,8 @@ walks a repo's setup.
 | `authority people` / `authority people set <name>` | List the people devices belong to, or on a host on a remote authority that authority's people with their IDs; change one's role or GitHub login (`--role owner\|operator`, `--github`). |
 | `authority remove-person <name>` | Revoke every device of a person's and mark them removed; refuses the last owner or a herd's keeper. |
 
-A herd can span machines: one runs `serve` and the others `join` it. See
+A herd can span machines: one runs `serve` and the others `join` it. A joined
+machine's own herds stay private until `herd share`. See
 [Hosting a herd's authority](authority.md).
 
 ## Run
@@ -47,7 +48,7 @@ A herd can span machines: one runs `serve` and the others `join` it. See
 | `add <herd> <template> <params…>` | Spawn one member from a template (`--dry-run`; `--no-focus` for an attended one; `--host <label>` to start it on another machine of the herd). |
 | `spawn --name <name>` | Spawn a member without a herd file (`--repo`, `--worktree`, `--prompt`). |
 | `tell <name> "<text>"` | Message a live member, then confirm it went working (`--text-file`). |
-| `pause <herd>` / `resume <herd>` | Stop `feed` spawning for a herd (`--reason`, `--all`), and lift it. |
+| `pause <herd>` / `resume <herd>` | Stop `feed` spawning for a herd (`--reason`, `--all`), and lift it. With herds of its own, a joined machine's `--all` leaves the followed ones alone and names them. |
 | `host` | On a joined machine, publish the herds it shares and run other machines' requests to them; while it shares none, send its members' writes and pane states to the authority. Runs until stopped. |
 | `gate <sha>` | From a lead, run the herd file's `[lead] gate` commands on a pushed commit, in its broker outside the sandbox (`--base`). |
 | `land <pr> <sha>` | From a lead, wait for the PR's checks on that head, gate it, then merge it when `[lead] merge` is on, else ask the human; a failure wakes the lead with a `land` report. |
@@ -67,6 +68,10 @@ A herd can span machines: one runs `serve` and the others `join` it. See
 | `view` | The same as a live TUI, with `no watch` on a shepherd that has been live without a watch for over 60 seconds, each member's running subagents, a blocked member's reason (the permission it waits on, else its pane's last lines) in its detail, and its gate queued or running in the lead's broker, the lead's row summing its gate lane and the herd's title reading `waiting on gates` while every member waits on them; Enter focuses the selected member's or shepherd's pane, `s` focuses the shepherd (the selected one, or the selected member's herd's) or starts one beside the view (left of it, or below with `view.layout = "stacked"`), `v` switches the two between side by side and stacked, saving it as `view.layout`, `t` switches the theme, saving it as `view.theme` in `config.toml` (`herdr` paints the view in the theme herdr's own config names, read when the view starts and when `t` lands on it), `x` shows or hides strays, and `a` shows or hides retired entries. |
 | `pr [url]` | The herdr plugin's PR link handler: the member that owns the PR in a popup, else the browser. |
 | `stats` | How each herd's work flowed: time to done, review rounds, time waiting on merge, and each run's outcome (`merged`, `closed`, `released`, `retired`), with medians over merged runs per herd and per template (`--herd`, `--since`, `--until`, `--json`). Lead time apart from worker time: `gates` (the lead's gate runs of its head), `re-gates` (runs with a new head or base), `gate time`, and `lead wait` (from each `done` to the lead's next gate start, review subagent naming its PR, or merge), with their medians and maxima; `-` for a run started before its herd recorded a gate (D219). A `fold = true` template's member gets one row across its released lives, with `lives` and `waited` (the gaps between them) (D273). |
+
+On a joined machine `watch`, `reports`, `status` and `view` cover its private,
+shared and followed herds together, the followed ones read-only in `view`
+([which command covers what](authority.md#your-own-herds-stay-private)).
 
 `watch` can also notify you outside your pane on a question or a blocked
 member: set `[notify] enabled = true` in `config.toml`. The skill has the
