@@ -1705,7 +1705,7 @@ pub struct Host<'a> {
     pub path: Option<String>,
     pub elsewhere: Option<&'a (dyn Elsewhere + Sync)>,
     pub reserve: Option<&'a (dyn crate::feed::Reserve + Sync)>,
-    /// Has gh renew the lead's expiring token, which its sandbox stops gh doing (D511).
+    /// Has gh renew the lead's expiring token, which its sandbox stops gh doing (D512).
     pub gh: Option<crate::gh_renewal::Renewing>,
 }
 

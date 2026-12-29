@@ -1,4 +1,4 @@
-//! Keeps the expiring gh token a lead uses renewed (D511).
+//! Keeps the expiring gh token a lead uses renewed (D512).
 //!
 //! gh renews such a token itself, when it has under [`LEEWAY`] left, but not
 //! where it can't write its state folder, as in a lead's sandbox. So the lead's

@@ -6014,6 +6014,7 @@ fn doctor_checks(
     setup: &Result<doctor::Setup>,
     herd: Option<&str>,
 ) -> Result<Vec<doctor::Check>> {
+    let rules = github::GhCli::default();
     let mut checks = doctor::checks(
         install,
         setup,
@@ -6021,18 +6022,11 @@ fn doctor_checks(
         &CliHerdr,
         &process::ProcFs,
         &doctor::CliLogins,
+        &rules,
     )?;
     if let Ok(setup) = setup {
-        let rules = github::GhCli::default();
         checks.extend(doctor::ruleset_checks(&setup.paths, herd, &rules));
         checks.extend(doctor::token_checks(&setup.paths, herd, &rules));
-        let here = CliHerdr.socket();
-        checks.extend(doctor::expiring_token_checks(
-            setup,
-            herd,
-            here.as_deref(),
-            &rules,
-        ));
         checks.extend(doctor::lfs_lock_checks(
             &setup.paths,
             herd,

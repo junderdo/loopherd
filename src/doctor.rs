@@ -131,6 +131,7 @@ pub fn checks(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
     logins: &dyn Logins,
+    tokens: &dyn ExpiringTokens,
 ) -> Result<Vec<Check>> {
     if let (Some(herd), Ok(setup)) = (herd, setup) {
         crate::herd::require(&setup.paths, herd)?;
@@ -189,6 +190,12 @@ pub fn checks(
                     first,
                 },
                 &BrokersOwn::of(install),
+            ));
+            checks.extend(expiring_token_checks(
+                setup,
+                herd,
+                retire_from.as_deref(),
+                tokens,
             ));
         }
         Err(e) if herd.is_some() => bail!("can't find herd files: {e:#}"),
@@ -1965,8 +1972,8 @@ pub trait ExpiringTokens {
 }
 
 /// A warning for each lead on the herdr at `here` whose gh token expires while
-/// no broker runs to renew it, as its sandbox stops its own gh doing (D511).
-pub fn expiring_token_checks(
+/// no broker runs to renew it, as its sandbox stops its own gh doing (D512).
+fn expiring_token_checks(
     setup: &Setup,
     only: Option<&str>,
     here: Option<&Path>,
@@ -4122,6 +4129,12 @@ mod missing_herdr_tests {
 
     struct NoLogins;
 
+    impl ExpiringTokens for NoLogins {
+        fn expires(&self, _: Option<&str>) -> bool {
+            false
+        }
+    }
+
     impl Logins for NoLogins {
         fn claude_logged_in(&self) -> Result<bool> {
             Ok(true)
@@ -4165,7 +4178,7 @@ mod missing_herdr_tests {
     fn herdr_lines(install: &Install, herdr: &FakeHerdr) -> Vec<String> {
         let procs = crate::process::FakeProcs::pane();
         let setup = Err(anyhow::anyhow!("no setup"));
-        let checks = checks(install, &setup, None, herdr, &procs, &NoLogins).unwrap();
+        let checks = checks(install, &setup, None, herdr, &procs, &NoLogins, &NoLogins).unwrap();
         (text(&checks, true).lines())
             .filter(|line| line.contains(" herdr: "))
             .map(String::from)
@@ -4442,6 +4455,7 @@ mod tests {
                 herdr,
                 &self.procs,
                 &self.logins,
+                &Expiring(&[]),
             )
         }
     }
@@ -9876,7 +9890,16 @@ mod tests {
         let m = machine(&ALL);
         let file = m.paths().claude_json.clone();
         std::fs::remove_file(&file).unwrap();
-        let checks = checks(&m.install, &m.setup, None, &herdr(), &m.procs, &m.logins).unwrap();
+        let checks = checks(
+            &m.install,
+            &m.setup,
+            None,
+            &herdr(),
+            &m.procs,
+            &m.logins,
+            &Expiring(&[]),
+        )
+        .unwrap();
         let claude = checks.iter().find(|c| c.name == "claude login").unwrap();
         assert_eq!(
             (claude.status, claude.detail.as_str(), claude.fix.as_deref()),

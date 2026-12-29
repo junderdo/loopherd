@@ -59,7 +59,7 @@ shows (D105); ask the human. On macOS every gh call fails with
 git over https still works. A `gh`
 token that expires (what `gh auth login` makes since gh 2.108) can't be
 renewed from inside the sandbox, as gh's own folders aren't writable
-there, so your broker has gh renew it outside, every 3 minutes (D511).
+there, so your broker has gh renew it outside, every 3 minutes (D512).
 When gh and `git fetch` fail with HTTP 401, your broker isn't running or
 its renewal failed, which it notes once in your mailbox for the shepherd:
 ask for `loopherd revive --name <you>`, or for the human to run
