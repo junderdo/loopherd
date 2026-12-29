@@ -296,6 +296,12 @@ impl crate::doctor::TokenReads for GhCli {
     }
 }
 
+impl crate::doctor::ExpiringTokens for GhCli {
+    fn expires(&self, account: Option<&str>) -> bool {
+        crate::gh_renewal::expires(&self.program, account, HEAD_TIMEOUT)
+    }
+}
+
 impl crate::doctor::PushAccess for GhCli {
     fn can_push(&self, slug: &str, token: &str) -> Result<bool> {
         let endpoint = format!("repos/{slug}");
@@ -474,7 +480,7 @@ fn no_gh() -> PrLookup {
     PrLookup::Unknown("no GitHub CLI (gh) on PATH".into())
 }
 
-fn is_not_found(err: &anyhow::Error) -> bool {
+pub fn is_not_found(err: &anyhow::Error) -> bool {
     err.downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }

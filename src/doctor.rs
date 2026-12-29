@@ -131,6 +131,7 @@ pub fn checks(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
     logins: &dyn Logins,
+    tokens: &dyn ExpiringTokens,
 ) -> Result<Vec<Check>> {
     if let (Some(herd), Ok(setup)) = (herd, setup) {
         crate::herd::require(&setup.paths, herd)?;
@@ -190,6 +191,15 @@ pub fn checks(
                 },
                 &BrokersOwn::of(install),
             ));
+            // A lead there has no sandbox, so its own gh renews.
+            if !install.native_windows {
+                checks.extend(expiring_token_checks(
+                    setup,
+                    herd,
+                    retire_from.as_deref(),
+                    tokens,
+                ));
+            }
         }
         Err(e) if herd.is_some() => bail!("can't find herd files: {e:#}"),
         Err(e) => checks.push(Check {
@@ -1956,6 +1966,53 @@ pub trait TokenReads {
     fn refused(&self, repo: &Path, token: &Path) -> Result<Vec<String>>;
     /// The login of the GitHub user the token stored at `token` acts as.
     fn login(&self, token: &Path) -> Result<String>;
+}
+
+/// Whether this machine's gh holds a token that expires for an account.
+pub trait ExpiringTokens {
+    /// Asks about `account`, or gh's active one, without renewing its token.
+    fn expires(&self, account: Option<&str>) -> bool;
+}
+
+/// A warning for each lead on the herdr at `here` whose gh token expires while
+/// no broker runs to renew it, as its sandbox stops its own gh doing (D512).
+fn expiring_token_checks(
+    setup: &Setup,
+    only: Option<&str>,
+    here: Option<&Path>,
+    tokens: &dyn ExpiringTokens,
+) -> Vec<Check> {
+    let ledger = setup.authority.ledger();
+    // An unreadable ledger fails in state_checks.
+    let entries = ledger.entries().unwrap_or_default();
+    let unserved = entries.values().filter(|r| {
+        !r.retired
+            && r.is_lead()
+            && only.is_none_or(|herd| r.herd.as_deref() == Some(herd))
+            && r.hosted_elsewhere(ledger.host()).is_none()
+            && here.is_none_or(|here| !elsewhere(Some(here), r))
+            && !crate::broker::running(&setup.paths, &r.name)
+    });
+    unserved
+        .filter_map(|lead| {
+            let account = crate::gh_renewal::account(&setup.paths, lead.herd.as_deref()?)?;
+            let name = &lead.name;
+            tokens.expires(account.as_deref()).then(|| {
+                let whose = account.unwrap_or("gh's active account".into());
+                warning(
+                    &format!("gh token {name}"),
+                    format!(
+                        "the gh token {name} uses, {whose}'s, expires, and no broker is running \
+                         to renew it, so its gh and git fetch fail with HTTP 401 once it has"
+                    ),
+                    format!(
+                        "loopherd revive --name {name}, or gh auth login --no-expiring for a \
+                         token that doesn't expire"
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 /// A warning for each credentials lead whose stored token GitHub refuses
@@ -4075,6 +4132,12 @@ mod missing_herdr_tests {
 
     struct NoLogins;
 
+    impl ExpiringTokens for NoLogins {
+        fn expires(&self, _: Option<&str>) -> bool {
+            false
+        }
+    }
+
     impl Logins for NoLogins {
         fn claude_logged_in(&self) -> Result<bool> {
             Ok(true)
@@ -4118,7 +4181,7 @@ mod missing_herdr_tests {
     fn herdr_lines(install: &Install, herdr: &FakeHerdr) -> Vec<String> {
         let procs = crate::process::FakeProcs::pane();
         let setup = Err(anyhow::anyhow!("no setup"));
-        let checks = checks(install, &setup, None, herdr, &procs, &NoLogins).unwrap();
+        let checks = checks(install, &setup, None, herdr, &procs, &NoLogins, &NoLogins).unwrap();
         (text(&checks, true).lines())
             .filter(|line| line.contains(" herdr: "))
             .map(String::from)
@@ -4395,6 +4458,7 @@ mod tests {
                 herdr,
                 &self.procs,
                 &self.logins,
+                &Expiring(&[]),
             )
         }
     }
@@ -7876,6 +7940,7 @@ mod tests {
                 path: None,
                 elsewhere: None,
                 reserve: None,
+                gh: None,
             };
             let poll = Duration::from_millis(10);
             crate::broker::serve(
@@ -7922,6 +7987,89 @@ mod tests {
             })
             .unwrap();
         serving.join().unwrap().unwrap();
+    }
+
+    struct Expiring(&'static [Option<&'static str>]);
+
+    impl ExpiringTokens for Expiring {
+        fn expires(&self, account: Option<&str>) -> bool {
+            self.0.contains(&account)
+        }
+    }
+
+    #[test]
+    fn a_lead_with_no_broker_whose_gh_token_expires_is_warned() {
+        let m = machine(&ALL);
+        let herds = [
+            ("h", "", "gh_account = \"acme\"\n"),
+            ("plain", "", ""),
+            ("lasting", "", "gh_account = \"bob\"\n"),
+            ("own", "merge_guard = \"credentials\"\n", ""),
+            ("up", "", ""),
+        ];
+        let mut leads = vec![];
+        for (herd, lead, top) in herds {
+            let repo = m.herd(herd);
+            let repo = repo.to_str().unwrap();
+            m.herd_file(
+                herd,
+                &format!("{top}repo = {repo:?}\n[lead]\nprompt = \"go\"\n{lead}"),
+            );
+            let mut lead = member(&format!("lead-{herd}"), herd, "w1:p1", None);
+            lead.role = Some(crate::ledger::Role::Lead);
+            leads.push(lead);
+        }
+        let mut retired = leads[0].clone();
+        retired.name = "lead-old".into();
+        retired.retired = true;
+        leads.push(retired);
+        m.ledger(&leads);
+        let _serving = crate::broker::stand_in(m.paths(), "lead-up");
+        let setup = m.setup.as_ref().unwrap();
+        let warned = |only: Option<&str>| -> Vec<String> {
+            let tokens = Expiring(&[Some("acme"), None]);
+            expiring_token_checks(setup, only, None, &tokens)
+                .iter()
+                .map(|c| format!("{}: {}; {}", c.name, c.detail, c.fix.as_deref().unwrap()))
+                .collect()
+        };
+        let warning = |lead: &str, whose: &str| {
+            format!(
+                "gh token {lead}: the gh token {lead} uses, {whose}'s, expires, and no broker is \
+                 running to renew it, so its gh and git fetch fail with HTTP 401 once it has; \
+                 loopherd revive --name {lead}, or gh auth login --no-expiring for a token that \
+                 doesn't expire"
+            )
+        };
+
+        assert_eq!(
+            warned(None),
+            [
+                warning("lead-h", "acme"),
+                warning("lead-plain", "gh's active account")
+            ]
+        );
+        assert_eq!(warned(Some("h")), [warning("lead-h", "acme")]);
+    }
+
+    #[test]
+    fn an_expiring_gh_token_is_warned_of_except_on_native_windows() {
+        let mut m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file("h", &format!("repo = {repo:?}\n[lead]\nprompt = \"go\"\n"));
+        let mut lead = member("lead-h", "h", "w1:p1", None);
+        lead.role = Some(crate::ledger::Role::Lead);
+        m.ledger(&[lead]);
+
+        for (native_windows, warned) in [(false, true), (true, false)] {
+            m.install.native_windows = native_windows;
+            let tokens = Expiring(&[None]);
+            let (procs, logins) = (&m.procs, &m.logins);
+            let checks = checks(&m.install, &m.setup, None, &herdr(), procs, logins, &tokens);
+
+            let found = checks.unwrap().iter().any(|c| c.name == "gh token lead-h");
+            assert_eq!(found, warned, "native Windows: {native_windows}");
+        }
     }
 
     #[test]
@@ -9765,7 +9913,16 @@ mod tests {
         let m = machine(&ALL);
         let file = m.paths().claude_json.clone();
         std::fs::remove_file(&file).unwrap();
-        let checks = checks(&m.install, &m.setup, None, &herdr(), &m.procs, &m.logins).unwrap();
+        let checks = checks(
+            &m.install,
+            &m.setup,
+            None,
+            &herdr(),
+            &m.procs,
+            &m.logins,
+            &Expiring(&[]),
+        )
+        .unwrap();
         let claude = checks.iter().find(|c| c.name == "claude login").unwrap();
         assert_eq!(
             (claude.status, claude.detail.as_str(), claude.fix.as_deref()),

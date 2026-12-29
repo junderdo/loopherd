@@ -17,6 +17,7 @@ mod doctor;
 mod feed;
 mod file_hook;
 mod gate_runs;
+mod gh_renewal;
 mod github;
 mod grants;
 mod handoff;
@@ -4569,6 +4570,7 @@ fn run_broker(authority: Result<EmbeddedAuthority>, lead: &str, check: bool) -> 
         path,
         elsewhere: elsewhere.as_deref(),
         reserve: reserver.as_deref(),
+        gh: gh_renewal::renewing(broker::leash()),
     };
     let served = broker::serve(
         &host,
@@ -6012,6 +6014,7 @@ fn doctor_checks(
     setup: &Result<doctor::Setup>,
     herd: Option<&str>,
 ) -> Result<Vec<doctor::Check>> {
+    let rules = github::GhCli::default();
     let mut checks = doctor::checks(
         install,
         setup,
@@ -6019,9 +6022,9 @@ fn doctor_checks(
         &CliHerdr,
         &process::ProcFs,
         &doctor::CliLogins,
+        &rules,
     )?;
     if let Ok(setup) = setup {
-        let rules = github::GhCli::default();
         checks.extend(doctor::ruleset_checks(&setup.paths, herd, &rules));
         checks.extend(doctor::token_checks(&setup.paths, herd, &rules));
         checks.extend(doctor::lfs_lock_checks(
