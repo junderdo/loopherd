@@ -2604,10 +2604,10 @@ impl Desk<'_> {
                 {
                     return Ok(Err(format!("no herd {about} on this authority")));
                 }
-                if shepherd_mail::would_drop_a_waiting_one(&messages) {
+                if shepherd_mail::too_many_wait(&messages) {
                     return Ok(Err(format!(
-                        "{herd} already holds {} messages and the oldest still waits; withdraw it first",
-                        shepherd_mail::KEPT
+                        "{herd} already holds {} messages that no shepherd has read; withdraw one first",
+                        shepherd_mail::MOST_WAITING
                     )));
                 }
                 let body = json!({
@@ -8030,7 +8030,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_that_would_push_a_waiting_one_out_of_the_kept_50_is_refused() {
+    fn a_message_is_refused_while_50_wait_and_taken_once_one_is_withdrawn_or_read() {
         let host = mailed("");
         for n in 0..51 {
             host.send(
@@ -8045,19 +8045,22 @@ mod tests {
         assert_eq!(code, 2);
         assert_eq!(
             why,
-            "refused: alpha already holds 50 messages and the oldest still waits; withdraw it first"
+            "refused: alpha already holds 50 messages that no shepherd has read; withdraw one first"
         );
 
-        host.send("alpha", "phone-w", withdraw(message_seqs(&host)[0]));
+        // Any one of them, not only the oldest.
+        host.send("alpha", "phone-w", withdraw(message_seqs(&host)[7]));
         host.send("alpha", "phone-51", shepherd_tell("m51"));
+        host.send("alpha", "phone-52", shepherd_tell("m52"));
+        let read = claim(message_seqs(&host)[9], "shepherd", "p-olive", "desk");
+        host.send("alpha", "claim-1", read);
+        host.send("alpha", "phone-53", shepherd_tell("m53"));
         host.pass(&mut requests);
 
-        let kept = messages(&host);
-        assert_eq!(kept.len(), 50);
-        assert_eq!(
-            (&kept[0]["text"], &kept[49]["text"]),
-            (&json!("m1"), &json!("m51"))
-        );
+        let texts: Vec<Value> = messages(&host).iter().map(|m| m["text"].clone()).collect();
+        assert_eq!(texts.len(), 52);
+        assert_eq!(texts[0], "m0");
+        assert_eq!(texts[50..], [json!("m51"), json!("m53")]);
     }
 
     /// Herd `alpha`, which this host, the device `desktop`, publishes to a

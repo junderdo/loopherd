@@ -1,6 +1,8 @@
 //! The messages an owner's phone sends a shepherd and its replies (D409): how a
 //! herd's fold keeps them, and the lines a watch prints one as.
 
+mod kept;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
@@ -11,8 +13,8 @@ use crate::herd_log::Event;
 use crate::host_loop::requests::Writer;
 use crate::serve::{Holder, Role};
 
-/// How many of a herd's messages, and of its replies, its fold keeps, the latest.
-pub const KEPT: usize = 50;
+/// How many of a herd's messages may wait at once: a new one is refused past it.
+pub const MOST_WAITING: usize = 50;
 const MAX_CHARS: usize = 4000;
 
 pub const SENT: &str = "shepherd.message";
@@ -110,6 +112,29 @@ pub fn replies(state: &Value) -> Vec<Reply> {
     listed(&state[REPLIES])
 }
 
+/// How many of a herd's newest messages, and of its newest replies, a phone is sent.
+const LATEST: usize = 50;
+
+/// What a phone is sent of [`messages`]: the newest, and each older one still
+/// waiting, which its page can withdraw.
+pub fn latest_messages(state: &Value) -> Vec<Message> {
+    let mut messages = messages(state);
+    let mut older = messages.len().saturating_sub(LATEST);
+    messages.retain(|m| {
+        let is_older = older > 0;
+        older = older.saturating_sub(1);
+        !is_older || m.state == State::Waiting
+    });
+    messages
+}
+
+/// What a phone is sent of [`replies`].
+pub fn latest_replies(state: &Value) -> Vec<Reply> {
+    let mut replies = replies(state);
+    replies.drain(..replies.len().saturating_sub(LATEST));
+    replies
+}
+
 fn listed<'a, T: Deserialize<'a>>(kept: &'a Value) -> Vec<T> {
     let kept = kept.as_array().into_iter().flatten();
     kept.filter_map(|m| T::deserialize(m).ok()).collect()
@@ -121,12 +146,14 @@ pub fn taken(state: &mut Value) -> Value {
         PUBLISHER: state[PUBLISHER].take(),
         MESSAGES: state[MESSAGES].take(),
         REPLIES: state[REPLIES].take(),
+        kept::SIZE: state[kept::SIZE].take(),
     })
 }
 
-/// Whether one more message would push out one no shepherd has read.
-pub fn would_drop_a_waiting_one(messages: &[Message]) -> bool {
-    messages.len() >= KEPT && messages[0].state == State::Waiting
+/// Whether as many of `messages` wait as may at once.
+pub fn too_many_wait(messages: &[Message]) -> bool {
+    let waiting = messages.iter().filter(|m| m.state == State::Waiting);
+    waiting.count() >= MOST_WAITING
 }
 
 /// `text` when it can be sent as `what`, else why not.
@@ -160,15 +187,15 @@ pub fn fold(state: &mut Value, event: &Event) {
         return;
     }
     match kind {
-        SENT => keep(
-            &mut state[MESSAGES],
+        SENT => kept::add_message(
+            state,
             json!({
                 "seq": event.seq, "from": body["from"], "at": body["at"],
                 "about": body["about"], "text": body["text"], "state": "waiting",
             }),
         ),
         CLAIMED => {
-            settle(state, body, &["waiting"], |m| {
+            kept::settle(state, &body["message"], &["waiting"], |m| {
                 m["state"] = json!("read");
                 m["host"] = body["host"].clone();
                 // The runner names the event after the request it granted.
@@ -177,17 +204,17 @@ pub fn fold(state: &mut Value, event: &Event) {
             });
         }
         WITHDRAWN => {
-            settle(state, body, &["waiting"], |m| {
+            kept::settle(state, &body["message"], &["waiting"], |m| {
                 m["state"] = json!("withdrawn")
             });
         }
         REPLIED => {
-            let answered = settle(state, body, &["read", "replied"], |m| {
+            let answered = kept::settle(state, &body["message"], &["read", "replied"], |m| {
                 m["state"] = json!("replied")
             });
             if answered {
-                keep(
-                    &mut state[REPLIES],
+                kept::add_reply(
+                    state,
                     json!({
                         "seq": event.seq, "message": body["message"], "from": body["from"],
                         "host": body["host"], "at": body["at"], "text": body["text"],
@@ -243,25 +270,6 @@ pub fn counted(state: &Value, herd: &str, event: &Event) -> Result<(), String> {
             "{herd}'s log counts another machine as its host, so not this one's claim or reply"
         ),
     })
-}
-
-fn keep(kept: &mut Value, entry: Value) {
-    if !kept.is_array() {
-        *kept = json!([]);
-    }
-    let list = kept.as_array_mut().expect("made an array above");
-    list.push(entry);
-    list.drain(..list.len().saturating_sub(KEPT));
-}
-
-/// Makes `change` to the message `body` names if it is in one of the states
-/// `from`; returns whether it was.
-fn settle(state: &mut Value, body: &Value, from: &[&str], change: impl FnOnce(&mut Value)) -> bool {
-    let found = state[MESSAGES]
-        .as_array_mut()
-        .and_then(|list| list.iter_mut().find(|m| m["seq"] == body["message"]))
-        .filter(|m| from.iter().any(|state| m["state"] == *state));
-    found.map(change).is_some()
 }
 
 /// How many earlier entries of its thread a watch prints before a message.

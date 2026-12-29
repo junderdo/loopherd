@@ -1065,6 +1065,58 @@ fn an_owners_state_names_each_herds_shepherd_and_its_messages_and_an_operators_l
 }
 
 #[test]
+fn a_phone_is_sent_a_herds_newest_50_messages_and_replies_and_any_older_one_waiting() {
+    let served = served();
+    let log = &*served.log;
+    let define =
+        |definition: &str| json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
+    append(log, "alpha", "authority:adopt-1", define(""));
+    let send = |id: &str| {
+        let sent = json!({"kind": "shepherd.message", "from": "olive", "at": "2026-12-29T10:00:00Z", "about": null, "text": "hi"});
+        append(
+            log,
+            "alpha",
+            &format!("authority:shepherd-message-{id}"),
+            sent,
+        )
+    };
+    let waiting = send("waiting");
+    let mut sent = vec![];
+    let mut replied = vec![];
+    for n in 0..60 {
+        let message = send(&n.to_string());
+        let claimed = json!({"kind": "shepherd.claimed", "message": message, "host": "desk", "at": "2026-12-29T10:01:00Z"});
+        append(
+            log,
+            "alpha",
+            &format!("authority:shepherd-claimed-{n}"),
+            claimed,
+        );
+        let reply = json!({"kind": "shepherd.replied", "message": message, "from": "shepherd", "host": "desk", "at": "2026-12-29T10:02:00Z", "text": "ok"});
+        replied.push(append(
+            log,
+            "alpha",
+            &format!("authority:shepherd-replied-{n}"),
+            reply,
+        ));
+        sent.push(message);
+    }
+    let owner = phone_of(&served, None, "pocket", true);
+
+    let state = http(&served, "GET", "/v1/phone/state", Some(&owner), "").json();
+
+    let seqs = |key: &str| -> Vec<u64> {
+        let listed = state["herds"][0][key].as_array().unwrap();
+        listed.iter().map(|m| m["seq"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(
+        seqs("shepherd_messages"),
+        [&[waiting], &sent[10..]].concat()
+    );
+    assert_eq!(seqs("shepherd_replies"), &replied[10..]);
+}
+
+#[test]
 fn an_owners_state_names_each_herds_keeper_and_whether_it_is_the_reader() {
     let served = served();
     let owner = phone_of(&served, None, "pocket", true);

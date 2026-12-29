@@ -246,6 +246,47 @@ fn client(running: &Running, token: &str) -> RemoteLog {
 }
 
 #[test]
+fn a_herd_with_1000_of_the_longest_messages_opens_snapshots_and_compacts() {
+    let dir = TempDir::new().unwrap();
+    let journals = dir.path().join("journals");
+    let open = || JournaledLog::open(&journals, crate::herd_state::fold).unwrap();
+    let log = open();
+    let write = |id: String, body: Value| match log.append("alpha", &id, body).unwrap() {
+        Appended::New(seq) => seq,
+        duplicate => panic!("{id}: {duplicate:?}"),
+    };
+    // The mailboxes at their own limit, 16 of 256 KiB.
+    for (member, n) in (0..17).flat_map(|m| (0..5).map(move |n| (m, n))) {
+        let entry =
+            json!({"at": "2026-12-29T09:00:00Z", "kind": "note", "text": "m".repeat(52_000)});
+        let body = json!({"kind": "mailbox.appended", "member": format!("lh-{member}"), "index": n, "entry": entry});
+        write(format!("authority:sync-{member}-{n}"), body);
+    }
+    let text = "x".repeat(4000);
+    for n in 0..1001 {
+        let sent = json!({"kind": "shepherd.message", "from": "olive", "at": "2026-12-29T10:00:00Z", "about": null, "text": text});
+        let message = write(format!("authority:shepherd-message-{n}"), sent);
+        let claimed = json!({"kind": "shepherd.claimed", "message": message, "host": "desk", "at": "2026-12-29T10:01:00Z"});
+        write(format!("authority:shepherd-claimed-{n}"), claimed);
+        let replied = json!({"kind": "shepherd.replied", "message": message, "from": "shepherd", "host": "desk", "at": "2026-12-29T10:02:00Z", "text": text});
+        write(format!("authority:shepherd-replied-{n}"), replied);
+    }
+    let folded = log.snapshot("alpha").unwrap();
+    assert_eq!(crate::shepherd_mail::messages(&folded.state).len(), 1000);
+    assert_eq!(crate::shepherd_mail::replies(&folded.state).len(), 1000);
+    let sent = folded.state.to_string().len();
+    assert!((12 << 20..13 << 20).contains(&sent), "{sent}");
+    log.compact("alpha", folded.cursor).unwrap();
+    drop(log);
+
+    let log: Arc<dyn HerdLog> = Arc::new(open());
+    let running = serve_with_token(dir.path(), log, TOKEN);
+    let read = client(&running, TOKEN).snapshot("alpha").unwrap();
+
+    assert!(read == folded, "the snapshot changed on its way");
+}
+
+#[test]
 fn a_token_no_device_holds_is_unauthorized() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());

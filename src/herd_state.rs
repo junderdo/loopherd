@@ -37,6 +37,7 @@ pub fn empty() -> Value {
         "reservations": {},
         "shepherd_messages": [],
         "shepherd_replies": [],
+        "shepherd_size": null,
     })
 }
 
