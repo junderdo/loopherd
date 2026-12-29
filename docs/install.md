@@ -538,6 +538,8 @@ revive_on_startup = true
 
 The full revive is off without that key. herdr shows nothing of its run,
 so the full revive leaves a `note` in each lead's mailbox instead, which
-the shepherd's watch shows.
+the shepherd's watch shows. The note also says when herdr brought a lead back
+[outside its sandbox](setup.md#the-leads-sandbox), and how to fix it. With the
+key off nothing says so until you run `loopherd revive` or `loopherd doctor`.
 
 Remove the plugin with `herdr plugin uninstall loopherd`.
