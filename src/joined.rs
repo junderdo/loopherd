@@ -3756,6 +3756,13 @@ mod watch_tests {
         let state = TempDir::new().unwrap();
         assert_eq!(watched(&desktop, state.path(), &[]), None);
 
+        for body in [
+            json!({"kind": "shepherd.working", "message": 1, "at": "2026-12-29T10:00:00Z"}),
+            json!({"kind": "shepherd.stopped", "message": 1, "at": "2026-12-29T10:01:00Z"}),
+            json!({"kind": "shepherd.seen", "reply": 1, "person": "p-1", "name": "dana", "at": "2026-12-29T10:02:00Z"}),
+        ] {
+            desktop.append("alpha", body);
+        }
         desktop.pane("alpha", "lh-1", "idle");
         let question = Body::report(Kind::Question, "which base?");
         desktop.mailbox("alpha", "lh-1", 0, entry(Body::Start { resumed: false }));

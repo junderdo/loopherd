@@ -122,6 +122,19 @@ fn a_message_to_the_shepherd_is_refused_from_every_device() {
 }
 
 #[test]
+fn what_a_shepherd_does_is_taken_from_the_herds_publisher_alone() {
+    if !cloud_is_set() {
+        return;
+    }
+    let (url, token) = cloud().unwrap();
+    herd_log::conformance::what_a_shepherd_does_is_taken_from_the_herds_publisher_alone(
+        &cloud_as(&url, token),
+        &also("LOOPHERD_CLOUD_DEVICE"),
+        &cloud_as(&url, also("LOOPHERD_CLOUD_OPERATOR_TOKEN")),
+    );
+}
+
+#[test]
 fn an_id_naming_a_publisher_is_refused_but_for_its_devices_own_state() {
     if !cloud_is_set() {
         return;
