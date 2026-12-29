@@ -20,7 +20,7 @@ use crate::process::{Procs, is_herdr};
 use crate::prompt::ensure_submitted;
 use crate::report::{Body, Entry, Mailboxes};
 use crate::restart;
-use crate::sandbox::{self, Probe};
+use crate::sandbox::{self, LiveLaunch, Probe};
 use crate::subagent_view::{ShowsSubagentView, TEXT_REACHES_SUBAGENT, ensure_main_view};
 use crate::watch::WatchLocks;
 use crate::worker_sandbox;
@@ -56,7 +56,7 @@ pub struct ReviveRequest {
     pub locks: std::sync::Arc<dyn Locks + Send>,
     /// Run by herdr's startup hook, with the socket herdr gave it: only entries
     /// recorded on it, and a note of its line in each lead's mailbox unless its
-    /// watch runs or it stayed alive through a live handoff.
+    /// watch runs or it stayed alive through a live handoff, inside its sandbox.
     pub startup: Option<PathBuf>,
     /// The herdr server that ran the startup hook: the hook's parent.
     pub server: Option<u32>,
@@ -288,6 +288,7 @@ pub fn revive(
             }
             Claim::Free { .. } => None,
         };
+        let mut launch = None;
         let handoff_warnings = match (req.brokers_only, restarting, outcome.rearm_mut()) {
             (true, ..) => vec![],
             (false, Some(restarting), Some(rearm)) => {
@@ -300,6 +301,7 @@ pub fn revive(
             (false, ..) => rearm_lead(
                 herdr,
                 procs,
+                &*ledger,
                 req,
                 &record,
                 handoff.as_ref(),
@@ -307,12 +309,14 @@ pub fn revive(
                 &boot_wait_left,
                 waiting,
                 &mut outcome,
+                &mut launch,
             ),
         };
         drop(claim);
-        let line = outcome.line(&record);
+        let line = outcome.line(&record, launch.as_ref());
+        let unsandboxed = matches!(launch, Some(LiveLaunch::Unsandboxed { .. }));
         // Nobody reads a startup hook's output, so a lead's line goes to the
-        // shepherd's next watch unless its own watch already runs.
+        // shepherd's next watch unless its own watch already runs in its sandbox.
         let noted = req.startup.is_some()
             && !req.brokers_only
             && !req.dry_run
@@ -360,10 +364,11 @@ pub fn revive(
             revived.failed = true;
         }
         if noted
-            && !matches!(
-                outcome.rearm(),
-                Some(Rearm::WatchRunning | Rearm::HandedOff)
-            )
+            && (unsandboxed
+                || !matches!(
+                    outcome.rearm(),
+                    Some(Rearm::WatchRunning | Rearm::HandedOff)
+                ))
         {
             let text = format!("herdr's startup revive: {line}");
             let note = Entry::new(SystemTime::now(), Body::Note { text });
@@ -377,7 +382,8 @@ pub fn revive(
                 .map(|w| format!("warning {}: {w}", record.name)),
         );
         revived.failed |= matches!(outcome, Outcome::Failed { .. } | Outcome::Refused(_))
-            || outcome.rearm().is_some_and(Rearm::failed);
+            || outcome.rearm().is_some_and(Rearm::failed)
+            || launch.as_ref().is_some_and(refused);
         revived.lines.push(line);
     }
     Ok(revived)
@@ -542,16 +548,57 @@ pub fn live_handoff(
     Handoff::read(herdr, procs, server, warnings).is_some_and(|h| h.any_survived)
 }
 
+/// Whether a lead launched so mustn't be set to work.
+fn refused(launch: &LiveLaunch) -> bool {
+    matches!(launch, LiveLaunch::Unsandboxed { refused: true, .. })
+}
+
+/// How `record`'s live Claude in `pane` was launched. After a herdr restart
+/// the ledger names the Claude that ended until the resumed one's hook claims
+/// it, so while herdr runs the pane this waits for that, out of `boot_wait_left`.
+fn judged_launch(
+    herdr: &dyn Herdr,
+    procs: &dyn Procs,
+    ledger: &dyn Ledger,
+    req: &ReviveRequest,
+    record: &AgentRecord,
+    pane: &str,
+    boot_wait_left: &std::cell::Cell<Duration>,
+) -> LiveLaunch {
+    let began = Instant::now();
+    let mut record = record.clone();
+    loop {
+        if let Ok(mut entries) = ledger.entries()
+            && let Some(current) = entries.remove(&record.name)
+        {
+            record.process = current.process;
+        }
+        let claim_ended =
+            record.process.is_some() && crate::process::live(procs, record.process).is_none();
+        let unstarted =
+            || matches!(herdr.shell_pid(pane), Err(error) if error.is::<PaneNotFound>());
+        if !claim_ended || began.elapsed() >= boot_wait_left.get() || unstarted() {
+            break;
+        }
+        std::thread::sleep(req.poll_interval);
+    }
+    boot_wait_left.set(boot_wait_left.get().saturating_sub(began.elapsed()));
+    sandbox::live_launch(&req.paths, procs, &record)
+}
+
 /// Prompts a lead that is alive or just started, unless its watch is running,
 /// its session survived a live handoff, its handoff is waiting for a restart,
-/// or its pane shows a subagent's view. A worker is never prompted, only
+/// it runs outside a sandbox its herd requires, or its pane shows a subagent's
+/// view. A worker is never prompted, only
 /// named for a restart when its handoff is waiting.
 /// `waiting` is whether its handoff waits, when the caller already read it
-/// where no restart could change it.
+/// where no restart could change it. `launch` is set to how an alive lead's
+/// Claude was launched, prompted or not.
 #[allow(clippy::too_many_arguments)]
 fn rearm_lead(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
+    ledger: &dyn Ledger,
     req: &ReviveRequest,
     record: &AgentRecord,
     handoff: Option<&Handoff>,
@@ -559,8 +606,23 @@ fn rearm_lead(
     boot_wait_left: &std::cell::Cell<Duration>,
     waiting: Option<bool>,
     outcome: &mut Outcome,
+    launch: &mut Option<LiveLaunch>,
 ) -> Vec<String> {
     let mut warnings = vec![];
+    let no_wait = std::cell::Cell::new(Duration::ZERO);
+    let judge = |pane: &str, wait: &std::cell::Cell<Duration>| {
+        judged_launch(herdr, procs, ledger, req, record, pane, wait)
+    };
+    if let Outcome::Alive {
+        pane_id,
+        blocked: true,
+        ..
+    } = outcome
+        && record.is_lead()
+    {
+        // Its hook may claim it only once its question is answered.
+        *launch = Some(judge(pane_id, &no_wait));
+    }
     let alive = matches!(outcome, Outcome::Alive { .. });
     // A dry run judges the watch from where the lead would resume: a pane, or a new tab.
     let (pane, judged_in) = match outcome {
@@ -625,6 +687,14 @@ fn rearm_lead(
             };
             return warnings;
         }
+    }
+    if let (true, Some(pane)) = (alive, pane) {
+        let wait = if req.dry_run {
+            &no_wait
+        } else {
+            boot_wait_left
+        };
+        *launch = Some(judge(pane, wait));
     }
     let main_view = |pane| {
         let retry = format!("run loopherd revive --name {name}");
@@ -699,6 +769,9 @@ fn rearm_lead(
         (None, Ok(true)) => Rearm::WatchRunning,
         (None, Ok(false)) if handoff_waiting(&mut warnings) => handed_off_waiting(None),
         (None, Ok(false)) if stale.is_none() && handed_off(&mut warnings) => Rearm::HandedOff,
+        (None, Ok(false)) if launch.as_ref().is_some_and(refused) => {
+            Rearm::Unsandboxed { would: req.dry_run }
+        }
         (None, Ok(false)) => match pane.map(main_view).transpose() {
             Err(error) if error.is::<ShowsSubagentView>() => Rearm::SubagentView,
             Err(error) if req.dry_run => Rearm::Unchecked(error),
@@ -931,6 +1004,10 @@ enum Rearm {
         restarting: Restarting,
         would: bool,
     },
+    /// Runs outside the sandbox its herd requires, so it isn't set to work.
+    Unsandboxed {
+        would: bool,
+    },
     WouldSend,
     Sent,
     /// Text typed there would reach the subagent, not the lead.
@@ -983,6 +1060,8 @@ impl Rearm {
                     "not prompted"
                 }
             ),
+            Rearm::Unsandboxed { would: false } => " (not prompted to re-arm its watch)".into(),
+            Rearm::Unsandboxed { would: true } => " (would not prompt to re-arm its watch)".into(),
             Rearm::WouldSend => format!(" (would prompt: {REARM_PROMPT})"),
             Rearm::Sent => " (prompted to re-arm its watch)".into(),
             Rearm::SubagentView => format!(
@@ -1109,6 +1188,14 @@ enum Outcome {
     },
 }
 
+/// What a blocked lead's line says of its pane.
+fn asks(name: &str, pane_id: &str) -> String {
+    format!(
+        "its pane waits on a question of Claude's, so not prompted: answer it in pane {pane_id}, \
+         then run loopherd revive --name {name}"
+    )
+}
+
 impl Outcome {
     fn rearm(&self) -> Option<&Rearm> {
         match self {
@@ -1137,7 +1224,7 @@ impl Outcome {
         }
     }
 
-    fn line(&self, record: &AgentRecord) -> String {
+    fn line(&self, record: &AgentRecord, launch: Option<&LiveLaunch>) -> String {
         let name = &record.name;
         let (line, placed) = match self {
             Outcome::Skipped(reason) => (format!("skipped {name}: {reason}"), false),
@@ -1148,9 +1235,22 @@ impl Outcome {
                 rearm,
             } => {
                 let held = if *blocked && record.is_lead() {
-                    " (blocked, not prompted)".to_string()
+                    Some(format!("blocked: {}", asks(name, pane_id)))
                 } else {
-                    rearm.suffix(name)
+                    rearm.inner(name)
+                };
+                let (outside, unread) = match launch {
+                    Some(LiveLaunch::Unsandboxed { why, .. }) => (Some(why.clone()), None),
+                    Some(LiveLaunch::Unread(why)) => (
+                        None,
+                        Some(format!("its sandbox couldn't be checked: {why}")),
+                    ),
+                    Some(LiveLaunch::WithSettings) | None => (None, None),
+                };
+                let said: Vec<_> = [outside, held, unread].into_iter().flatten().collect();
+                let held = match said.is_empty() {
+                    true => String::new(),
+                    false => format!(" ({})", said.join("; ")),
                 };
                 (format!("alive {name} {pane_id}{held}"), true)
             }
@@ -1180,11 +1280,12 @@ impl Outcome {
                 rearm,
                 ..
             } => {
-                let verb = if *blocked { "blocked" } else { "resumed" };
-                (
-                    format!("{verb} {name} {pane_id}{}", rearm.suffix(name)),
-                    true,
-                )
+                let (verb, held) = match (*blocked, record.is_lead()) {
+                    (true, true) => ("blocked", format!(" ({})", asks(name, pane_id))),
+                    (true, false) => ("blocked", rearm.suffix(name)),
+                    (false, _) => ("resumed", rearm.suffix(name)),
+                };
+                (format!("{verb} {name} {pane_id}{held}"), true)
             }
             Outcome::Failed { step, error } => (format!("failed {name}: {step}: {error:#}"), false),
         };
@@ -1872,6 +1973,74 @@ mod tests {
 
     fn herdr() -> FakeHerdr {
         FakeHerdr::new(&[("w1", "loopherd")])
+    }
+
+    thread_local! {
+        /// The leads [`lead`] made, whose Claudes [`LeadClaudes`] shows by index.
+        static LEADS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+    }
+    const LEAD_CLAUDES: u32 = 9000;
+    const LEAD_CLAUDE_START: u64 = 300;
+
+    /// `procs`, and each [`lead`]'s claimed Claude, launched with its settings.
+    struct LeadClaudes<'a>(&'a dyn Procs);
+
+    impl LeadClaudes<'_> {
+        fn lead(pid: u32) -> Option<String> {
+            let at = pid.checked_sub(LEAD_CLAUDES)? as usize;
+            LEADS.with_borrow(|leads| leads.get(at).cloned())
+        }
+    }
+
+    impl Procs for LeadClaudes<'_> {
+        fn exe(&self, pid: u32) -> Option<PathBuf> {
+            self.0.exe(pid)
+        }
+        fn parent(&self, pid: u32) -> Option<u32> {
+            self.0.parent(pid)
+        }
+        fn start(&self, pid: u32) -> Option<u64> {
+            match Self::lead(pid) {
+                Some(_) => Some(LEAD_CLAUDE_START),
+                None => self.0.start(pid),
+            }
+        }
+        fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+            match Self::lead(pid) {
+                Some(name) => Some(sandboxed_args(&name)),
+                None => self.0.cmdline(pid),
+            }
+        }
+        fn resolve(&self, pid: u32, path: &str) -> Option<PathBuf> {
+            self.0.resolve(pid, path)
+        }
+    }
+
+    /// Not through [`own_paths`], which writes herd `h`'s file afresh.
+    fn own_settings_file(lead: &str) -> PathBuf {
+        let root = own_reports_dir().join("loopherd");
+        let paths = Paths::configured(&root.join("config"), &root.join("state"));
+        sandbox::settings_file(&paths, lead)
+    }
+
+    fn sandboxed_args(lead: &str) -> Vec<String> {
+        let settings = own_settings_file(lead);
+        vec![
+            CLAUDE.into(),
+            "--settings".into(),
+            settings.display().to_string(),
+        ]
+    }
+
+    /// [`super::revive`], seeing each [`lead`]'s Claude beside `procs`.
+    fn revive(
+        herdr: &dyn Herdr,
+        procs: &dyn Procs,
+        ledger: &mut dyn Ledger,
+        req: &ReviveRequest,
+        live: &dyn Fn(&str) -> String,
+    ) -> Result<Revived> {
+        super::revive(herdr, &LeadClaudes(procs), ledger, req, live)
     }
 
     fn run(herdr: &FakeHerdr, ledger: &mut MemLedger, req: &ReviveRequest) -> (String, i32) {
@@ -3865,7 +4034,15 @@ mod tests {
 
     /// Lead `name` of herd `h`, as `loopherd lead` keeps and records it.
     fn lead(name: &str, cwd: &Path) -> AgentRecord {
-        let record = unkept_lead(name, cwd);
+        let mut record = unkept_lead(name, cwd);
+        let at = LEADS.with_borrow_mut(|leads| {
+            leads.push(name.into());
+            leads.len() - 1
+        });
+        record.process = Some(Process {
+            pid: LEAD_CLAUDES + u32::try_from(at).unwrap(),
+            start: LEAD_CLAUDE_START,
+        });
         let kept = sandbox::Lead {
             herd: "h".into(),
             args: record.claude_args.clone(),
@@ -4399,6 +4576,331 @@ mod tests {
             )
         );
         assert!(herdr.prompts().is_empty());
+    }
+
+    /// lead-h's claimed Claude, pid 30 of [`FakeProcs::pane`].
+    const CLAIMED: Process = Process {
+        pid: 30,
+        start: 300,
+    };
+
+    /// lead-h, alive with its own shell, its claimed Claude running `args`.
+    struct LiveLead {
+        herdr: FakeHerdr,
+        procs: FakeProcs,
+        ledger: MemLedger,
+        state: tempfile::TempDir,
+        _cwd: tempfile::TempDir,
+    }
+
+    fn live_lead(args: Option<&[&str]>) -> LiveLead {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = lead_herdr(Some(20));
+        herdr.socket = Some("/run/dev.sock".into());
+        let mut procs = FakeProcs::pane();
+        if let Some(args) = args {
+            procs.set_cmdline(30, args);
+        }
+        let mut record = dev(lead("lead-h", cwd.path()));
+        record.process = Some(CLAIMED);
+        LiveLead {
+            herdr,
+            procs,
+            ledger: ledger([record]),
+            state: tempfile::tempdir().unwrap(),
+            _cwd: cwd,
+        }
+    }
+
+    /// As herdr resumes it.
+    const BARE: &[&str] = &[CLAUDE, "--resume", "sess-lead-h"];
+
+    impl LiveLead {
+        fn by_hand(&self) -> ReviveRequest {
+            ReviveRequest {
+                startup: None,
+                server: None,
+                ..startup(self.state.path())
+            }
+        }
+
+        fn revive(&mut self, req: &ReviveRequest) -> (String, i32) {
+            revive(&self.herdr, &self.procs, &mut self.ledger, req, &|s| {
+                s.to_string()
+            })
+            .unwrap()
+            .report()
+        }
+
+        fn notes(&self) -> Vec<String> {
+            notes(self.state.path(), "lead-h")
+        }
+    }
+
+    /// What a bare lead-h's line says first.
+    fn outside() -> String {
+        format!(
+            "running outside its sandbox: its Claude, pid 30, was started without --settings {}; \
+             quit its Claude, then run loopherd revive --name lead-h",
+            own_settings_file("lead-h").display()
+        )
+    }
+
+    fn set_lead_switch(switch: &str) {
+        let herd = own_paths().config_dir().join("herds/h.toml");
+        fs::write(
+            herd,
+            format!(
+                "repo = {:?}\n[lead]\nprompt = \"go\"\n{switch}\n",
+                own_repo()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_bare_resumed_lead_is_reported_outside_its_sandbox_and_not_prompted() {
+        for by_hand in [true, false] {
+            let mut lead = live_lead(Some(BARE));
+            let req = match by_hand {
+                true => lead.by_hand(),
+                false => startup(lead.state.path()),
+            };
+
+            let (out, code) = lead.revive(&req);
+
+            let line = format!(
+                "alive lead-h w1:p1 ({}; not prompted to re-arm its watch)",
+                outside()
+            );
+            assert_eq!((out.as_str(), code), (line.as_str(), 1));
+            assert!(lead.herdr.prompts().is_empty());
+            let noted = match by_hand {
+                true => vec![],
+                false => vec![format!("herdr's startup revive: {line}")],
+            };
+            assert_eq!(lead.notes(), noted);
+        }
+    }
+
+    #[test]
+    fn a_dry_run_says_a_bare_lead_would_not_be_prompted() {
+        let mut lead = live_lead(Some(BARE));
+        let req = ReviveRequest {
+            dry_run: true,
+            ..lead.by_hand()
+        };
+
+        let (out, code) = lead.revive(&req);
+
+        let line = format!(
+            "alive lead-h w1:p1 ({}; would not prompt to re-arm its watch)",
+            outside()
+        );
+        assert_eq!((out, code), (line, 1));
+    }
+
+    #[test]
+    fn a_live_lead_with_its_settings_is_prompted_as_before() {
+        let args = sandboxed_args("lead-h");
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let mut lead = live_lead(Some(&args));
+
+        let (out, code) = lead.revive(&lead.by_hand());
+
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p1 (prompted to re-arm its watch)", 0)
+        );
+        assert_eq!(lead.herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn a_lead_whose_command_line_cant_be_judged_is_prompted_and_its_line_says_so() {
+        for (process, why) in [
+            (
+                Some(CLAIMED),
+                "can't read the command line of its Claude, pid 30",
+            ),
+            (None, "no Claude process is claimed for it"),
+        ] {
+            let mut lead = live_lead(None);
+            lead.ledger.0.get_mut("lead-h").unwrap().process = process;
+
+            let (out, code) = lead.revive(&lead.by_hand());
+
+            let line = format!(
+                "alive lead-h w1:p1 (prompted to re-arm its watch; its sandbox couldn't be \
+                 checked: {why})"
+            );
+            assert_eq!((out, code), (line, 0));
+            assert_eq!(lead.herdr.prompts(), rearmed("lead-h"));
+        }
+    }
+
+    #[test]
+    fn a_lead_whose_new_claude_is_never_claimed_is_prompted_once_the_boot_wait_ends() {
+        let mut lead = live_lead(Some(BARE));
+        lead.ledger.0.get_mut("lead-h").unwrap().process = Some(Process {
+            pid: 30,
+            start: 299,
+        });
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_millis(20),
+            ..lead.by_hand()
+        };
+
+        let (out, code) = lead.revive(&req);
+
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "alive lead-h w1:p1 (prompted to re-arm its watch; its sandbox couldn't be \
+                 checked: its claimed Claude, pid 30, has ended)",
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_bare_lead_whose_hook_claims_it_during_the_revive_is_judged_not_prompted() {
+        /// The ledger's entry names the Claude herdr's restart ended until its third read.
+        struct ClaimedLate(MemLedger, std::cell::Cell<u32>);
+        impl Ledger for ClaimedLate {
+            fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
+                self.1.set(self.1.get() + 1);
+                let mut entries = self.0.entries()?;
+                if self.1.get() < 3 {
+                    entries.get_mut("lead-h").unwrap().process = Some(Process {
+                        pid: 30,
+                        start: 299,
+                    });
+                }
+                Ok(entries)
+            }
+            fn record(&mut self, record: AgentRecord) -> Result<()> {
+                self.0.record(record)
+            }
+            fn update(
+                &mut self,
+                name: &str,
+                change: &mut dyn FnMut(&mut AgentRecord) -> Result<()>,
+            ) -> Result<AgentRecord> {
+                self.0.update(name, change)
+            }
+            fn remove_herd(
+                &mut self,
+                herd: &str,
+                before: &mut dyn FnMut(&[String]) -> Result<()>,
+            ) -> Result<crate::ledger::RemovedHerd> {
+                self.0.remove_herd(herd, before)
+            }
+            fn started(
+                &mut self,
+                mailboxes: &dyn Mailboxes,
+                name: &str,
+                at: SystemTime,
+                resumed: bool,
+            ) -> Result<Option<String>> {
+                self.0.started(mailboxes, name, at, resumed)
+            }
+        }
+        let lead = live_lead(Some(BARE));
+        let req = ReviveRequest {
+            settle_timeout: Duration::from_secs(60),
+            ..lead.by_hand()
+        };
+        let mut ledger = ClaimedLate(lead.ledger, Default::default());
+
+        let revived = revive(&lead.herdr, &lead.procs, &mut ledger, &req, &|s| {
+            s.to_string()
+        })
+        .unwrap();
+
+        assert!(revived.lines[0].contains(&outside()), "{revived:?}");
+        assert!(lead.herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_startup_revive_notes_a_bare_lead_whose_handoff_waits() {
+        let mut lead = live_lead(Some(BARE));
+        let req = startup(lead.state.path());
+        hand_off(&req, "lead-h", None);
+
+        let (out, code) = lead.revive(&req);
+
+        let line = format!(
+            "alive lead-h w1:p1 ({}; lead-h handed off, so not prompted: loopherd restart lead-h \
+             once its herd resumes)",
+            outside()
+        );
+        assert_eq!((out.as_str(), code), (line.as_str(), 1));
+        assert!(lead.herdr.prompts().is_empty());
+        assert_eq!(lead.notes(), [format!("herdr's startup revive: {line}")]);
+    }
+
+    #[test]
+    fn a_startup_revive_notes_a_bare_lead_whose_own_watch_runs() {
+        let mut lead = live_lead(Some(BARE));
+        let _watch = hold_watch(lead.state.path(), "lead-h");
+
+        let (out, code) = lead.revive(&startup(lead.state.path()));
+
+        let line = format!("alive lead-h w1:p1 ({}; watch running)", outside());
+        assert_eq!((out.as_str(), code), (line.as_str(), 1));
+        assert_eq!(lead.notes(), [format!("herdr's startup revive: {line}")]);
+    }
+
+    #[test]
+    fn a_bare_lead_at_a_question_is_reported_outside_its_sandbox_and_where_to_answer() {
+        let mut lead = live_lead(Some(BARE));
+        lead.herdr.set_status("lead-h", AgentStatus::Blocked);
+
+        let (out, code) = lead.revive(&lead.by_hand());
+
+        let line = format!(
+            "alive lead-h w1:p1 ({}; blocked: its pane waits on a question of Claude's, so not \
+             prompted: answer it in pane w1:p1, then run loopherd revive --name lead-h)",
+            outside()
+        );
+        assert_eq!((out, code), (line, 1));
+        assert!(lead.herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn a_bare_lead_its_herd_lets_run_unsandboxed_is_reported_and_still_prompted() {
+        let mut lead = live_lead(Some(BARE));
+        let req = lead.by_hand();
+        set_lead_switch("sandbox = \"prefer\"");
+
+        let (out, code) = lead.revive(&req);
+
+        let line = format!(
+            "alive lead-h w1:p1 ({}; prompted to re-arm its watch)",
+            outside()
+        );
+        assert_eq!((out, code), (line, 0));
+        assert_eq!(lead.herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn on_native_windows_a_live_lead_is_prompted_only_where_its_herd_can_run_one() {
+        for (switch, prompted) in [("sandbox = \"prefer\"", true), ("", false)] {
+            let mut lead = live_lead(Some(BARE));
+            let mut req = lead.by_hand();
+            req.paths.native_windows = true;
+            set_lead_switch(switch);
+
+            let (out, code) = lead.revive(&req);
+
+            let says = match prompted {
+                true => "running without its settings",
+                false => "Claude Code has no sandbox on native Windows",
+            };
+            assert!(out.contains(says), "{out}");
+            assert_eq!(code, i32::from(!prompted), "{out}");
+            assert_eq!(!lead.herdr.prompts().is_empty(), prompted, "{out}");
+        }
     }
 
     #[test]
@@ -6687,7 +7189,14 @@ mod tests {
         herdr.startup = Startup::BlockedThenIdle;
         let mut ledger = ledger([lead("lead-h", cwd.path())]);
         let (out, code) = run(&herdr, &mut ledger, &request());
-        assert_eq!((out.as_str(), code), ("blocked lead-h w1:p1", 0));
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "blocked lead-h w1:p1 (its pane waits on a question of Claude's, so not prompted: \
+                 answer it in pane w1:p1, then run loopherd revive --name lead-h)",
+                0
+            )
+        );
         assert_eq!(herdr.agent("lead-h").unwrap().status, AgentStatus::Blocked);
         assert!(herdr.prompts().is_empty());
     }
@@ -6701,7 +7210,11 @@ mod tests {
         let (out, code) = run(&herdr, &mut ledger, &request());
         assert_eq!(
             (out.as_str(), code),
-            ("alive lead-h w1:p4 (blocked, not prompted)", 0)
+            (
+                "alive lead-h w1:p4 (blocked: its pane waits on a question of Claude's, so not \
+                 prompted: answer it in pane w1:p4, then run loopherd revive --name lead-h)",
+                0
+            )
         );
         assert!(herdr.prompts().is_empty());
     }
