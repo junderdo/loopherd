@@ -56,7 +56,15 @@ through WSL2 interop), which the sandbox closes and the first failing call
 shows (D105); ask the human. On macOS every gh call fails with
 `x509: OSStatus -26276` unless your herd sets
 `[lead] weaker_network_isolation = true`, which only the human does (D488);
-git over https still works. The
+git over https still works. A `gh`
+token that expires (what `gh auth login` makes since gh 2.108) can't be
+renewed from inside the sandbox, as gh's own folders aren't writable
+there, so your broker has gh renew it outside, every 3 minutes (D511).
+When gh and `git fetch` fail with HTTP 401, your broker isn't running or
+its renewal failed, which it notes once in your mailbox for the shepherd:
+ask for `loopherd revive --name <you>`, or for the human to run
+`gh auth login`. With `gh auth login --no-expiring` the human gets a token
+that never needs this. The
 sandbox gives you no Unix sockets (Seatbelt on macOS; on Linux and WSL2,
 Claude Code's seccomp filter, where present), so `herdr`, an ssh agent and WSL2's Windows programs fail
 inside it (`Operation not permitted`), unless your herd sets

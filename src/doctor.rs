@@ -1958,6 +1958,53 @@ pub trait TokenReads {
     fn login(&self, token: &Path) -> Result<String>;
 }
 
+/// Whether this machine's gh holds a token that expires for an account.
+pub trait ExpiringTokens {
+    /// Asks about `account`, or gh's active one, without renewing its token.
+    fn expires(&self, account: Option<&str>) -> bool;
+}
+
+/// A warning for each lead on the herdr at `here` whose gh token expires while
+/// no broker runs to renew it, as its sandbox stops its own gh doing (D511).
+pub fn expiring_token_checks(
+    setup: &Setup,
+    only: Option<&str>,
+    here: Option<&Path>,
+    tokens: &dyn ExpiringTokens,
+) -> Vec<Check> {
+    let ledger = setup.authority.ledger();
+    // An unreadable ledger fails in state_checks.
+    let entries = ledger.entries().unwrap_or_default();
+    let unserved = entries.values().filter(|r| {
+        !r.retired
+            && r.is_lead()
+            && only.is_none_or(|herd| r.herd.as_deref() == Some(herd))
+            && r.hosted_elsewhere(ledger.host()).is_none()
+            && here.is_none_or(|here| !elsewhere(Some(here), r))
+            && !crate::broker::running(&setup.paths, &r.name)
+    });
+    unserved
+        .filter_map(|lead| {
+            let account = crate::gh_renewal::account(&setup.paths, lead.herd.as_deref()?)?;
+            let name = &lead.name;
+            tokens.expires(account.as_deref()).then(|| {
+                let whose = account.unwrap_or("gh's active account".into());
+                warning(
+                    &format!("gh token {name}"),
+                    format!(
+                        "the gh token {name} uses, {whose}'s, expires, and no broker is running \
+                         to renew it, so its gh and git fetch fail with HTTP 401 once it has"
+                    ),
+                    format!(
+                        "loopherd revive --name {name}, or gh auth login --no-expiring for a \
+                         token that doesn't expire"
+                    ),
+                )
+            })
+        })
+        .collect()
+}
+
 /// A warning for each credentials lead whose stored token GitHub refuses
 /// the reads `loopherd land` needs, or was made under another GitHub user than
 /// the herd's gh account, whose claims alone the claim check counts (D313). A
@@ -7876,6 +7923,7 @@ mod tests {
                 path: None,
                 elsewhere: None,
                 reserve: None,
+                gh: None,
             };
             let poll = Duration::from_millis(10);
             crate::broker::serve(
@@ -7922,6 +7970,69 @@ mod tests {
             })
             .unwrap();
         serving.join().unwrap().unwrap();
+    }
+
+    struct Expiring(&'static [Option<&'static str>]);
+
+    impl ExpiringTokens for Expiring {
+        fn expires(&self, account: Option<&str>) -> bool {
+            self.0.contains(&account)
+        }
+    }
+
+    #[test]
+    fn a_lead_with_no_broker_whose_gh_token_expires_is_warned() {
+        let m = machine(&ALL);
+        let herds = [
+            ("h", "", "gh_account = \"acme\"\n"),
+            ("plain", "", ""),
+            ("lasting", "", "gh_account = \"bob\"\n"),
+            ("own", "merge_guard = \"credentials\"\n", ""),
+            ("up", "", ""),
+        ];
+        let mut leads = vec![];
+        for (herd, lead, top) in herds {
+            let repo = m.herd(herd);
+            let repo = repo.to_str().unwrap();
+            m.herd_file(
+                herd,
+                &format!("{top}repo = {repo:?}\n[lead]\nprompt = \"go\"\n{lead}"),
+            );
+            let mut lead = member(&format!("lead-{herd}"), herd, "w1:p1", None);
+            lead.role = Some(crate::ledger::Role::Lead);
+            leads.push(lead);
+        }
+        let mut retired = leads[0].clone();
+        retired.name = "lead-old".into();
+        retired.retired = true;
+        leads.push(retired);
+        m.ledger(&leads);
+        let _serving = crate::broker::stand_in(m.paths(), "lead-up");
+        let setup = m.setup.as_ref().unwrap();
+        let warned = |only: Option<&str>| -> Vec<String> {
+            let tokens = Expiring(&[Some("acme"), None]);
+            expiring_token_checks(setup, only, None, &tokens)
+                .iter()
+                .map(|c| format!("{}: {}; {}", c.name, c.detail, c.fix.as_deref().unwrap()))
+                .collect()
+        };
+        let warning = |lead: &str, whose: &str| {
+            format!(
+                "gh token {lead}: the gh token {lead} uses, {whose}'s, expires, and no broker is \
+                 running to renew it, so its gh and git fetch fail with HTTP 401 once it has; \
+                 loopherd revive --name {lead}, or gh auth login --no-expiring for a token that \
+                 doesn't expire"
+            )
+        };
+
+        assert_eq!(
+            warned(None),
+            [
+                warning("lead-h", "acme"),
+                warning("lead-plain", "gh's active account")
+            ]
+        );
+        assert_eq!(warned(Some("h")), [warning("lead-h", "acme")]);
     }
 
     #[test]
