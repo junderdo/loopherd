@@ -42,6 +42,7 @@ use crate::shepherd_mail;
 use crate::stall;
 use crate::status;
 
+pub mod loop_checks;
 mod scope;
 use scope::Scope;
 
@@ -75,6 +76,14 @@ pub mod line {
     pub const NO_START: &str = "no start after handoff";
     /// After a herd's name: an LFS lock of this git user's the lock ledger lacks.
     pub const UNRECORDED_LOCK: &str = "unrecorded lock";
+    /// `herd`'s whole `out of work` line, with how many tasks feed refuses.
+    pub fn out_of_work(herd: &str, refused: usize) -> String {
+        match refused {
+            0 => format!("{herd} {OUT_OF_WORK}"),
+            1 => format!("{herd} {OUT_OF_WORK}  but for 1 task feed refuses"),
+            n => format!("{herd} {OUT_OF_WORK}  but for {n} tasks feed refuses"),
+        }
+    }
     #[cfg(test)]
     pub const ALL: [&str; 19] = [
         PAUSED,
@@ -202,6 +211,8 @@ pub struct BesideWake {
     pub lines: Vec<String>,
     /// The phone's messages in them, which print last.
     pub messages: Vec<String>,
+    /// What among `lines` waits on the human here, which `mark_read` notifies of.
+    pub waiting: Vec<Waiting>,
     /// Marks both read, once printed.
     pub mark_read: Box<MarkRead>,
 }
@@ -808,9 +819,11 @@ pub fn watch(
                     .map(|line| tag_actor(line, &entries, req, ledger.host()))
                     .collect();
             }
+            let followed_waiting = followed.iter().flat_map(|followed| &followed.waiting);
+            let first_waiting = waiting.iter().chain(followed_waiting).next();
             // A lead relays its workers' questions as its own reports, which label its pane.
             if let (true, Reader::Shepherd(_), Some(pane), Some(first)) =
-                (req.pane_label, &reader, req.own_pane, waiting.first())
+                (req.pane_label, &reader, req.own_pane, first_waiting)
                 && member_of_own_pane(
                     &ledger.entries()?,
                     pane,
@@ -1275,8 +1288,6 @@ impl HerdRound<'_> {
                 .as_ref()
                 .filter(|_| after_merge)
                 .map(|found| merges_of(&worker, found));
-            let due = after_merge
-                && (worker.after_merge.is_none() || matches!(merges, Some(MergeState::Due(_))));
             // Feed keeps, done or not, a member whose after_merge is due or unnoted.
             let kept = match worker.after_merge.as_ref() {
                 Some(&AfterMerge::Pending { owner }) => {
@@ -1295,9 +1306,7 @@ impl HerdRound<'_> {
             if done == Some(Ok(true)) && !kept {
                 retiring.push(worker.name.clone());
             }
-            // An attended member's stops wake nothing, so its merge must, done or not.
-            let announced = due || worker.attended.is_some();
-            if merged == Some(Ok(true)) && (announced || matches!(done, None | Some(Ok(false)))) {
+            if merge_is_news(&worker, found.as_ref(), after_merge, || done.clone()) {
                 let line = format!("{} {}", worker.name, line::MERGED);
                 let later = found.as_ref().and_then(|found| later_prs(&worker, found));
                 // Keyed alike by both watches, so whichever prints first wins.
@@ -2367,6 +2376,23 @@ fn later_prs(worker: &AgentRecord, found: &Found) -> Option<BTreeSet<u64>> {
     }
 }
 
+/// Whether what `worker`'s merged check `found` is a `merged` line: it merged,
+/// and feed has its after_merge to run or, by its `done` check, won't retire it.
+/// An attended member's stops wake nothing, so its merge must, done or not.
+fn merge_is_news(
+    worker: &AgentRecord,
+    found: Option<&Found>,
+    after_merge: bool,
+    done: impl FnOnce() -> Option<Result<bool, Unchecked>>,
+) -> bool {
+    let Some(found @ Ok(Some(_))) = found else {
+        return false;
+    };
+    let due = after_merge
+        && (worker.after_merge.is_none() || matches!(merges_of(worker, found), MergeState::Due(_)));
+    due || worker.attended.is_some() || matches!(done(), None | Some(Ok(false)))
+}
+
 /// `key`, told apart for a `later` merge from the one already said under it.
 fn keyed_by_prs(key: String, later: &Option<BTreeSet<u64>>) -> String {
     match later {
@@ -2621,12 +2647,7 @@ impl Fired {
         out: bool,
     ) -> Option<Event> {
         let key = format!("{herd} {}", line::OUT_OF_WORK);
-        let line = match misnamed {
-            0 => key.clone(),
-            1 => format!("{key}  but for 1 task feed refuses"),
-            n => format!("{key}  but for {n} tasks feed refuses"),
-        };
-        self.since_newest_member(key, line, herd, entries, out)
+        self.since_newest_member(key, line::out_of_work(herd, misnamed), herd, entries, out)
     }
 
     /// A streak keyed `base` and the newest of `herd`'s members in `entries`,
@@ -2752,12 +2773,16 @@ fn keys_under(text: &str, header: &str) -> Option<HashSet<String>> {
     Some(keys)
 }
 
-fn since_newest_member(base: &str, herd: &str, entries: &BTreeMap<String, AgentRecord>) -> String {
-    let newest = (entries.values())
+/// When the newest of `herd`'s members that count against its `max` was created.
+fn newest_member<'a>(herd: &str, entries: &'a BTreeMap<String, AgentRecord>) -> Option<&'a str> {
+    (entries.values())
         .filter(|e| e.herd.as_deref() == Some(herd) && !e.slotless())
         .map(|e| e.created.as_str())
-        .max();
-    match newest {
+        .max()
+}
+
+fn since_newest_member(base: &str, herd: &str, entries: &BTreeMap<String, AgentRecord>) -> String {
+    match newest_member(herd, entries) {
         Some(created) => format!("{base} since {created}"),
         None => base.to_string(),
     }
@@ -10774,6 +10799,90 @@ mod tests {
         }
     }
 
+    impl Checked {
+        /// What the publishing machine's check of the herd's loop finds.
+        fn loop_found(&self) -> loop_checks::Loop {
+            let ground = loop_checks::Ground {
+                paths: &self.paths,
+                ledger: &self.ledger,
+                paused: &self.paused,
+                lead_starting: &|_| false,
+            };
+            ground.check("cards", Duration::from_secs(5)).unwrap()
+        }
+
+        fn found_out_of_work(&self) -> Option<Option<usize>> {
+            let found = self.loop_found().out_of_work;
+            found.map(|out| out.map(|out| out.refused))
+        }
+    }
+
+    #[test]
+    fn a_loop_check_finds_a_herd_out_of_work_when_the_shepherds_watch_says_it_is() {
+        let mut world = Checked::with_backlog("");
+        assert_eq!(world.found_out_of_work(), Some(None), "it has a lead");
+        world.retire("lead-cards");
+        assert_eq!(world.found_out_of_work(), Some(None), "a worker is open");
+        world.retire("lh-1");
+        assert_eq!(world.found_out_of_work(), Some(Some(0)));
+        world.touch("unready", "7 needs spec\n");
+        assert_eq!(world.found_out_of_work(), Some(None), "a card is unready");
+        world.touch("unready", "");
+        world.touch("tasks", "2\n");
+        assert_eq!(world.found_out_of_work(), Some(None), "a card is claimable");
+        world.touch("tasks", "LH-2\n");
+        assert_eq!(world.found_out_of_work(), Some(Some(1)), "feed refuses one");
+
+        world.pause();
+        assert_eq!(world.found_out_of_work(), None, "it is paused");
+        world.resume();
+        world.edit_herd(|h| h.replace("\"cat unready\"", "\"exit 3\""));
+        assert_eq!(world.found_out_of_work(), None, "its backlog fails");
+        assert_eq!(
+            world.loop_found().failed,
+            ["backlog \"exit 3\": failed (exit status: 3)"]
+        );
+    }
+
+    #[test]
+    fn a_loop_check_tells_a_streak_by_the_newest_member_and_prints_and_records_nothing() {
+        let mut world = Checked::unled();
+        let first = world.loop_found();
+        assert_eq!(world.loop_found(), first);
+        world.spawn_and_retire("lh-2");
+        assert_ne!(world.loop_found().out_of_work, first.out_of_work);
+
+        assert_eq!(world.shepherd().unwrap(), ["cards out of work"]);
+    }
+
+    #[test]
+    fn a_loop_check_finds_the_merges_the_shepherds_watch_says() {
+        let prs = |world: &Checked| {
+            let found = world.loop_found().merged.remove("lh-1");
+            found.map(|merged| Vec::from_iter(merged.prs))
+        };
+        let mut world =
+            Checked::with_template("done = \"test -f done-{n}\"\nmerged = \"cat prs | grep .\"\n");
+        world.retire("lead-cards");
+        assert_eq!(prs(&world), None, "nothing merged");
+        world.touch("prs", "1181\n");
+        assert_eq!(prs(&world), Some(vec![]));
+        world.touch("done-1", "");
+        assert_eq!(prs(&world), None, "feed retires it");
+
+        world.edit_herd(|herd| format!("after_merge = [\"true\"]\n{herd}"));
+        assert_eq!(prs(&world), Some(vec![]), "its after_merge is due");
+        let lh_1 = world.ledger.0.get_mut("lh-1").unwrap();
+        lh_1.after_merge = Some(AfterMerge::Noted);
+        lh_1.merged_prs = [1181].into();
+        assert_eq!(prs(&world), None);
+        world.touch("prs", "1181\n1195\n");
+        assert_eq!(prs(&world), Some(vec![1195]));
+
+        world.ledger.0.get_mut("lh-1").unwrap().host = Some("laptop".into());
+        assert_eq!(prs(&world), None, "its own host checks it");
+    }
+
     fn kept_by_bob(herd: &str) -> Option<String> {
         (herd == "cards").then(|| "bob".to_string())
     }
@@ -12348,6 +12457,7 @@ mod tests {
             (!self.lines.is_empty()).then(|| BesideWake {
                 lines: std::mem::take(&mut self.lines),
                 messages: vec!["message 1 of alpha: hi".into()],
+                waiting: vec![],
                 mark_read: Box::new(move |_| {
                     marked.set(true);
                     Ok(())

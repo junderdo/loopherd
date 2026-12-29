@@ -471,6 +471,8 @@ impl HerdLog for RemoteLog {
             herds: serde_json::from_value(herds.clone()).map_err(undecodable)?,
             self_hosted: reply["self_hosted"] == json!(true),
             published_by: serde_json::from_value(reply["published_by"].clone()).unwrap_or_default(),
+            published_by_you: serde_json::from_value(reply["published_by_you"].clone())
+                .unwrap_or_default(),
             now: reply["now"]
                 .as_str()
                 .and_then(|now| humantime::parse_rfc3339(now).ok()),

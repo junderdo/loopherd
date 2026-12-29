@@ -2462,10 +2462,22 @@ fn joined_with(
     pinned: bool,
     pair: &[&str],
 ) -> String {
+    joined_as("laptop", desktop, laptop, url, pinned, pair)
+}
+
+/// As [`joined_with`], pairing `laptop` as `device`.
+fn joined_as(
+    device: &str,
+    desktop: &Machine,
+    laptop: &Machine,
+    url: &str,
+    pinned: bool,
+    pair: &[&str],
+) -> String {
     let (said, err, code) = desktop.run(pair, "");
     assert_eq!(code, Some(0), "{err}");
     let pin = pin_in(&said);
-    let mut args = vec!["join", url, "--device", "laptop"];
+    let mut args = vec!["join", url, "--device", device];
     if pinned {
         args.extend(["--pin", &pin]);
     }
@@ -3308,6 +3320,153 @@ fn a_shepherd_replies_to_a_claimed_phone_message_from_the_host_and_a_joined_mach
         err.contains("replying to a phone message is the shepherd's"),
         "{err}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_keepers_joined_machine_prints_a_merge_untagged_and_notifies_of_a_question_from_there() {
+    let desktop = desktop_with_a_herd();
+    let prs = desktop.0.path().join("prs");
+    std::fs::write(&prs, "").unwrap();
+    let definition = format!(
+        "repo = {:?}\nworkspace = \"w\"\nkeeper = \"alice\"\n[template.card]\nparams = [\"n\"]\n\
+         name = \"lh-{{n}}\"\nprompt = \"work\"\nmerged = \"grep . '{}'\"\n",
+        desktop.0.path(),
+        prs.display()
+    );
+    std::fs::write(desktop.config().join("herds/alpha.toml"), definition).unwrap();
+    let ledger = desktop.state().join("ledger.json");
+    let mut members: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    members["lh-1"]["template"] = "card".into();
+    members["lh-1"]["params"] = serde_json::json!({"n": "1"});
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    let (served, url) = serve(&desktop);
+    let machine_of = |person: &str| {
+        let laptop = Machine::new();
+        let told = laptop.0.path().join("told");
+        let command = laptop.bin().join("tell-human");
+        std::fs::create_dir_all(laptop.bin()).unwrap();
+        fakes::executable(
+            &command,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 3\n", told.display()),
+        );
+        let pair = ["pair", "--person", person];
+        joined_as(&format!("{person}s"), &desktop, &laptop, &url, true, &pair);
+        let config = laptop.config().join("config.toml");
+        let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+        text.push_str(&format!(
+            "\n[notify]\nenabled = true\nherdr = false\n\
+             command = \"{} {{kind}} {{herd}} {{member}} {{text}}\"\n",
+            command.display()
+        ));
+        std::fs::write(&config, text).unwrap();
+        status_once(&laptop, "working");
+        let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+        assert_eq!(code, Some(2), "{out}{err}");
+        (laptop, told)
+    };
+    let (alices, alice_told) = machine_of("alice");
+    let (bobs, bob_told) = machine_of("bob");
+    drop(served);
+
+    std::fs::write(&prs, "7\n").unwrap();
+    report(&desktop, "question", "which base?");
+    let (_served, _) = serve_on(&desktop, url.strip_prefix("https://").unwrap());
+    // One wake may hold the question alone.
+    let seen = |laptop: &Machine| {
+        let mut seen = String::new();
+        for _ in 0..3 {
+            seen += &laptop.run_loopherd(&["watch", "--timeout", "20"], "").0;
+            if seen.contains("lh-1 merged") && seen.contains("which base?") {
+                break;
+            }
+        }
+        seen
+    };
+
+    let lines = seen(&alices);
+    assert!(lines.contains("lh-1 merged\n"), "{lines}");
+    assert_eq!(
+        once_written(&alice_told, 1),
+        "question alpha lh-1 which base?\n"
+    );
+    let bobs_lines = seen(&bobs);
+    assert!(
+        bobs_lines.contains("lh-1 merged (keeper: alice)\n"),
+        "{bobs_lines}"
+    );
+    assert!(bobs_lines.contains("which base?"), "{bobs_lines}");
+    assert!(!bob_told.exists(), "only the keeper is notified");
+
+    // The wake after the question's says that its notification failed.
+    let mut said = lines;
+    if !said.contains("notify command failed") {
+        said = alices.run_loopherd(&["watch", "--timeout", "20"], "").0;
+    }
+    assert!(said.contains("notify command failed (exit 3)"), "{said}");
+    let (said, _, code) = alices.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!((said.as_str(), code), ("", Some(2)), "it is said once");
+
+    let late = Machine::new();
+    let pair = ["pair", "--person", "alice"];
+    joined_as("alices-2", &desktop, &late, &url, true, &pair);
+    let (said, err, code) = late.run_loopherd(&["watch", "--timeout", "20"], "");
+    assert_eq!((said.as_str(), code), ("lh-1 merged\n", Some(0)), "{err}");
+    let (said, _, code) = late.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!((said.as_str(), code), ("", Some(2)), "it is said once");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_serve_told_to_stop_kills_the_check_command_it_was_running() {
+    let desktop = desktop_with_a_herd();
+    let pid = desktop.0.path().join("pid");
+    let definition = format!(
+        "repo = {:?}\nworkspace = \"w\"\n[template.card]\nparams = [\"n\"]\n\
+         name = \"lh-{{n}}\"\nprompt = \"work\"\n\
+         merged = \"echo $$ > pid.new; mv pid.new pid; sleep 50; true\"\n",
+        desktop.0.path(),
+    );
+    std::fs::write(desktop.config().join("herds/alpha.toml"), definition).unwrap();
+    let ledger = desktop.state().join("ledger.json");
+    let mut members: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    members["lh-1"]["template"] = "card".into();
+    members["lh-1"]["params"] = serde_json::json!({"n": "1"});
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    let (mut served, _) = serve(&desktop);
+    let within = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    within("no check ran", &mut || pid.exists());
+    let check: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // SAFETY: only sends a signal, to the child started above.
+    assert_eq!(
+        unsafe { libc::kill(served.0.id() as i32, libc::SIGTERM) },
+        0
+    );
+
+    let mut code = None;
+    within("serve still runs", &mut || {
+        code = served.0.try_wait().unwrap();
+        code.is_some()
+    });
+    // SAFETY: signal 0 only asks whether the process is there.
+    let runs = unsafe { libc::kill(check, 0) } == 0;
+    if runs {
+        // SAFETY: only sends a signal, to the check's own group.
+        unsafe { libc::killpg(check, libc::SIGKILL) };
+    }
+    assert!(!runs, "the check outlived serve, which ended with {code:?}");
+    assert_eq!(code.unwrap().code(), Some(0));
 }
 
 /// `serve` takes a claim from no device, so this shows only that the hosting

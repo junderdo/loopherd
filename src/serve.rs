@@ -238,6 +238,29 @@ impl Shared {
         Ok(devices)
     }
 
+    /// Those of `herds` that a paired device of `holder`'s person publishes, given who publishes
+    /// each this machine doesn't. The rest are this machine's own, whose commands act as the owner
+    /// person's (D278 item 2).
+    fn published_by_person(
+        &self,
+        holder: &Holder,
+        herds: &[String],
+        published_by: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let people = self.trust.people()?;
+        let is_own = |p: &Person| p.role == Role::Owner && p.removed_at.is_none();
+        let own = people.iter().find(|view| is_own(&view.person));
+        let own = own.map(|view| &view.person.id);
+        let asking = holder.person.as_ref().or(own);
+        let devices = (people.iter().find(|view| Some(&view.person.id) == asking))
+            .map_or(&[][..], |view| &view.devices);
+        let theirs = |herd: &&String| match published_by.get(*herd) {
+            Some(device) => devices.contains(device),
+            None => asking.is_some() && asking == own,
+        };
+        Ok(herds.iter().filter(theirs).cloned().collect())
+    }
+
     /// Every path but pairing and the phone page's files needs a paired device's token, checked before any route answers.
     fn dispatch(
         &self,
@@ -282,9 +305,12 @@ impl Shared {
             ("GET", ["v1", "herds"]) => {
                 let herds = self.log.herds().map_err(internal)?;
                 let published_by = self.published_by(&herds).map_err(internal)?;
+                let by_you = self.published_by_person(&holder, &herds, &published_by);
+                let by_you = by_you.map_err(|e| internal(format!("{e:#}")))?;
                 let now = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
                 let listing = json!({
-                    "herds": herds, "self_hosted": true, "published_by": published_by, "now": now,
+                    "herds": herds, "self_hosted": true, "published_by": published_by,
+                    "published_by_you": by_you, "now": now,
                 });
                 http::reply_json(stream, 200, &listing);
                 Ok(None)

@@ -1,6 +1,7 @@
 //! Each herd's keeper (D278 item 3): the one person whose shepherd acts on
 //! the herd's loop and whose devices send its notifications.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Result;
@@ -27,7 +28,67 @@ pub enum Keeper {
     Removed(String),
 }
 
+/// Whose shepherd acts on a herd's loop, as seen from a machine that follows the herd (D508 item 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Acts {
+    /// This machine's.
+    Here,
+    /// This person's, by name, on a machine not known here.
+    Keeper(String),
+    /// The machine's that publishes the herd.
+    Publisher,
+}
+
+/// What a machine that follows herds tells who acts on each by.
+pub struct Following<'a> {
+    /// The authority's people, `None` when they can't be told.
+    pub roster: Option<&'a Roster>,
+    /// The herds that a machine of this one's person publishes, `None` from
+    /// an authority that doesn't say.
+    pub published_by_you: Option<BTreeSet<String>>,
+}
+
+impl Following<'_> {
+    /// Who acts on `herd`, whose file names `setting` as its `keeper`. A
+    /// machine acts only on what the authority said, never on a guess, or
+    /// two would.
+    pub fn acts(&self, herd: &str, setting: Option<&str>) -> Acts {
+        let Some(named) = setting else {
+            return Acts::Publisher;
+        };
+        let Some(roster) = self.roster else {
+            return Acts::Keeper(named.to_string());
+        };
+        let person = person_by_name_or_id(&roster.people, named);
+        // Its publisher keeps a herd whose keeper is no one on the authority.
+        let Some(person) = person.filter(|person| person.removed_at.is_none()) else {
+            return Acts::Publisher;
+        };
+        let published = self.published_by_you.as_ref().map(|by| by.contains(herd));
+        match (roster.own.as_ref() == Some(&person.id), published) {
+            (true, Some(false)) => Acts::Here,
+            (true, Some(true)) => Acts::Publisher,
+            _ => Acts::Keeper(person.name.clone()),
+        }
+    }
+}
+
 impl Roster {
+    /// [`crate::test_fakes::cloud_people`], as `own`'s device is told of them.
+    #[cfg(test)]
+    pub fn of_cloud_people(own: Option<&str>) -> Roster {
+        Roster {
+            people: serde_json::from_value(crate::test_fakes::cloud_people()).unwrap(),
+            own: own.map(str::to_string),
+        }
+    }
+
+    /// The people of the authority at `url`, which `config_dir`'s machine follows herds on.
+    pub fn followed(config_dir: &Path, url: &str) -> Result<Roster> {
+        let RemotePeople { people, you, .. } = crate::serve::people_of(config_dir, url)?;
+        Ok(Roster { people, own: you })
+    }
+
     /// The people of the remote authority `config_dir` hosts its herds on (D496); else those in
     /// its own `authority/devices.json`, none when the machine has never paired.
     pub fn read(config_dir: &Path) -> Result<Roster> {
@@ -311,6 +372,45 @@ mod tests {
         assert_eq!(keeper(&dir, "dana"), Keeper::Here);
         assert_eq!(keeper(&dir, "alice"), Keeper::Elsewhere("alice".into()));
         assert_eq!(Roster::read(dir.path()).unwrap().keeper(None), Keeper::Here);
+    }
+
+    fn following<'a>(roster: &'a Roster, by_you: Option<&[&str]>) -> Following<'a> {
+        Following {
+            roster: Some(roster),
+            published_by_you: by_you.map(|by| by.iter().map(|herd| herd.to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn a_follower_acts_only_on_a_herd_naming_its_person_that_no_machine_of_theirs_publishes() {
+        let roster = Roster::of_cloud_people(Some("p-bob"));
+        let bobs = following(&roster, Some(&["alpha"]));
+        assert_eq!(bobs.acts("beta", Some("bob")), Acts::Here);
+        assert_eq!(bobs.acts("beta", Some("p-bob")), Acts::Here);
+        assert_eq!(bobs.acts("alpha", Some("bob")), Acts::Publisher);
+        assert_eq!(bobs.acts("beta", None), Acts::Publisher);
+        for no_one in ["zed", "carol"] {
+            assert_eq!(bobs.acts("beta", Some(no_one)), Acts::Publisher, "{no_one}");
+        }
+        let alice = Acts::Keeper("alice".into());
+        assert_eq!(bobs.acts("alpha", Some("p-alice")), alice);
+    }
+
+    #[test]
+    fn a_follower_the_authority_tells_too_little_never_acts() {
+        let keeper = Acts::Keeper("bob".into());
+        let bob = Roster::of_cloud_people(Some("p-bob"));
+        let unsaid = following(&bob, None);
+        assert_eq!(unsaid.acts("beta", Some("p-bob")), keeper);
+        assert_eq!(unsaid.acts("beta", None), Acts::Publisher);
+        let unnamed = Roster::of_cloud_people(None);
+        let no_one = following(&unnamed, Some(&[]));
+        assert_eq!(no_one.acts("beta", Some("bob")), keeper);
+        let no_people = Following {
+            roster: None,
+            published_by_you: Some(BTreeSet::new()),
+        };
+        assert_eq!(no_people.acts("beta", Some("bob")), keeper);
     }
 
     #[test]

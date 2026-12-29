@@ -509,7 +509,33 @@ the same person when their name changes, so use it on a cloud authority
 watch any herd, but only the keeper's acts on it. On the host, whose own
 commands are the owner person's, a shepherd's watch tags `out of work`
 and `merged` with `(keeper: <name>)` for a herd someone else keeps, and
-its watches send no `[notify]` for that herd. A lead's `handoff` and `no
+its watches send no `[notify]` for that herd.
+
+The keeper can act from a machine that only follows the herd
+([D514](decisions/D514.md)). Its shepherd's watch prints the herd's `out of
+work` and `merged` with no tag and sends its `[notify]` for `question` and
+`blocked`, in a led herd for the lead's own only. The machine that publishes the herd runs the checks behind those
+lines, so the keeper's needs neither the repo nor its logins. On every other
+machine that follows the herd, the lines end `(keeper: <name>)`, or `(on
+<device>)` when the herd names no keeper, or one who isn't on the authority. On
+the keeper's own machines they end
+`(on <device>)` too when another machine of theirs publishes the herd, as that
+one's shepherd acts. An authority too old to say
+which herds a person publishes leaves every line tagged, and nothing is sent.
+A device paired before the authority had people belongs to no one, so it never
+acts as a keeper: `revoke` it and pair it again.
+
+A shepherd's first watch of a followed herd prints the `out of work` and
+`merged` that already hold, and one that was tagged prints again, untagged,
+when this machine becomes the one that acts. When a `[notify]` command fails
+there, the shepherd's next watch prints `<shepherd> note` with why.
+
+A keeper who follows the herd from two machines and publishes it from neither
+sees the lines, and gets the notifications, on both. Leave the herd out of one
+machine's `follow`, or give it a shepherd's name you don't run there under
+`[shepherds]` in its `config.toml`.
+
+A lead's `handoff` and `no
 start after handoff` lines are the lead's own machine's shepherd's, whoever
 keeps the herd ([D389](decisions/D389.md)); every other machine's watch
 ends them `(on <host>)`.
@@ -1015,7 +1041,10 @@ herd's lead and members keep running throughout.
 - each member's whole prompt, parameters, launch arguments, branch, session
   ID and full local paths;
 - every mailbox entry;
-- pause reasons, gate results, and when each handoff was written.
+- pause reasons, gate results, and when each handoff was written;
+- whether the herd is out of work, with how many listed tasks `feed` refuses,
+  and which members' work merged, with the numbers of later merged PRs
+  ([D514](decisions/D514.md)).
 
 **What never does:** handoff files, pane contents, transcripts,
 `config.toml`, `sandbox/` and credentials.
@@ -1136,7 +1165,9 @@ authority counts only once it has held still for two seconds. Until then:
 `loopherd host` publishes the shared herds' state and members' pane states,
 and runs the `tell`, `feed`, `pause`, `resume`, `herd_get` and `mark_read`
 requests other machines send them, each once, answering under this machine's
-device name. It keeps its place in the state dir, so a restart neither skips
+device name. Once a minute it also runs the `source`, `backlog`, `merged` and
+`done` commands of each shared herd that has no lead, to publish when the herd
+is out of work or a member's work merged. It keeps its place in the state dir, so a restart neither skips
 nor repeats a request. One runs per state dir: a second refuses, naming the
 first.
 Stop it with Ctrl+C or SIGTERM: it finishes the request it is running,

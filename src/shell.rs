@@ -4,6 +4,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -322,11 +323,29 @@ pub fn run_within(command: &mut Command, timeout: Duration) -> Result<Option<Out
 #[cfg(windows)]
 const READER_GRACE: Duration = Duration::from_millis(500);
 
+thread_local! {
+    /// Set by [`stop_commands_on`].
+    static STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// From now on this thread's [`run_tree_within`] ends as at its timeout once
+/// `stop` is set, so no command outlives a process that is told to stop.
+pub fn stop_commands_on(stop: Arc<AtomicBool>) {
+    STOP.with(|set| set.replace(Some(stop)));
+}
+
+fn told_to_stop() -> bool {
+    STOP.with(|set| (set.borrow().as_ref()).is_some_and(|stop| stop.load(Ordering::SeqCst)))
+}
+
 /// Runs a herd command from [`posix`] with no stdin in a group of its own, a
 /// process group or on Windows a Job Object, capturing its output. Returns
 /// `None` if it, or anything holding its output open, outlives `timeout`.
 /// Whatever is left of the group is killed either way.
 pub fn run_tree_within(command: &mut Command, timeout: Duration) -> Result<Option<Output>> {
+    if told_to_stop() {
+        return Ok(None);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -336,7 +355,7 @@ pub fn run_tree_within(command: &mut Command, timeout: Duration) -> Result<Optio
     let stderr = read_in_background(child.stderr.take());
     let deadline = Instant::now() + timeout;
     while !group::exited(&mut child)? {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || told_to_stop() {
             group.kill();
             let _ = child.wait();
             return Ok(None);
@@ -356,7 +375,7 @@ pub fn run_tree_within(command: &mut Command, timeout: Duration) -> Result<Optio
 /// they all did.
 fn finished_by(until: Instant, readers: [&Reader; 2]) -> bool {
     while !readers.iter().all(|reader| reader.thread.is_finished()) {
-        if Instant::now() >= until {
+        if Instant::now() >= until || told_to_stop() {
             return false;
         }
         std::thread::sleep(POLL);

@@ -52,7 +52,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 | Path | Method | What |
 |---|---|---|
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
-| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)), and `"now": "2026-12-19T10:00:00Z"`, its clock, which `release` checks a reservation's age by ([D483](decisions/D483.md)) |
+| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)), and `"now": "2026-12-19T10:00:00Z"`, its clock, which `release` checks a reservation's age by ([D483](decisions/D483.md)); any authority adds `"published_by_you": ["alpha", …]`, those of `herds` that a device of the asking device's person publishes, the one asking or another, and on `serve` its own herds for the owner person's devices. Without the field a client acts as no herd's keeper ([D514](decisions/D514.md)) |
 | `/v1/people` | `GET` | The authority's people, and which of them is asking ([The people list](#the-people-list)) |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
 | `/v1/phone/state` | `GET` | `serve` only: every herd as the phone page shows it ([The phone page](#the-phone-page)) |
@@ -309,6 +309,7 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "gates": [{"member": "…", "head": "…", "outcome": "pass", "…": "…"}],
   "handoffs": {"<member>": {"written_at": "2026-12-17T10:00:00.000000000Z"}},
   "panes": {"<member>": "working"},
+  "loop": {"out_of_work": {"newest_member": "2026-12-17T10:00:00Z", "refused": 0, "seq": 52}, "merged": {"<member>": {"prs": [], "seq": 50}}},
   "hosts": {"<host>": {"connected": false, "since": "2026-12-19T10:00:00Z"}},
   "waiting": {"<member>": {"step": "after_merge", "host": "<host>"}},
   "reservations": {"<member>": {"card": "<task>", "host": "<label>", "at": "2026-12-19T10:00:00Z"}},
@@ -319,12 +320,13 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
 
 `herd` and `paused` are `null` when there is none. `publisher` is the device
 whose `<device>-adopt-<n>` or `<device>-sync-<n>` event last changed the herd's
-state, by a `kind` from `herd.defined` to `pane.state` below, and `null` when
+state, by a `kind` from `herd.defined` to `loop.state` below, and `null` when
 that was the authority's own or there is none yet; it is what the fold counts
 a claim or reply by ([D501](decisions/D501.md)). `ledger` holds the
 herd's members, each a ledger record as `ledger.json` stores it, retired
 ones included; a record's `host`, when set, is the label of the machine it
-runs on, and only that machine sets its `panes` entry. `reservations` holds
+runs on, and only that machine sets its `panes` entry. `loop` is described under [Loop
+lines](#loop-lines). `reservations` holds
 each name's latest reservation until that name's `ledger.member_set` or a
 `reservation.cleared`; one whose `at` is 30 minutes or more from the
 reader's clock, either way, is no longer live, which each reader checks, as
@@ -349,8 +351,8 @@ described under [Host states](#host-states).
 |---|---|---|
 | `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
 | `herd.removed` | | `herd` becomes `null` |
-| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations`; a retired one's `question` leaves `mailbox_cuts` |
-| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `mailbox_cuts`, `mailbox_sizes`, `marks`, `handoffs`, `panes` and `waiting` |
+| `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations`; a retired one's `question` leaves `mailbox_cuts`; one that is retired, or whose `created` differs from the record before, leaves `loop.merged` |
+| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `mailbox_cuts`, `mailbox_sizes`, `marks`, `handoffs`, `panes`, `waiting` and `loop.merged` |
 | `mailbox.appended` | `member`; `index`, the entry's place from 0, counted from the mailbox's first entry ever; `entry`, one mailbox line | the entries of `mailboxes[member]` from `index` on are dropped, `entry` is added, and the mailboxes are [cut](#cut-mailboxes) to their limits |
 | `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |
 | `marks.removed` | `member`, `mark` | `mark` leaves `marks[member]`, and `member` leaves `marks` with its last |
@@ -361,6 +363,7 @@ described under [Host states](#host-states).
 | `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
 | `handoff.set_aside` | `member` | `member` leaves `handoffs` |
 | `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
+| `loop.state` | `line`: `out_of_work`, with `on`, a boolean, and when it is `true` `newest_member`, an RFC 3339 time or `null`, and `refused`, a count; or `merged`, with `member` and `prs`, a list of numbers | `out_of_work`: `loop.out_of_work` becomes `{newest_member, refused, seq}`, or `null` when `on` is `false`. `merged`: `loop.merged[member]` becomes `{prs, seq}` if `member` is in `ledger` and not retired. `seq` is the event's. Any other `line` changes nothing |
 | `host.state` | `host`, a host label; `connected`, a boolean; `since`, an RFC 3339 time; `out_of_date`, `true` or absent | `hosts[host]` becomes `{connected, since}`, with `out_of_date` when it is `true` |
 | `wait.set` | `member`; `step`, the step's name; `host` | `waiting[member]` becomes `{step, host}` |
 | `wait.cleared` | `member` | `member` leaves `waiting` |
@@ -381,7 +384,7 @@ than the table asks for isn't changed either, so of a claim and a withdrawal
 the first logged holds. [Messages to the shepherd](#messages-to-the-shepherd)
 says which an authority takes on its socket.
 
-The kinds from `herd.defined` to `pane.state` are a herd's publisher's alone
+The kinds from `herd.defined` to `loop.state` are a herd's publisher's alone
 (D422). A socket write of one is `forbidden` unless its write ID is the sending
 device's own `<device>-adopt-<n>` or `<device>-sync-<n>`, or its request
 runner's `<device>-pane-<seq>` for `pane.state` or `<device>-handoff-<seq>` for
@@ -445,6 +448,33 @@ and `-sync-1` are refused as well. A phone's request under such an ID is
   and unknown. A retired member's last state stays.
 - **Never served**: locks (the host's) and the shepherd record (each
   device's shepherd keeps its own).
+
+### Loop lines
+
+The publisher checks each herd it publishes once a minute and writes what
+changed as `loop.state` events ([D514](decisions/D514.md)), so that a shepherd
+elsewhere sees the herd's `out of work` and `merged` lines and runs no command
+from its file. A herd with a lead has neither line, as they are the lead's.
+
+- `out_of_work` with `on: true` says the herd has no open worker and no task to
+  feed or make ready. Pausing the herd writes nothing here and its streak goes
+  on when it resumes, so a client shows nothing while `paused` is set.
+  `newest_member` is when the newest member in its log was created: a new value
+  is a new streak, with no `on: false` between.
+  `refused` is how many listed tasks `feed` refuses for their names, as the
+  streak began.
+- `merged` says the member's `merged` check passed and it still needs closing
+  out. `prs` holds the PRs merged since the herd's `after_merge` last ran for
+  the member, and is empty for its first merge.
+- A check that fails or can't finish writes nothing.
+- What holds is what `loop` says, whichever events a client has read. It keeps
+  which of those lines it has shown, by `seq`, and one whose `seq` isn't in
+  `loop` no longer holds. A `merged` whose member's record has `after_merge`
+  `"noted"` and all of `prs` in `merged_prs` is closed out.
+- A client that doesn't know the kind, or a `line`, ignores it. An authority
+  that doesn't know the kind refuses it as `forbidden`, as it does any unknown
+  kind under a publisher's ID. The publisher goes on with everything else and
+  tries again after 10 minutes, and other machines show no loop lines till then.
 
 ### Cut mailboxes
 

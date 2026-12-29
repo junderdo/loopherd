@@ -3,7 +3,7 @@
 //! applies a write ID at most once, and serves events after a cursor or as a
 //! snapshot to follow from.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -256,6 +256,7 @@ pub trait HerdLog: Send + Sync {
             herds: self.herds()?,
             self_hosted: false,
             published_by: BTreeMap::new(),
+            published_by_you: None,
             now: None,
         })
     }
@@ -273,6 +274,8 @@ pub struct Listing {
     pub self_hosted: bool,
     /// The device publishing each herd that the authority's own machine doesn't, where it says.
     pub published_by: BTreeMap<String, String>,
+    /// The herds published by a device of this device's person; `None` from an authority that doesn't say.
+    pub published_by_you: Option<BTreeSet<String>>,
     /// The authority's clock as it answered, where it says.
     pub now: Option<SystemTime>,
 }

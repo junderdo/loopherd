@@ -98,7 +98,9 @@ shepherd`.
    watch after an install, or over members a herd-scoped watch skipped,
    prints every unread stop change since; judge each against `reports
    --all`. A line ending `(keeper: <name>)` is another person's herd
-   (D278): read it, act on none of it.
+   (D278), and one ending `(on <device>)` that machine's shepherd's: read
+   it, act on none of it. An untagged `out of work` or `merged` of a
+   followed herd is yours to act on (D514).
 3. **On wake,** read the watch's lines and the task (`loopherd reports
    --all --tail 40` for the timeline, stops included; for a fuller
    history, `--since <time>` or plain `--all`, or `--all <name>` for one

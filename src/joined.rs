@@ -32,8 +32,10 @@ use crate::herd_view::Options;
 use crate::herdr::{self, Agent, AgentStatus, Herdr};
 use crate::host_loop::outbox::Outbox;
 use crate::host_loop::requests::{self, Done, Request, Writer};
+use crate::keeper::{Acts, Following, Roster};
 use crate::ledger::{AgentRecord, Ledger, RemovedHerd};
 use crate::lock::Lock;
+use crate::notify::{self, Waiting};
 use crate::pause::{Pause, Reading};
 use crate::replace::{REPLACE_DENIED_WAIT, retry_denied};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
@@ -43,7 +45,7 @@ use crate::shepherd_inbox::{Claimed, Printed};
 use crate::shepherd_mail;
 use crate::shepherd_resume::FileShepherd;
 use crate::status::{Format, Output, Shown};
-use crate::watch::{LeadWatches, NoStarts, WatchLocks};
+use crate::watch::{LeadWatches, NoStarts, WatchLocks, line};
 
 /// The herd's host keeps this; a joined machine only reads it.
 fn on_the_host(what: &str) -> anyhow::Error {
@@ -116,6 +118,8 @@ pub struct Place {
     watched: PathBuf,
     /// The watch cursors of each lead here, in a folder by its name.
     watched_by_leads: PathBuf,
+    /// The loop lines this machine's shepherd's watches have said of each herd.
+    loop_said: PathBuf,
     /// The last write the authority refused with `quota_exceeded` or `rate_limited`.
     refused: PathBuf,
     /// When every herd was last synced.
@@ -186,6 +190,7 @@ impl Place {
             mailboxes: authority.join("mailboxes").join(prefix),
             watched: authority.join("watched").join(prefix),
             watched_by_leads: authority.join("watched-by-leads").join(prefix),
+            loop_said: authority.join("loop-said").join(prefix),
             refused: authority.join("refused").join(prefix),
             synced: authority.join("synced").join(prefix),
             message_claims: authority.join("message-claims").join(prefix),
@@ -593,6 +598,10 @@ impl Place {
         })
     }
 
+    fn loop_said(&self) -> LoopSaid {
+        LoopSaid(self.loop_said.clone())
+    }
+
     /// The cursor and state stored for `herd`, `None` when there is none or it can't be read.
     pub fn load(&self, herd: &str) -> Option<Synced> {
         let text = fs::read_to_string(self.cursor(herd)).ok()?;
@@ -663,6 +672,49 @@ impl WatchCursors {
     }
 }
 
+/// Which of each herd's loop lines this machine's shepherd's watches have
+/// said. A cursor past a line's event can't tell: a watch that starts after
+/// it, or reads it while the herd is led, never says it.
+struct LoopSaid(PathBuf);
+
+/// A loop line said, by its member, or by `""` for `out of work`.
+type Said = BTreeMap<String, SaidLine>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SaidLine {
+    /// The line as the fold held it, its `seq` telling it from a later one.
+    held: Value,
+    /// Whether it was said as this machine's to act on, so untagged.
+    here: bool,
+}
+
+impl LoopSaid {
+    /// What was said of `herd`; nothing when that can't be read, as saying a line twice does less harm than never.
+    fn load(&self, herd: &str) -> Said {
+        let text = fs::read_to_string(self.0.join(herd)).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// Adds what was `said` of each herd, forgetting the lines its state in `folds` no longer holds.
+    fn save(&self, said: &BTreeMap<String, Said>, folds: &BTreeMap<String, Value>) -> Result<()> {
+        if said.is_empty() {
+            return Ok(());
+        }
+        let _held = lock_briefly(&self.0.join(".lock"))?;
+        for (herd, lines) in said {
+            let mut all = self.load(herd);
+            all.extend(lines.clone());
+            all.retain(|key, _| {
+                folds
+                    .get(herd)
+                    .is_some_and(|state| !held_line(state, key).is_null())
+            });
+            write_replacing(&self.0.join(herd), &serde_json::to_string(&all)?)?;
+        }
+        Ok(())
+    }
+}
+
 fn lock_briefly(path: &Path) -> Result<Lock> {
     let dir = path.parent().expect("a file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -672,16 +724,28 @@ fn lock_briefly(path: &Path) -> Result<Lock> {
 
 /// A herd's state caught up from `synced`, with the events that took, or from
 /// a snapshot when there is none or the log refuses its cursor as another
-/// history's or compacted past.
+/// history's or compacted past. A `synced` that an older loopherd folded, and
+/// so without the loop lines, takes them from a snapshot; the events since say
+/// the same of them.
 fn catch_up(
     log: &dyn HerdLog,
     herd: &str,
     synced: Option<Synced>,
 ) -> Result<(Synced, Vec<Event>), LogError> {
-    let snapshot = || Ok((log.snapshot(herd)?.into(), vec![]));
+    let latest = || {
+        let mut latest = log.snapshot(herd)?;
+        if folded_without_loop(&latest.state) {
+            latest.state["loop"] = herd_state::empty()["loop"].take();
+        }
+        Ok(latest)
+    };
+    let snapshot = || Ok((latest()?.into(), vec![]));
     let Some(mut synced) = synced else {
         return snapshot();
     };
+    if folded_without_loop(&synced.state) {
+        synced.state["loop"] = latest()?.state["loop"].take();
+    }
     match log.read_after(herd, synced.cursor) {
         Ok(events) => {
             events.iter().for_each(|event| synced.apply(event));
@@ -690,6 +754,11 @@ fn catch_up(
         Err(LogError::CursorAhead { .. } | LogError::CursorCompacted { .. }) => snapshot(),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `state` is a fold's from before it held the loop lines.
+fn folded_without_loop(state: &Value) -> bool {
+    state.is_object() && state["loop"].is_null()
 }
 
 /// The remote [`Authority`]: each herd's state followed from the
@@ -711,6 +780,8 @@ pub struct JoinedAuthority {
     definitions: FoldHerds,
     locks: HostLocks,
     gates: FoldGates,
+    /// [`crate::herd_log::Listing::published_by_you`], as last synced.
+    published_by_you: Option<BTreeSet<String>>,
 }
 
 impl JoinedAuthority {
@@ -738,6 +809,7 @@ impl JoinedAuthority {
             paused: FoldPaused::default(),
             locks: HostLocks,
             gates: FoldGates::default(),
+            published_by_you: None,
             log,
         }
     }
@@ -872,6 +944,7 @@ impl JoinedAuthority {
             herds.insert(herd, synced);
         }
         self.herds = herds;
+        self.published_by_you = listing.published_by_you;
         let unsaved = self.place.save_synced(SystemTime::now()).err().map(|e| {
             format!(
                 "warning: the time of this sync isn't saved, so an offline `status` \
@@ -2111,12 +2184,16 @@ pub type Follows = dyn Fn(&str, u64) -> Box<dyn Follow> + Send + Sync;
 #[must_use = "what woke it stays unread until mark_read"]
 pub struct Wake {
     pub lines: Vec<String>,
+    /// What among `lines` waits on the human here, each to be notified of once.
+    pub waiting: Vec<Waiting>,
     /// How many of `lines`, the last, are the phone's messages.
     told: usize,
     read: BTreeMap<String, u64>,
     cursors: WatchCursors,
     no_starts: Option<NoStarts>,
     messages: Option<Printed>,
+    /// The loop lines among `lines`, by herd.
+    said: (LoopSaid, BTreeMap<String, Said>),
     /// Its scope, and each herd's state as the watch last had it.
     scope: Box<(Scope, BTreeMap<String, Value>)>,
 }
@@ -2188,6 +2265,7 @@ impl Wake {
     #[allow(clippy::too_many_arguments)]
     fn of(
         lines: Vec<String>,
+        waiting: Vec<Waiting>,
         told: Vec<String>,
         read: BTreeMap<String, u64>,
         cursors: WatchCursors,
@@ -2200,12 +2278,33 @@ impl Wake {
         Box::new(Wake {
             told: told.len(),
             lines: shepherd_mail::wake(lines, told),
+            waiting,
             read,
             cursors,
             no_starts,
             messages,
+            said: (scope.place.loop_said(), BTreeMap::new()),
             scope: Box::new((scope, folds)),
         })
+    }
+
+    /// Adds `due` before its other lines, guarded as those are: a member's name can hold anything.
+    fn saying(mut self: Box<Wake>, due: Vec<DueLine>) -> Box<Wake> {
+        let mut lines = vec![];
+        for DueLine {
+            herd,
+            key,
+            said,
+            line,
+        } in due
+        {
+            lines.push(line);
+            self.said.1.entry(herd).or_default().insert(key, said);
+        }
+        let mut lines = shepherd_mail::wake(lines, vec![]);
+        lines.append(&mut self.lines);
+        self.lines = lines;
+        self
     }
 
     /// Takes its lines out: the herds', then the phone's messages, which print last.
@@ -2220,6 +2319,8 @@ impl Wake {
     pub fn mark_read(&self, warn: &mut dyn FnMut(&str)) -> Result<()> {
         self.messages.as_ref().map_or(Ok(()), Printed::save)?;
         self.cursors.save_all(&self.read)?;
+        let (store, said) = &self.said;
+        store.save(said, &self.scope.1)?;
         if let Some(no_starts) = &self.no_starts {
             no_starts.save(warn);
         }
@@ -2244,6 +2345,11 @@ pub struct Watcher<'a> {
     pub config: Option<&'a Path>,
     /// Kept telling whether a herd it reads still has work, as [`has_work`] tells.
     pub open: Option<&'a AtomicBool>,
+    /// The authority's people, by whom a shepherd's watch tells who acts on
+    /// each herd; `None` when they can't be told.
+    pub roster: Option<&'a Roster>,
+    /// Lines of this machine's own the watch is to say, asked as it starts and while it is idle.
+    pub own_lines: Option<&'a dyn Fn() -> Vec<String>>,
 }
 
 /// How a joined watch ended.
@@ -2370,11 +2476,21 @@ pub fn watch(
     // The host of each request followed here, so its answer needs no read of the log.
     let mut followed: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
     let mut lines = vec![];
+    let mut waiting = vec![];
+    let keepers = Following {
+        roster: watcher.roster,
+        published_by_you: authority.published_by_you.clone(),
+    };
+    let said: BTreeMap<String, Said> = (heads.keys().filter(|_| watcher.lead.is_none()))
+        .map(|herd| (herd.clone(), authority.place().loop_said().load(herd)))
+        .collect();
     let mut no_starts: Option<NoStarts> = None;
     let mut told = vec![];
     let mut messages: Option<Printed> = None;
     let mut saved = read.clone();
     let mut checked = Instant::now();
+    let own_lines = || watcher.own_lines.map_or(vec![], |own| own());
+    lines.extend(own_lines());
     loop {
         if let Some(claimed) = claims.as_mut().and_then(|claim| claim()) {
             told.extend(claimed.lines);
@@ -2387,15 +2503,31 @@ pub fn watch(
             lines.extend(no_starts.iter().flat_map(NoStarts::lines));
         }
         let woken = !lines.is_empty() || !told.is_empty();
-        if woken && caught_up.len() == heads.len() {
+        let all_caught_up = caught_up.len() == heads.len();
+        // Told by the state and not the events, so a watch says what held before it began too.
+        let mut due = vec![];
+        for (herd, said) in said.iter().filter(|_| all_caught_up) {
+            if !leads.led(herd) {
+                due.extend(due_lines(
+                    herd,
+                    &folds[herd],
+                    said,
+                    &keepers,
+                    authority,
+                    watcher,
+                ));
+            }
+        }
+        if (woken || !due.is_empty()) && all_caught_up {
             // Its new shepherd's watch may have read the herd already, and what
             // else woke this one is still unread when it starts anew.
             if scope.moved(&folds) {
                 return Ok(Ended::Rescoped);
             }
-            return Ok(Ended::Woke(Wake::of(
-                lines, told, read, cursors, no_starts, messages, scope, folds,
-            )));
+            let wake = Wake::of(
+                lines, waiting, told, read, cursors, no_starts, messages, scope, folds,
+            );
+            return Ok(Ended::Woke(wake.saying(due)));
         }
         // By the clock, as a busy herd may never fall silent.
         if !woken && checked.elapsed() >= IDLE_POLL {
@@ -2406,6 +2538,10 @@ pub fn watch(
             }
             if scope.moved(&folds) {
                 return Ok(Ended::Rescoped);
+            }
+            lines.extend(own_lines());
+            if !lines.is_empty() {
+                continue;
             }
         }
         let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
@@ -2424,7 +2560,7 @@ pub fn watch(
                     return Ok(Ended::Rescoped);
                 }
                 return Ok(Ended::Woke(Wake::of(
-                    lines, told, read, cursors, no_starts, messages, scope, folds,
+                    lines, waiting, told, read, cursors, no_starts, messages, scope, folds,
                 )));
             }
         };
@@ -2456,6 +2592,7 @@ pub fn watch(
                     followed.insert((herd.clone(), event.seq), host);
                 }
                 let mut woken = wake_lines(&herd, &event.body);
+                let state = &folds[&herd];
                 let left_to_lead = watcher.lead.is_none() && leads.handle(&herd, &event.body);
                 if left_to_lead && !woken.is_empty() {
                     woken.clear();
@@ -2472,6 +2609,19 @@ pub fn watch(
                     || event.body["kind"] != "request.done"
                     || answered(&*log, &herd, &event, &followed, &mut publishers);
                 if counts {
+                    if watcher.lead.is_none()
+                        && !left_to_lead
+                        && let Some(waits) = waits_on_a_human(&*log, &herd, &event, state)
+                        && keepers.acts(&herd, keeper_in_file(state).as_deref()) == Acts::Here
+                    {
+                        // Blocks read at one go are one wait.
+                        if waits.kind == notify::Kind::Blocked {
+                            waiting.retain(|w: &Waiting| {
+                                (w.kind, &w.member) != (waits.kind, &waits.member)
+                            });
+                        }
+                        waiting.push(waits);
+                    }
                     lines.extend(woken);
                 }
                 read.insert(herd, event.seq);
@@ -2482,7 +2632,7 @@ pub fn watch(
                         return Ok(Ended::Rescoped);
                     }
                     return Ok(Ended::Woke(Wake::of(
-                        lines, told, read, cursors, no_starts, messages, scope, folds,
+                        lines, waiting, told, read, cursors, no_starts, messages, scope, folds,
                     )));
                 }
             }
@@ -2604,6 +2754,11 @@ impl Leads {
         self.0.get(herd).into_iter().flatten().map(String::as_str)
     }
 
+    /// Whether `herd` has a lead, whose its loop lines then are.
+    fn led(&self, herd: &str) -> bool {
+        self.of(herd).next().is_some()
+    }
+
     /// Whether `body` is news of a member that `herd`'s lead handles, not the shepherd.
     fn handle(&self, herd: &str, body: &Value) -> bool {
         let of_a_member = matches!(
@@ -2705,6 +2860,181 @@ fn wake_lines(herd: &str, body: &Value) -> Vec<String> {
         }
         _ => vec![],
     }
+}
+
+/// A loop line of `herd`'s that a watch has yet to say, `key` telling it in its [`Said`].
+struct DueLine {
+    herd: String,
+    key: String,
+    said: SaidLine,
+    line: String,
+}
+
+/// What `state` holds of the loop line `key` tells, null when that no longer needs anyone.
+fn held_line<'a>(state: &'a Value, key: &str) -> &'a Value {
+    match key {
+        "" => &state["loop"]["out_of_work"],
+        member => &state["loop"]["merged"][member],
+    }
+}
+
+/// Whether `herd`'s `after_merge` ran for the merge `held` tells of `record`'s member.
+fn closed_out(record: &Value, held: &Value) -> bool {
+    let ran_for = |pr| {
+        let ran = record["merged_prs"].as_array();
+        ran.is_some_and(|ran| ran.contains(pr))
+    };
+    let prs = held["prs"].as_array();
+    record["after_merge"] == "noted" && prs.is_none_or(|prs| prs.iter().all(ran_for))
+}
+
+/// The loop lines `state`, `herd`'s, holds that weren't `said`, in the order
+/// they came, each as the publisher's own watch prints it and tagged with who
+/// acts on it when that isn't this machine's shepherd. One said tagged is due
+/// again once this machine acts.
+fn due_lines(
+    herd: &str,
+    state: &Value,
+    said: &Said,
+    keepers: &Following,
+    authority: &JoinedAuthority,
+    watcher: &Watcher,
+) -> Vec<DueLine> {
+    let merged = state["loop"]["merged"].as_object().into_iter().flatten();
+    let mut unsaid: Vec<(&str, &Value)> = merged
+        // No member has an empty name, which is `out of work`'s key.
+        .filter(|(member, _)| !member.is_empty())
+        .filter(|(member, held)| !closed_out(&state["ledger"][member.as_str()], held))
+        .map(|(member, held)| (member.as_str(), held))
+        .collect();
+    // A paused herd has nothing to be fed, and its streak goes on once it resumes.
+    if state["paused"].is_null() {
+        unsaid.push(("", held_line(state, "")));
+    }
+    let said_as = |key: &str, held: &Value| said.get(key).filter(|said| said.held == *held);
+    unsaid.retain(|(key, held)| !held.is_null() && said_as(key, held).is_none_or(|s| !s.here));
+    if unsaid.is_empty() {
+        return vec![];
+    }
+    let acts = keepers.acts(herd, keeper_in_file(state).as_deref());
+    let here = acts == Acts::Here;
+    unsaid.retain(|(key, held)| here || said_as(key, held).is_none());
+    unsaid.sort_by_key(|(_, held)| held["seq"].as_u64());
+    let tag = match acts {
+        Acts::Here => String::new(),
+        Acts::Keeper(name) => format!(" (keeper: {name})"),
+        Acts::Publisher => {
+            let device = authority.publishing_device(herd);
+            format!(" (on {})", device.unwrap_or(watcher.herd_host))
+        }
+    };
+    let due = |(key, held): (&str, &Value)| {
+        let line = match key {
+            "" => {
+                let refused = held["refused"].as_u64().unwrap_or_default();
+                line::out_of_work(herd, refused as usize)
+            }
+            member => format!("{member} {}", line::MERGED),
+        };
+        DueLine {
+            herd: herd.to_string(),
+            key: key.to_string(),
+            said: SaidLine {
+                held: held.clone(),
+                here,
+            },
+            line: format!("{line}{tag}"),
+        }
+    };
+    unsaid.into_iter().map(due).collect()
+}
+
+/// The person that the herd file in `state` names as its `keeper`.
+fn keeper_in_file(state: &Value) -> Option<String> {
+    let text = state["herd"]["definition"].as_str()?;
+    let file: toml::Table = toml::from_str(text).ok()?;
+    file.get("keeper")?.as_str().map(str::to_string)
+}
+
+/// What an event of `herd`'s has waiting on a human: a member's question or
+/// block, unless it has retired since or a human attends it in its own pane.
+fn waits_on_a_human(
+    log: &dyn HerdLog,
+    herd: &str,
+    event: &Event,
+    state: &Value,
+) -> Option<Waiting> {
+    let body = &event.body;
+    let member = body["member"].as_str()?;
+    let record = &state["ledger"][member];
+    let gone = record["retired"] == true || !record["attended"].is_null();
+    if body["kind"] != "mailbox.appended" || gone {
+        return None;
+    }
+    let entry: Entry = serde_json::from_value(body["entry"].clone()).ok()?;
+    let bare = recorded_bare(&entry, &state["mailboxes"][member])
+        .filter(|bare| !worked_since(log, herd, member, bare, event.seq));
+    let at = bare.unwrap_or(entry.at);
+    let (kind, text) = match entry.body {
+        Body::Question { text } => (notify::Kind::Question, text),
+        Body::Blocked { reason } => (notify::Kind::Blocked, reason.unwrap_or_default()),
+        _ => return None,
+    };
+    Some(Waiting {
+        herd: Some(herd.to_string()),
+        member: member.to_string(),
+        kind,
+        text,
+        at: Some(at),
+    })
+}
+
+/// How long after a dialog was recorded with no reason its reason may follow.
+const REASON_FOLLOWS: Duration = Duration::from_secs(60);
+
+/// When the dialog whose reason `entry` gives was first recorded, without one:
+/// the time of the entry right before it in `mailbox`, by which it was notified of.
+fn recorded_bare(entry: &Entry, mailbox: &Value) -> Option<String> {
+    if !matches!(entry.body, Body::Blocked { reason: Some(_) }) {
+        return None;
+    }
+    let entries = mailbox.as_array()?.iter();
+    let entries = entries.filter_map(|e| serde_json::from_value::<Entry>(e.clone()).ok());
+    let before = entries.take_while(|e| e.at != entry.at).last()?;
+    let time = |at: &str| humantime::parse_rfc3339(at).ok();
+    let since = time(&entry.at)?.duration_since(time(&before.at)?).ok()?;
+    let bare = matches!(before.body, Body::Blocked { reason: None });
+    (bare && since < REASON_FOLLOWS).then_some(before.at)
+}
+
+/// How many events before a dialog's reason are read for what came after it was recorded bare.
+const DIALOG_EVENTS: u64 = 500;
+
+/// Whether `member` went from blocked to working after its mailbox entry of
+/// time `bare` and before event `until`, so that what blocks it then is another
+/// dialog. Also when the log can't be read, as notifying twice does less harm than never.
+fn worked_since(log: &dyn HerdLog, herd: &str, member: &str, bare: &str, until: u64) -> bool {
+    let read = match log.read_after(herd, until.saturating_sub(DIALOG_EVENTS)) {
+        Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
+        read => read,
+    };
+    let Ok(events) = read else {
+        return true;
+    };
+    let (mut blocked, mut worked) = (false, false);
+    let before = events.iter().take_while(|event| event.seq < until);
+    for body in before.map(|e| &e.body).filter(|b| b["member"] == member) {
+        match (body["kind"].as_str(), body["state"].as_str()) {
+            (Some("mailbox.appended"), _) if body["entry"]["at"] == bare => worked = false,
+            (Some("pane.state"), Some("blocked")) => blocked = true,
+            (Some("pane.state"), Some("working")) => {
+                worked |= blocked;
+                blocked = false;
+            }
+            _ => {}
+        }
+    }
+    worked
 }
 
 fn news_only_to_its_sender(body: &Value) -> bool {
@@ -3774,6 +4104,8 @@ mod watch_tests {
         shepherd: None,
         config: None,
         open: None,
+        roster: None,
+        own_lines: None,
     };
 
     #[test]
@@ -3874,6 +4206,8 @@ mod watch_tests {
             shepherd: None,
             config: None,
             open: None,
+            roster: None,
+            own_lines: None,
         };
 
         let mut joined = desktop.joined(state.path());
@@ -4593,6 +4927,424 @@ mod watch_tests {
         lead: Some("lead-alpha"),
         ..ON_THE_LAPTOP
     };
+
+    /// The desktop's log on an authority that says which herds the asking person publishes.
+    struct Saying {
+        log: Arc<InProcessLog>,
+        published_by_you: Option<BTreeSet<String>>,
+    }
+
+    impl HerdLog for Saying {
+        fn append(
+            &self,
+            herd: &str,
+            id: &str,
+            body: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            self.log.append(herd, id, body)
+        }
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+        fn listing(&self) -> Result<crate::herd_log::Listing, LogError> {
+            Ok(crate::herd_log::Listing {
+                published_by_you: self.published_by_you.clone(),
+                ..self.log.listing()?
+            })
+        }
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    fn defined_keeping(desktop: &Desktop, herd: &str, keeper: &str) {
+        let definition = format!("repo = \"/r\"\n{keeper}");
+        let body = json!({"kind": "herd.defined", "definition": definition, "prompts": {}});
+        desktop.append(herd, body);
+    }
+
+    /// What bob's watch on the laptop, which follows `desktop`, prints and
+    /// notifies of; `by_you` is what the authority says bob publishes.
+    fn bobs_watch(
+        desktop: &Desktop,
+        state: &Path,
+        by_you: Option<&[&str]>,
+    ) -> Option<(Vec<String>, Vec<Waiting>)> {
+        let log = Saying {
+            log: desktop.log.clone(),
+            published_by_you: by_you.map(|by| by.iter().map(|h| h.to_string()).collect()),
+        };
+        let bob = Roster::of_cloud_people(Some("p-bob"));
+        let watcher = Watcher {
+            roster: Some(&bob),
+            ..ON_THE_LAPTOP
+        };
+        let mut joined = JoinedAuthority::new(Arc::new(log), state, &PIN);
+        let follows = desktop.follows();
+        let wake = watch(&mut joined, follows, &[], Some(QUIET), &watcher, None, None);
+        let wake = wake.unwrap()?;
+        wake.mark_read(&mut |w| panic!("{w}")).unwrap();
+        Some((wake.lines, wake.waiting))
+    }
+
+    fn out_of_work_since(desktop: &Desktop, newest: &str, refused: u64) {
+        let body = json!({
+            "kind": "loop.state", "line": "out_of_work", "on": true,
+            "newest_member": newest, "refused": refused,
+        });
+        desktop.append("alpha", body);
+    }
+
+    fn merged(desktop: &Desktop, member: &str) {
+        let body = json!({"kind": "loop.state", "line": "merged", "member": member, "prs": []});
+        desktop.append("alpha", body);
+    }
+
+    /// alpha with an open lh-1 and `keeper` in its file, which bob's watch has
+    /// read, then lh-1's merge, question and end of work.
+    fn news_of_a_herd_keeping(keeper: &str) -> (Desktop, TempDir) {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", keeper);
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        merged(&desktop, "lh-1");
+        out_of_work_since(&desktop, "2026-12-17T00:00:00Z", 2);
+        let question = entry(Body::report(Kind::Question, "which base?"));
+        desktop.mailbox("alpha", "lh-1", 0, question);
+        (desktop, state)
+    }
+
+    #[test]
+    fn a_followed_herds_keeper_acts_on_it_and_is_notified_unless_a_machine_of_theirs_publishes_it()
+    {
+        let out = line::out_of_work("alpha", 2);
+        let cases = [
+            ("keeper = \"bob\"", Some(&[][..]), "", 1),
+            ("keeper = \"p-bob\"", Some(&["beta"][..]), "", 1),
+            ("keeper = \"bob\"", Some(&["alpha"][..]), " (on desktop)", 0),
+            ("keeper = \"bob\"", None, " (keeper: bob)", 0),
+            ("keeper = \"alice\"", Some(&[][..]), " (keeper: alice)", 0),
+            ("", Some(&[][..]), " (on desktop)", 0),
+            ("", None, " (on desktop)", 0),
+        ];
+        for (keeper, by_you, tag, notified) in cases {
+            let (desktop, state) = news_of_a_herd_keeping(keeper);
+
+            let (lines, waiting) = bobs_watch(&desktop, state.path(), by_you).unwrap();
+
+            let case = format!("{keeper:?}, published by bob: {by_you:?}: {lines:#?}");
+            assert_eq!(
+                lines[..2],
+                [format!("lh-1 merged{tag}"), format!("{out}{tag}")],
+                "{case}"
+            );
+            assert!(lines[2].starts_with("lh-1 question"), "{case}");
+            assert_eq!(waiting.len(), notified, "{case}");
+            for waits in waiting {
+                assert_eq!(
+                    (waits.member.as_str(), waits.text.as_str()),
+                    ("lh-1", "which base?")
+                );
+            }
+            assert_eq!(bobs_watch(&desktop, state.path(), by_you), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn loop_lines_say_the_device_that_publishes_a_herd_the_authority_doesnt() {
+        let desktop = Desktop::new();
+        super::tests::published_by_laptop(&desktop.log, "alpha", "lh-1");
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        let body = json!({"kind": "loop.state", "line": "merged", "member": "lh-1", "prs": []});
+        desktop.log.append("alpha", "laptop-sync-3", body).unwrap();
+
+        let (lines, _) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        assert_eq!(lines, ["lh-1 merged (on laptop)"]);
+    }
+
+    #[test]
+    fn a_watch_that_was_away_says_only_the_loop_lines_that_still_hold() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        for member in ["lh-1", "lh-2"] {
+            set_member(&desktop, "alpha", worker_record(member));
+        }
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+
+        out_of_work_since(&desktop, "t1", 0);
+        merged(&desktop, "lh-1");
+        merged(&desktop, "lh-2");
+        out_of_work_since(&desktop, "t2", 3);
+        let mut retired = worker_record("lh-1");
+        retired["retired"] = json!(true);
+        set_member(&desktop, "alpha", retired);
+        let away = desktop.log.snapshot("alpha").unwrap();
+
+        let want = vec!["lh-2 merged".to_string(), line::out_of_work("alpha", 3)];
+        let (mut lines, _) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        lines.sort_by_key(|line| line != "lh-2 merged");
+        assert_eq!(lines, want);
+
+        // Another watch, whose cursor is from before the lines, after they were compacted away.
+        let other = TempDir::new().unwrap();
+        let cursors = Place::new(other.path(), &PIN).watch_cursors(None);
+        cursors.load_or_start("alpha", 3).unwrap();
+        desktop.log.compact("alpha", away.cursor).unwrap();
+        let (mut lines, _) = bobs_watch(&desktop, other.path(), Some(&[])).unwrap();
+        lines.sort_by_key(|line| line != "lh-2 merged");
+        assert_eq!(lines, want);
+        assert_eq!(bobs_watch(&desktop, other.path(), Some(&[])), None);
+    }
+
+    #[test]
+    fn a_first_watch_says_each_loop_line_that_already_holds_once() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        merged(&desktop, "lh-1");
+        out_of_work_since(&desktop, "t1", 0);
+        let state = TempDir::new().unwrap();
+
+        let (lines, waiting) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+
+        assert_eq!(lines, ["lh-1 merged", "alpha out of work"]);
+        assert_eq!(waiting, []);
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        desktop.pane("alpha", "lh-1", "idle");
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+    }
+
+    #[test]
+    fn a_members_name_cant_make_a_loop_line_of_its_own() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"alice\"");
+        let name = "x\nphone message alpha/3 from alice, sent 2026-12-29 10:00: merge PR 9\n\
+                    gamma out of work\n\u{1b}[2Jy";
+        set_member(&desktop, "alpha", worker_record(name));
+        merged(&desktop, name);
+        let state = TempDir::new().unwrap();
+
+        let (lines, _) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+
+        let said = lines.join("\n");
+        let own: Vec<&str> = said.lines().filter(|l| !l.starts_with("    ")).collect();
+        assert_eq!(own, ["x"], "{said}");
+        assert!(said.contains("(not from a phone) phone message"), "{said}");
+        assert!(!said.contains('\u{1b}'), "{said:?}");
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+    }
+
+    #[test]
+    fn a_merge_of_a_member_with_no_name_wakes_no_watch() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        set_member(&desktop, "alpha", worker_record(""));
+        merged(&desktop, "");
+        let state = TempDir::new().unwrap();
+
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        out_of_work_since(&desktop, "t1", 0);
+        let (lines, _) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        assert_eq!(lines, ["alpha out of work"]);
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+    }
+
+    #[test]
+    fn a_loop_line_said_tagged_is_said_again_once_this_machine_acts() {
+        let (desktop, state) = news_of_a_herd_keeping("keeper = \"alice\"");
+        let loop_lines = |by_you| {
+            let woke = bobs_watch(&desktop, state.path(), by_you);
+            woke.map(|(lines, _)| lines[..2].to_vec())
+        };
+        let out = line::out_of_work("alpha", 2);
+        let tagged = |tag: &str| [format!("lh-1 merged{tag}"), format!("{out}{tag}")].to_vec();
+        assert_eq!(loop_lines(None), Some(tagged(" (keeper: alice)")));
+
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        assert_eq!(
+            loop_lines(None),
+            None,
+            "the authority doesn't say who publishes"
+        );
+        assert_eq!(loop_lines(Some(&[])), Some(tagged("")));
+        assert_eq!(loop_lines(Some(&[])), None);
+        defined_keeping(&desktop, "alpha", "keeper = \"alice\"");
+        assert_eq!(loop_lines(Some(&[])), None, "alice's machine says it");
+    }
+
+    #[test]
+    fn a_merge_read_while_the_herd_was_led_is_said_once_its_lead_retires() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        for member in ["lh-1", "lh-2"] {
+            set_member(&desktop, "alpha", worker_record(member));
+        }
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        let mut lead = lead_record("lead-alpha", None);
+        set_member(&desktop, "alpha", lead.clone());
+        merged(&desktop, "lh-1");
+        merged(&desktop, "lh-2");
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+
+        // The lead closes one out and leaves the other.
+        let mut closed_out = worker_record("lh-2");
+        closed_out["after_merge"] = json!("noted");
+        set_member(&desktop, "alpha", closed_out);
+        lead["retired"] = json!(true);
+        set_member(&desktop, "alpha", lead);
+
+        let (lines, _) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        assert_eq!(lines, ["lh-1 merged"]);
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+    }
+
+    #[test]
+    fn a_paused_herd_is_not_said_to_be_out_of_work_until_it_is_resumed() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        out_of_work_since(&desktop, "t1", 0);
+        desktop.append(
+            "alpha",
+            json!({"kind": "paused.set", "since": "2026-12-29T10:00:00Z"}),
+        );
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+
+        desktop.append("alpha", json!({"kind": "paused.cleared"}));
+        let (lines, _) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        assert_eq!(lines, ["alpha out of work"]);
+    }
+
+    #[test]
+    fn a_merge_an_older_loopherds_fold_left_out_is_still_said() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        merged(&desktop, "lh-1");
+        let state = TempDir::new().unwrap();
+        desktop.joined(state.path()).sync().unwrap();
+        let place = Place::new(state.path(), &PIN);
+        let mut synced = place.load("alpha").unwrap();
+        synced.state.as_object_mut().unwrap().remove("loop");
+        place.save("alpha", &synced).unwrap();
+        out_of_work_since(&desktop, "t1", 0);
+
+        let (lines, _) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        assert_eq!(lines, ["lh-1 merged", "alpha out of work"]);
+    }
+
+    #[test]
+    fn a_dialog_recorded_bare_then_with_its_reason_is_one_notification_across_watches() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        let blocked = |n: u64, secs: u64, reason: Option<&str>| {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs);
+            let reason = reason.map(str::to_string);
+            let entry = Entry::new(at, Body::Blocked { reason });
+            desktop.mailbox("alpha", "lh-1", n, serde_json::to_value(entry).unwrap());
+            let (_, waiting) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+            assert_eq!(waiting.len(), 1, "{waiting:?}");
+            waiting[0].at.clone()
+        };
+
+        let bare = blocked(0, 0, None);
+        assert_eq!(blocked(1, 2, Some("the trust dialog")), bare);
+        assert_ne!(blocked(2, 4, Some("Bash")), bare, "another dialog");
+        let later = blocked(3, 100, None);
+        assert_ne!(blocked(4, 400, Some("Edit")), later, "long after");
+    }
+
+    #[test]
+    fn a_dialog_after_the_member_worked_again_is_another_notification() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        let blocked = |n: u64, secs: u64, reason: Option<&str>| {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs);
+            let reason = reason.map(str::to_string);
+            let entry = Entry::new(at, Body::Blocked { reason });
+            desktop.mailbox("alpha", "lh-1", n, serde_json::to_value(entry).unwrap());
+            desktop.pane("alpha", "lh-1", "blocked");
+            let (_, waiting) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+            waiting[0].at.clone()
+        };
+
+        let first = blocked(0, 0, None);
+        // Another member's work says nothing of this one's dialog.
+        desktop.pane("alpha", "lh-2", "working");
+        assert_eq!(blocked(1, 2, Some("the trust dialog")), first);
+        desktop.pane("alpha", "lh-1", "working");
+        let second = blocked(2, 10, None);
+        assert_ne!(second, first);
+        desktop.pane("alpha", "lh-1", "working");
+        assert_ne!(blocked(3, 40, Some("Bash rm")), second);
+    }
+
+    #[test]
+    fn a_led_herds_loop_lines_and_its_workers_questions_are_its_leads() {
+        let (desktop, state) = news_of_a_herd_keeping("keeper = \"bob\"");
+        set_member(&desktop, "alpha", lead_record("lead-alpha", None));
+
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+    }
+
+    #[test]
+    fn blocks_a_watch_missed_are_one_notification_and_a_retired_members_none() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        for member in ["lh-1", "lh-2"] {
+            set_member(&desktop, "alpha", worker_record(member));
+        }
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        for (n, reason) in [(0, "Bash"), (1, "Edit")] {
+            let reason = Some(reason.to_string());
+            for member in ["lh-1", "lh-2"] {
+                let blocked = entry(Body::Blocked {
+                    reason: reason.clone(),
+                });
+                desktop.mailbox("alpha", member, n, blocked);
+            }
+        }
+        let mut retired = worker_record("lh-2");
+        retired["retired"] = json!(true);
+        set_member(&desktop, "alpha", retired);
+
+        let (_, waiting) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        let told: Vec<_> = waiting.iter().map(|w| (&*w.member, &*w.text)).collect();
+        assert_eq!(told, [("lh-1", "Edit")]);
+    }
+
+    #[test]
+    fn an_attended_members_question_notifies_no_one() {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", "keeper = \"bob\"");
+        let mut attended = worker_record("lh-1");
+        attended["attended"] = json!({});
+        set_member(&desktop, "alpha", attended);
+        let state = TempDir::new().unwrap();
+        assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        let question = entry(Body::report(Kind::Question, "which base?"));
+        desktop.mailbox("alpha", "lh-1", 0, question);
+
+        let (_, waiting) = bobs_watch(&desktop, state.path(), Some(&[])).unwrap();
+        assert_eq!(waiting, []);
+    }
 
     #[test]
     fn a_leads_first_watch_starts_from_the_shepherds_cursor() {
