@@ -163,7 +163,8 @@ loopherd lead <herd>                        # optional: this machine's own lead
 
 The joined machine needs its own clone of the repo, at the herd's path or
 where its `config.toml`'s `[repos] <herd>` says, and, for someone else's
-machine, their own gh login and tracker credentials.
+machine, their own gh login and tracker credentials. Joining shares nothing:
+herds of its own [stay private](authority.md#your-own-herds-stay-private).
 
 A lead per machine has limits:
 
@@ -283,7 +284,9 @@ or the host's owner person for one started on the host ([D325](decisions/D325.md
 herd file setting `shepherd = "<name>"`, else `shepherd`, for a prompt that
 pings it ([D355](decisions/D355.md)). A param used in `name`,
 `branch` or `worktree`, or any param of a template with no `name`, must be a
-plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`). A `[queue]`, a `[lead]`
+plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`). No param may have the name
+of a placeholder loopherd fills, such as `name` or `requested_by`: the herd
+file is refused with `param <name> is a built-in placeholder`. A `[queue]`, a `[lead]`
 table and the rest are what `init` writes; start from its output or from
 [herd-file.md](herd-file.md).
 

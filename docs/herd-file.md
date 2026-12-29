@@ -36,7 +36,8 @@ lock_wait_timeout = 24
 # The person, by name or ID from `loopherd authority people`, whose
 # shepherd acts on this herd and whose watch sends its notifications. On a
 # cloud authority use the ID: a name there is a GitHub login, which can change.
-# Optional; default the authority's owner person (D278).
+# Optional; default the authority's owner person (D278). On a machine
+# joined to an authority it counts for nothing in a private herd (D508).
 # keeper = "alice"
 # The shepherd over this herd is `shepherd-<this>`, set with `loopherd herd
 # set <herd> shepherd <name>`; only its watch reads the herd. Optional;
@@ -84,7 +85,8 @@ max = 3
 # max_waiting = 2
 
 [template.issue]
-# The words each task line carries, in order.
+# The words each task line carries, in order. None may be named as a
+# placeholder loopherd fills: {herd}, or one listed at `prompt` below.
 params = ["number", "type", "skill", "slug"]
 # The member's name. {herd} and any param are placeholders. `loopherd init`
 # writes a short prefix instead, as in "ma-{number}", asking for it.
