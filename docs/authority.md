@@ -517,9 +517,18 @@ work` and `merged` with no tag and sends its `[notify]` for `question` and
 `blocked`, in a led herd for the lead's own only. The machine that publishes the herd runs the checks behind those
 lines, so the keeper's needs neither the repo nor its logins. On every other
 machine that follows the herd, the lines end `(keeper: <name>)`, or `(on
-<device>)` when the publishing machine's own shepherd acts: the herd names no
-keeper, or its keeper is that machine's person. An authority too old to say
+<device>)` when the herd names no keeper, or one who isn't on the authority. On
+the keeper's own machines they end
+`(on <device>)` too when another machine of theirs publishes the herd, as that
+one's shepherd acts. An authority too old to say
 which herds a person publishes leaves every line tagged, and nothing is sent.
+A device paired before the authority had people belongs to no one, so it never
+acts as a keeper: `revoke` it and pair it again.
+
+A shepherd's first watch of a followed herd prints the `out of work` and
+`merged` that already hold, and one that was tagged prints again, untagged,
+when this machine becomes the one that acts. When a `[notify]` command fails
+there, the shepherd's next watch prints `<shepherd> note` with why.
 
 A keeper who follows the herd from two machines and publishes it from neither
 sees the lines, and gets the notifications, on both. Leave the herd out of one
@@ -1032,7 +1041,10 @@ herd's lead and members keep running throughout.
 - each member's whole prompt, parameters, launch arguments, branch, session
   ID and full local paths;
 - every mailbox entry;
-- pause reasons, gate results, and when each handoff was written.
+- pause reasons, gate results, and when each handoff was written;
+- whether the herd is out of work, with how many listed tasks `feed` refuses,
+  and which members' work merged, with the numbers of later merged PRs
+  ([D514](decisions/D514.md)).
 
 **What never does:** handoff files, pane contents, transcripts,
 `config.toml`, `sandbox/` and credentials.

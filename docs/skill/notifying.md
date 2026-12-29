@@ -47,7 +47,8 @@ herd's page` on a remote authority, never the reply.
 
 Of a herd this machine only follows, your watch sends `question` and
 `blocked`, and only when you act on that herd: its `keeper` is this machine's
-person and no machine of theirs publishes it (D514).
+person and no machine of theirs publishes it (D514). A send that fails there
+is a `<your name> note` line in your next watch, not a `note` for the member.
 
 Keeping a lead with `merge` off from merging, and its merge alert:
 `loopherd docs merge-guard`.

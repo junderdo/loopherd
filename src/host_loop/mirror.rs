@@ -676,6 +676,18 @@ pub(super) fn add_panes(
     panes
 }
 
+/// `newest`, when a herd's newest member was created, as far as `observed`,
+/// what goes up of the herd, tells: one that ended before the share stays here.
+fn newest_going_up(observed: &Value, newest: Option<&str>) -> Value {
+    let going = observed["ledger"].as_object().into_iter().flatten();
+    let going = going.filter(|(_, record)| {
+        let slotless = record["no_slot"] == true || !record["attended"].is_null();
+        !slotless
+    });
+    let created = going.filter_map(|(_, record)| record["created"].as_str());
+    json!(created.filter(|created| Some(*created) <= newest).max())
+}
+
 /// Sets the loop lines: those `found`, else the ones the log holds. A streak
 /// the log holds stays as it is there, and so does a member's `merged`, which
 /// ends only with the member.
@@ -688,7 +700,7 @@ fn add_loop(observed: &mut Value, folded: &Value, found: Option<&Loop>) {
         None => was["out_of_work"].clone(),
         Some(None) => Value::Null,
         Some(Some(out)) => {
-            let newest = json!(out.newest_member);
+            let newest = newest_going_up(observed, out.newest_member.as_deref());
             let held = &was["out_of_work"];
             match !held.is_null() && held["newest_member"] == newest {
                 true => held.clone(),
@@ -904,9 +916,21 @@ mod tests {
         told_to(desk, &desk.log, found)
     }
 
+    /// A desk whose herd had members created at `t1` and `t2`.
+    fn desk_with_streaks() -> Desk {
+        let mut desk = Desk::new();
+        for created in ["t1", "t2"] {
+            let mut ended = member(&format!("since-{created}"));
+            ended.created = created.into();
+            ended.retired = true;
+            desk.authority.ledger_mut().record(ended).unwrap();
+        }
+        desk
+    }
+
     #[test]
     fn a_herd_out_of_work_is_told_once_a_streak_and_its_end() {
-        let desk = Desk::new();
+        let desk = desk_with_streaks();
         let on = |newest: &str| {
             json!({
                 "kind": "loop.state", "actor": "host", "line": "out_of_work", "on": true,
@@ -936,6 +960,25 @@ mod tests {
         // As after a restart, which has checked nothing yet.
         desk.pass();
         assert!(told(&desk, vec![out_of_work("t2", 0)])[0].is_empty());
+    }
+
+    #[test]
+    fn out_of_work_names_no_member_that_doesnt_go_up() {
+        let mut slotless = json!({"created": "t3"});
+        slotless["no_slot"] = json!(true);
+        let ledger = json!({"ann": {"created": "t1"}, "bob": slotless, "new": {"created": "t9"}});
+        let told = |ledger: Value| {
+            let mut observed = herd_state::empty();
+            observed["herd"] = json!({});
+            observed["ledger"] = ledger;
+            let found = out_of_work("t5", 0);
+            add_loop(&mut observed, &herd_state::empty(), Some(&found));
+            observed["loop"]["out_of_work"]["newest_member"].clone()
+        };
+        // The member from t5 stayed here, and the one from t9 came after the check.
+        assert_eq!(told(ledger), "t1");
+        assert_eq!(told(json!({})), Value::Null);
+        assert_eq!(told(json!({"zed": {"created": "t5"}})), "t5");
     }
 
     #[test]
@@ -1066,7 +1109,7 @@ mod tests {
 
     #[test]
     fn an_authority_whose_fold_leaves_loop_lines_out_is_sent_each_once() {
-        let desk = Desk::new().with_member("ann");
+        let desk = desk_with_streaks().with_member("ann");
         let older = Older::new(false);
         let again = || out_of_work("t1", 0);
         let and_merged = Loop {

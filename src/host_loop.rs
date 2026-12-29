@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -64,7 +65,7 @@ impl HostLoop<'_> {
     /// so a long `feed` never holds up the panes; a request running when the
     /// stop comes finishes and is answered first. If either panics, the other
     /// stops and the panic goes on, so no client waits on a loop half dead.
-    /// The herds' loops are checked in a third thread, which a stop doesn't wait for.
+    /// The herds' loops are checked in a third thread, whose running command a stop kills.
     pub fn run(&self, stop: Arc<AtomicBool>) {
         let mut requests = Requests::new(self.label.clone(), self.places.clone())
             .stopping(stop.clone())
@@ -75,7 +76,7 @@ impl HostLoop<'_> {
         let (herds, published) = mpsc::channel();
         let loops = Arc::new(Loops::default());
         let mirror = mirror.telling(loops.clone());
-        check_loops(desk, loops, published, stop.clone());
+        let checks = check_loops(desk, loops, published, stop.clone());
         let followed = Following::default();
         let _stop_following = followed.stopping();
         let passed = |pass: Pass| {
@@ -95,7 +96,7 @@ impl HostLoop<'_> {
                 followed.open(pass.published, hosting, poll);
             }
         };
-        std::thread::scope(|scope| {
+        let ran = std::thread::scope(|scope| {
             let runner = std::thread::Builder::new()
                 .name("requests".into())
                 .spawn_scoped(scope, || {
@@ -123,26 +124,33 @@ impl HostLoop<'_> {
             }));
             stop.store(true, Ordering::SeqCst);
             let ran = runner.join().and_then(|ran| ran);
-            if let Err(panic) = published.and(ran) {
-                resume_unwind(panic);
-            }
+            published.and(ran)
         });
+        // Without its sender the thread ends once its command is killed.
+        drop(herds);
+        if let Some(checks) = checks {
+            let _ = checks.join();
+        }
+        if let Err(panic) = ran {
+            resume_unwind(panic);
+        }
     }
 }
 
 /// Checks the loop of each herd last heard on `published`, once every
 /// [`loop_checks::EVERY`], and keeps what it found in `loops`. The thread owns
-/// what it reads and is left to end by itself, since a herd's command may take
-/// long; a failure is told once until it changes.
+/// what it reads, and ends once `stop` is set, killing the command it runs, or
+/// `published` closes; a failure is told once until it changes.
 fn check_loops(
     desk: &Desk,
     loops: Arc<Loops>,
     published: mpsc::Receiver<BTreeSet<String>>,
     stop: Arc<AtomicBool>,
-) {
+) -> Option<JoinHandle<()>> {
     let (authority, paths) = (desk.authority.clone(), desk.paths.clone());
     let mut told: BTreeMap<String, Option<String>> = BTreeMap::new();
     let checks = move || {
+        crate::shell::stop_commands_on(stop.clone());
         let mut next = Instant::now();
         while let Ok(mut herds) = published.recv() {
             while let Ok(newer) = published.try_recv() {
@@ -157,6 +165,10 @@ fn check_loops(
                 }
                 let check = AssertUnwindSafe(|| check_loop(&authority, &paths, herd));
                 let checked = catch_unwind(check);
+                // What it was running was cut short, so it found nothing.
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 let checked = checked.unwrap_or_else(|_| bail!("the check panicked"));
                 let failure = match &checked {
                     Ok(found) if found.failed.is_empty() => None,
@@ -176,12 +188,13 @@ fn check_loops(
             next = Instant::now() + loop_checks::EVERY;
         }
     };
-    if let Err(e) = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("loop checks".into())
         .spawn(checks)
-    {
-        eprintln!("loopherd: warning: herds' `out of work` and `merged` go unchecked: {e}");
-    }
+        .inspect_err(|e| {
+            eprintln!("loopherd: warning: herds' `out of work` and `merged` go unchecked: {e}")
+        })
+        .ok()
 }
 
 fn check_loop(
@@ -608,6 +621,58 @@ mod tests {
         });
 
         assert_eq!(out["refused"], 0, "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_host_kills_the_check_command_it_was_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = EmbeddedAuthority::at(dir.path());
+        let pid = dir.path().join("pid");
+        let definition = format!(
+            "repo = {:?}\nworkspace = \"app\"\n\
+             [template.pr]\nparams = [\"number\"]\nname = \"pr-{{number}}\"\nprompt = \"review\"\n\
+             [queue]\ntemplate = \"pr\"\nsource = \"echo $$ > pid.new; mv pid.new pid; sleep 50; true\"\nmax = 1\n",
+            dir.path()
+        );
+        let herds = authority.herds();
+        herds.create("alpha", &definition, &[], &|| Ok(())).unwrap();
+        let herdr = FakeHerdr::new(&[("w9", "desk")]);
+        let paths = Paths::under(dir.path());
+        let log = InProcessLog::new(crate::herd_state::fold);
+        let host = HostLoop {
+            log: &log,
+            hosting: None,
+            label: Writer::Authority,
+            desk: crate::test_fakes::desk(authority, &paths, &herdr, People::Local),
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            places: None,
+            request_poll: Duration::from_millis(10),
+            sharing: None,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = std::thread::scope(|scope| {
+            let stopping = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !pid.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                stop.store(true, Ordering::SeqCst);
+                Instant::now()
+            });
+            host.run(stop.clone());
+            stopping.join().unwrap()
+        });
+
+        assert!(stopped.elapsed() < Duration::from_secs(10));
+        let pid: i32 = std::fs::read_to_string(&pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only asks whether the process is there.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{pid} still runs");
     }
 
     /// Whether a loop whose `half` panics passes the panic on; an error if it's still running after 10 s.

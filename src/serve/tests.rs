@@ -3195,6 +3195,37 @@ fn the_listing_says_which_herds_any_device_of_the_asking_person_publishes() {
     assert_eq!(said(&bobs_other), only("bobs"), "their other device");
     assert_eq!(said(&alices), Some(BTreeSet::new()));
     assert_eq!(said(&owners), only("home"), "what this machine publishes");
+
+    trust.revoke("bob-1").unwrap();
+    let none = Some(BTreeSet::new());
+    assert_eq!(
+        said(&bobs_other),
+        none,
+        "a revoked device publishes nothing"
+    );
+}
+
+#[test]
+fn only_a_herds_publisher_writes_its_loop_lines() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let laptop = client(&running, TOKEN);
+    let tower = client(
+        &running,
+        &paired(&running, dir.path(), Some("alice"), "tower"),
+    );
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    laptop.append("alpha", "laptop-adopt-1", defined).unwrap();
+    let out = json!({
+        "kind": "loop.state", "line": "out_of_work", "on": true, "newest_member": null, "refused": 0,
+    });
+
+    for id in ["tower-sync-2", "laptop-sync-2", "tower-pane-2", "w-2"] {
+        assert_forbidden(tower.append("alpha", id, out.clone()));
+    }
+    let published = laptop.append("alpha", "laptop-sync-2", out);
+    assert!(matches!(published, Ok(Appended::New(_))), "{published:?}");
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 2);
 }
 
 #[test]

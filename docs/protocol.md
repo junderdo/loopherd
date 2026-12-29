@@ -456,17 +456,21 @@ changed as `loop.state` events ([D514](decisions/D514.md)), so that a shepherd
 elsewhere sees the herd's `out of work` and `merged` lines and runs no command
 from its file. A herd with a lead has neither line, as they are the lead's.
 
-- `out_of_work` with `on: true` says the herd isn't paused, has no open worker
-  and has no task to feed or make ready. `newest_member` is when its newest
-  member was created: a new value is a new streak, with no `on: false` between.
+- `out_of_work` with `on: true` says the herd has no open worker and no task to
+  feed or make ready. Pausing the herd writes nothing here and its streak goes
+  on when it resumes, so a client shows nothing while `paused` is set.
+  `newest_member` is when the newest member in its log was created: a new value
+  is a new streak, with no `on: false` between.
   `refused` is how many listed tasks `feed` refuses for their names, as the
   streak began.
 - `merged` says the member's `merged` check passed and it still needs closing
   out. `prs` holds the PRs merged since the herd's `after_merge` last ran for
   the member, and is empty for its first merge.
 - A check that fails or can't finish writes nothing.
-- A client reading old events compares each one's `seq` with the one in `loop`:
-  an event that isn't there no longer holds.
+- What holds is what `loop` says, whichever events a client has read. It keeps
+  which of those lines it has shown, by `seq`, and one whose `seq` isn't in
+  `loop` no longer holds. A `merged` whose member's record has `after_merge`
+  `"noted"` and all of `prs` in `merged_prs` is closed out.
 - A client that doesn't know the kind, or a `line`, ignores it. An authority
   that doesn't know the kind refuses it as `forbidden`, as it does any unknown
   kind under a publisher's ID. The publisher goes on with everything else and

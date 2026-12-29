@@ -3348,7 +3348,7 @@ fn a_keepers_joined_machine_prints_a_merge_untagged_and_notifies_of_a_question_f
         std::fs::create_dir_all(laptop.bin()).unwrap();
         fakes::executable(
             &command,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", told.display()),
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 3\n", told.display()),
         );
         let pair = ["pair", "--person", person];
         joined_as(&format!("{person}s"), &desktop, &laptop, &url, true, &pair);
@@ -3390,10 +3390,30 @@ fn a_keepers_joined_machine_prints_a_merge_untagged_and_notifies_of_a_question_f
         once_written(&alice_told, 1),
         "question alpha lh-1 which base?\n"
     );
-    let lines = seen(&bobs);
-    assert!(lines.contains("lh-1 merged (keeper: alice)\n"), "{lines}");
-    assert!(lines.contains("which base?"), "{lines}");
+    let bobs_lines = seen(&bobs);
+    assert!(
+        bobs_lines.contains("lh-1 merged (keeper: alice)\n"),
+        "{bobs_lines}"
+    );
+    assert!(bobs_lines.contains("which base?"), "{bobs_lines}");
     assert!(!bob_told.exists(), "only the keeper is notified");
+
+    // The wake after the question's says that its notification failed.
+    let mut said = lines;
+    if !said.contains("notify command failed") {
+        said = alices.run_loopherd(&["watch", "--timeout", "20"], "").0;
+    }
+    assert!(said.contains("notify command failed (exit 3)"), "{said}");
+    let (said, _, code) = alices.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!((said.as_str(), code), ("", Some(2)), "it is said once");
+
+    let late = Machine::new();
+    let pair = ["pair", "--person", "alice"];
+    joined_as("alices-2", &desktop, &late, &url, true, &pair);
+    let (said, err, code) = late.run_loopherd(&["watch", "--timeout", "20"], "");
+    assert_eq!((said.as_str(), code), ("lh-1 merged\n", Some(0)), "{err}");
+    let (said, _, code) = late.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!((said.as_str(), code), ("", Some(2)), "it is said once");
 }
 
 /// `serve` takes a claim from no device, so this shows only that the hosting

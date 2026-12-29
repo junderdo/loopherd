@@ -2627,6 +2627,8 @@ struct FollowedWake {
     mailboxes: Arc<dyn report::Mailboxes>,
     /// Whose watch it is, to whom a notification that fails is noted.
     shepherd: String,
+    /// When the failed notification among its lines was noted.
+    failure: Option<String>,
     _held: Vec<lock::Lock>,
 }
 
@@ -2639,13 +2641,20 @@ impl FollowedWake {
                 warn(&format!("sent no notification: {e:#}"));
             }
         }
+        if let Some(at) = &self.failure {
+            let told = EmbeddedAuthority::from_env()
+                .and_then(|own| notify::failure_told(own.mailboxes(), &self.shepherd, at));
+            if let Err(e) = told {
+                warn(&format!("the failed notification is said again: {e:#}"));
+            }
+        }
         self.wake.mark_read(warn)
     }
 }
 
 /// Sends the notifications `config.toml` asks for of followed herds' members.
 /// One that fails is noted to `shepherd`, this machine's, as their mailboxes
-/// are another machine's.
+/// are another machine's, and its next watch says so.
 fn notify_followed(
     waiting: &[notify::Waiting],
     marks: &dyn report::Mailboxes,
@@ -2727,7 +2736,23 @@ fn watch_followed(
             })
             .ok()
     });
+    // `reports` reads the authority's members, so no one else would say it.
+    let failure = std::cell::RefCell::new(None);
+    let failures = || {
+        let Some(name) = name.as_deref().filter(|_| failure.borrow().is_none()) else {
+            return vec![];
+        };
+        let own = EmbeddedAuthority::from_env();
+        let noted = own.and_then(|own| notify::untold_failure(own.mailboxes(), name));
+        let Ok(Some(note)) = noted else {
+            return vec![];
+        };
+        let lines = report::render(name, &note);
+        failure.replace(Some(note.at));
+        lines
+    };
     let watcher = joined::Watcher {
+        own_lines: Some(&failures),
         roster: roster.as_ref(),
         lead: lead.as_deref(),
         here: label.as_deref(),
@@ -2832,6 +2857,7 @@ fn watch_followed(
         joined::Ended::Woke(wake) => FollowedEnd::Woke(Box::new(FollowedWake {
             wake: *wake,
             mailboxes: authority.mailboxes().shared(),
+            failure: failure.take(),
             shepherd: name.unwrap_or_else(|| context::SHEPHERD.to_string()),
             _held: held,
         })),

@@ -344,6 +344,31 @@ pub fn failed(
     noted
 }
 
+/// The mark holding the time of the last failure [`untold_failure`] gave and a watch said.
+const FAILURE_TOLD: &str = "notify-failure-told";
+
+/// The note [`failed`] left `name` of a sender that hasn't succeeded since,
+/// unless a watch said it, as [`failure_told`] notes.
+pub fn untold_failure(mailboxes: &dyn Mailboxes, name: &str) -> Result<Option<Entry>> {
+    let marks = mailboxes.marks();
+    let failing = [Sender::Herdr, Sender::Command].map(failure_mark);
+    if !failing.iter().any(|mark| marks.exists("", mark)) {
+        return Ok(None);
+    }
+    let (entries, _) = mailboxes.history(name)?;
+    let last = entries.into_iter().rev();
+    let last = last
+        .into_iter()
+        .find(|e| matches!(e.body, Body::Note { .. }));
+    let told = marks.read(name, FAILURE_TOLD)?;
+    Ok(last.filter(|note| told.as_ref() != Some(&note.at)))
+}
+
+/// Notes that a watch said the failure noted `at`.
+pub fn failure_told(mailboxes: &dyn Mailboxes, name: &str, at: &str) -> Result<()> {
+    mailboxes.marks().write(name, FAILURE_TOLD, at)
+}
+
 /// The mark a lead's `no_broker` notification leaves until a watch sees its broker running.
 const NO_BROKER: &str = "no-broker";
 
