@@ -134,9 +134,7 @@ name already in use picks that person. See
 On the machine that joins, run the command `pair` printed. It names the
 host's address, its LAN IP or a name this machine can resolve with the
 port, and the host's certificate fingerprint as `--pin`
-([D370](decisions/D370.md)). An address with no port, such as
-`https://cloud.example`, means port 443, and loopherd shows and keeps it as
-`https://cloud.example:443` ([D513](decisions/D513.md)):
+([D370](decisions/D370.md)):
 
 ```bash
 loopherd authority join https://192.168.1.20:7443 --pin fd730dea…f631bd
@@ -172,10 +170,18 @@ kept pin; it checks only the `--pin` it is given.
 Without `--pin`, `join` accepts only a certificate that chains to a root
 this machine trusts and names the URL's host, such as a cloud authority's.
 It keeps no pin; later connections accept any certificate for that host
-that chains to a trusted root, so the authority can renew it:
+that chains to a trusted root, so the authority can renew it. To join
+Loopherd Cloud, run the command its pages give:
+
+```bash
+loopherd authority join https://cloud.loopherd.dev
+```
+
+An address with no port means port 443, and loopherd shows and keeps it
+with `:443` ([D513](decisions/D513.md)):
 
 ```text
-https://<host>:<port>'s certificate chains to a root this machine trusts
+https://cloud.loopherd.dev:443's certificate chains to a root this machine trusts
 pairing code:
 ```
 

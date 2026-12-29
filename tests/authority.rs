@@ -2951,6 +2951,24 @@ fn pair_prints_the_laptops_join_command_with_the_pin_and_no_bare_fingerprint() {
 }
 
 #[test]
+fn pair_with_a_url_naming_no_port_prints_it_in_the_join_command_and_the_phone_link() {
+    let desktop = Machine::new();
+    let (_served, _) = serve(&desktop);
+    for given in ["https://desk.lan", "https://desk.lan/"] {
+        let (said, err, code) = desktop.run(&["pair", "--url", given], "");
+        assert_eq!(code, Some(0), "{err}");
+        assert!(
+            said.contains("run: loopherd authority join https://desk.lan --pin "),
+            "{given}: {said}"
+        );
+        assert!(
+            said.contains("on a phone, open https://desk.lan/phone#code="),
+            "{given}: {said}"
+        );
+    }
+}
+
+#[test]
 fn devices_marks_the_ones_paired_from_the_phone_page() {
     let desktop = Machine::new();
     let authority = desktop.config().join("authority");
