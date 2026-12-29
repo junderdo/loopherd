@@ -340,8 +340,11 @@ shepherd](#messages-to-the-shepherd)): `seq` is its event's, `state` is
 has `host`, the machine whose watch claimed it. `shepherd_replies` holds the
 shepherd's replies to them, oldest first: `message` is the `seq` of the
 message answered, `from` the shepherd's name and `host` the machine it
-replied from. How many are kept, and `shepherd_size`, are described under
-[Kept messages](#kept-messages). `mailboxes` holds only each member's newest entries;
+replied from. A message may have `work` and a reply `seen`, left out until
+there is one ([What the shepherd does, and
+receipts](#what-the-shepherd-does-and-receipts)). How many are kept, and
+`shepherd_size`, are described under [Kept messages](#kept-messages).
+`mailboxes` holds only each member's newest entries;
 `mailbox_cuts` and `mailbox_sizes` are described under [Cut
 mailboxes](#cut-mailboxes). The other per-member keys hold only members in `ledger`,
 and only those with something to hold. `hosts` and `waiting` are
@@ -375,13 +378,18 @@ described under [Host states](#host-states).
 | `shepherd.claimed` | `message`, a message's `seq`; `host`, the claiming device; `at` | that message, if `waiting`, becomes `read`, with `host`, and `claim`, the `seq` of the `shepherd_claim` it grants, read from the end of the event's write ID, `…shepherd-claimed-<seq>` |
 | `shepherd.withdrawn` | `message`; `at` | that message, if `waiting`, becomes `withdrawn` |
 | `shepherd.replied` | `message`; `from`, the shepherd's name; `host`, the replying device; `at`; `text` | that message, if `read` or `replied`, becomes `replied`, and the reply is added to `shepherd_replies`, and the messages are [cut](#kept-messages) to their limits |
+| `shepherd.working` | `message`; `at` | that message, if `read` with no `work`, gets `work`, `{"state": "working", "at": …}` |
+| `shepherd.stopped` | `message`; `at` | that message, if `read` and not `stopped`, gets `work`, `{"state": "stopped", "at": …}` |
+| `shepherd.seen` | `reply`, a reply's `seq`; `person`, a person's ID; `name`, theirs; `at` | that reply gets `{person, name, at}` at the end of its `seen`, unless it has one of that `person` or holds 20 |
 
-The four `shepherd.` kinds count under an `authority:` write ID. The herd's
-`publisher` may also write two of them, under its request runner's own IDs:
-`<device>-shepherd-claimed-<seq>` for `shepherd.claimed` and
-`<device>-shepherd-replied-<seq>` for `shepherd.replied`. Any other of them
-changes nothing: a claim or reply from another device, and a message or
-withdrawal from any device, the publisher included. A message in another state
+The `shepherd.` kinds count under an `authority:` write ID. The herd's
+`publisher` may also write four of them, under its own IDs:
+`<device>-shepherd-claimed-<seq>` for `shepherd.claimed`,
+`<device>-shepherd-replied-<seq>` for `shepherd.replied`,
+`<device>-shepherd-working-<seq>` for `shepherd.working` and
+`<device>-shepherd-stopped-<seq>` for `shepherd.stopped`. Any other of them
+changes nothing: one of those four from another device, and a message,
+withdrawal or receipt from any device, the publisher included. A message in another state
 than the table asks for isn't changed either, so of a claim and a withdrawal
 the first logged holds. [Messages to the shepherd](#messages-to-the-shepherd)
 says which an authority takes on its socket.
@@ -566,12 +574,14 @@ and while the state holds more than 1,000 messages or their size is over
 3. the oldest message.
 
 The message and the reply that the event adds or is about are never dropped,
-nor is the message that reply answers. The choice is made again for each one
+nor is the message that reply answers. So a `shepherd.claimed`, `.working` or
+`.stopped` spares its message, and a `shepherd.seen` its reply and the message
+answered. The choice is made again for each one
 dropped.
 
 **Size.** An entry of `shepherd_messages` or `shepherd_replies` counts for its
 length in UTF-8 bytes as compact JSON, written as for [a mailbox's
-size](#cut-mailboxes), and 1 more. All its fields count.
+size](#cut-mailboxes), and 1 more. All its fields count, `work` and `seen` too.
 
 **`shepherd_size`** is `[messages, replies, bytes]`: how many of each the state
 holds, and their size together, so that an event measures only what it changes.
@@ -579,8 +589,9 @@ It is `null` before the first message. When it is absent, or its counts don't
 match, the fold measures them all again at the next event about a message.
 Readers can ignore it.
 
-**An event about a message or a reply that was dropped** changes nothing. A
-reply to one is refused, as the herd doesn't hold it.
+**An event about a message or a reply that was dropped** changes nothing, a
+`shepherd.working`, `shepherd.stopped` or `shepherd.seen` included, and what was
+dropped takes its `work` or `seen` along. A reply to a dropped message is refused, as the herd doesn't hold it.
 
 **A snapshot** is one frame. A loopherd client takes one of up to 64 MiB, and
 one from before D516 up to 16 MiB. Mailboxes may take 4 MiB of it and messages
@@ -739,7 +750,7 @@ watch of that shepherd's claims it, then prints it (D409, D416). The runner
 answers all four verbs, one request at a time, and none of their answers
 wakes a `watch`.
 
-Who writes the four events depends on whether the authority signs people in
+Who writes these four events depends on whether the authority signs people in
 ([D457](decisions/D457.md) item 11, [D501](decisions/D501.md)):
 
 | Event | On `serve` | On an authority that signs people in, such as a cloud one |
@@ -752,7 +763,7 @@ Who writes the four events depends on whether the authority signs people in
 `<seq>` is the request's `seq`, and `<id>` is the authority's to choose, one
 per message or withdrawal in the herd.
 
-- **On the socket.** `serve` refuses every device all four events with
+- **On the socket.** `serve` refuses every device all `shepherd.` events with
   `forbidden`. An authority that signs people in refuses every device, the
   herd's publisher and an owner's included, a `shepherd.message`, a
   `shepherd.withdrawn`, a `shepherd_tell` and a `shepherd_withdraw`. It takes
@@ -789,6 +800,42 @@ per message or withdrawal in the herd.
   doesn't hold, one still waiting and one withdrawn. Once it is logged, the
   runner sends the `shepherd_reply` notification its host's `[notify]` asks
   for, without the text (D421).
+
+#### What the shepherd does, and receipts
+
+Three more events follow a message once it is read
+([D515](decisions/D515.md)). None of them wakes a `watch`.
+
+| Event | Who writes it | Write ID |
+|---|---|---|
+| `shepherd.working` | the herd's publisher | `<device>-shepherd-working-<message>`, or `authority:shepherd-working-<message>` on `serve` |
+| `shepherd.stopped` | the same | `<device>-shepherd-stopped-<message>`, or `authority:shepherd-stopped-<message>` on `serve` |
+| `shepherd.seen` | the authority itself, for a signed-in owner | `authority:shepherd-seen-<reply>-<person ID>` |
+
+- **On the socket.** An authority that signs people in takes a
+  `shepherd.working` or `shepherd.stopped` as it takes a claim: only from the
+  device that publishes the herd, under the ID above with that device's own
+  name. It refuses any other, and every device a `shepherd.seen`, with
+  `forbidden`.
+- **Working** says that the shepherd's agent was seen working after the claim.
+  **Stopped** says that it then rested for 10 seconds without having replied, or
+  rested for 30 seconds after the claim: it is idle, on a dialog or gone, and
+  the event doesn't say which. Each is written once a message at most, and
+  `stopped` is final, though a reply may still follow. A reply drops `work`.
+- **What a page may show.** `working` holds only while the device that
+  publishes the herd is connected; while it is away, nobody knows. A `read`
+  message without `work` tells only that it was read: its host is from before
+  these events, another machine claimed it, or nothing was seen yet.
+- **Seen** says that an owner's page showed the reply. The authority writes it
+  for a reply the herd keeps, once per person; of two, the first holds. A
+  shepherd's watch prints the names with the
+  reply when it prints that as an earlier entry. `serve` writes none.
+- **No longer kept.** Any of the three for a message or reply the herd no
+  longer keeps changes nothing. A message that is dropped takes its `work`
+  along, and a reply its `seen`.
+- **Before these events.** A client that doesn't know the kinds changes nothing
+  by them. An authority that doesn't answers `forbidden`. The host then says so
+  once, publishes everything else, and tries again after 10 minutes.
 
 ### Host verbs
 
@@ -1332,13 +1379,16 @@ LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \
   cargo test --test cloud_conformance
 ```
 
-The test is skipped unless both are set, and fails if only one is. Four more
+The test is skipped unless both are set, and fails if only one is. Five more
 checks use an owner's device and an operator's. One asserts that the
 authority stamps an owner's `request.done` with its device's `actor` and
 refuses an operator's, without which a host's answers count for nothing
-(D334). Another asserts that a `shepherd.message` and a `shepherd.withdrawn`
-are `forbidden` from both, though the owner's publishes the herd
-([D501](decisions/D501.md)). A third asserts that a write ID ending in
+(D334). Another asserts that a `shepherd.message`, a `shepherd.withdrawn` and a
+`shepherd.seen` are `forbidden` from both, though the owner's publishes the herd
+([D501](decisions/D501.md), [D515](decisions/D515.md)). One asserts that a
+`shepherd.working` and a `shepherd.stopped` are taken from that publisher under
+its own ID for each, and are `forbidden` under any other and from the operator's
+(D515). Another asserts that a write ID ending in
 `adopt-<n>` or `sync-<n>` is `forbidden` from both, except the owner's own on a
 herd's state ([D505](decisions/D505.md)). The last asserts that both get the same
 [people list](#the-people-list), with its fields and no others, and that each

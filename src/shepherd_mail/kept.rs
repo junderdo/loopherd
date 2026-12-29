@@ -42,25 +42,55 @@ pub(super) fn add_reply(state: &mut Value, reply: Value) {
 }
 
 /// Makes `change` to the message numbered `seq` if it is in one of the states
-/// `from`; returns whether it was.
+/// `from`, and drops the oldest past the limits; returns whether it was.
 pub(super) fn settle(
     state: &mut Value,
     seq: &Value,
     from: &[&str],
     change: impl FnOnce(&mut Value),
 ) -> bool {
-    let mut kept = Kept::take(state);
-    let found = (kept.messages.iter_mut())
-        .find(|m| m["seq"] == *seq)
-        .filter(|m| from.iter().any(|state| m["state"] == *state));
-    let settled = found.is_some();
-    if let Some(message) = found {
-        kept.bytes -= weight(message);
-        change(message);
-        kept.bytes += weight(message);
+    let Some(at) = position(&state[MESSAGES], seq) else {
+        return false;
+    };
+    if !from.iter().any(|s| state[MESSAGES][at]["state"] == *s) {
+        return false;
     }
+    let mut kept = Kept::take(state);
+    let spared = Spared {
+        message: seq.clone(),
+        reply: Value::Null,
+    };
+    let message = &mut kept.messages[at];
+    kept.bytes -= weight(message);
+    change(message);
+    kept.bytes += weight(message);
+    kept.cut(&spared);
     kept.put(state);
-    settled
+    true
+}
+
+/// Makes `change` to the reply numbered `seq`, if it is kept, and drops the
+/// oldest past the limits.
+pub(super) fn change_reply(state: &mut Value, seq: &Value, change: impl FnOnce(&mut Value)) {
+    let Some(at) = position(&state[REPLIES], seq) else {
+        return;
+    };
+    let mut kept = Kept::take(state);
+    let reply = &mut kept.replies[at];
+    let spared = Spared {
+        message: reply["message"].clone(),
+        reply: seq.clone(),
+    };
+    kept.bytes -= weight(reply);
+    change(reply);
+    kept.bytes += weight(reply);
+    kept.cut(&spared);
+    kept.put(state);
+}
+
+/// Where in `list` the entry numbered `seq` is.
+fn position(list: &Value, seq: &Value) -> Option<usize> {
+    list.as_array()?.iter().position(|e| e["seq"] == *seq)
 }
 
 /// What the event being folded is about, which it never drops.
@@ -161,7 +191,7 @@ mod tests {
     const BYTES: usize = 9_437_184;
 
     /// A herd whose authority writes every event.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct Herd {
         state: Value,
         seq: u64,
@@ -204,6 +234,39 @@ mod tests {
             }))
         }
 
+        /// `kind`, `shepherd.working` or `shepherd.stopped`, on `message`.
+        fn work(&mut self, kind: &str, message: u64) {
+            self.write(json!({"kind": kind, "message": message, "at": "2026-12-29T10:01:30Z"}));
+        }
+
+        fn seen(&mut self, reply: u64, person: usize) {
+            self.write(json!({
+                "kind": "shepherd.seen", "reply": reply, "person": format!("p-{person:034}"),
+                "name": format!("{person:030}"), "at": "2026-12-29T10:03:00Z",
+            }));
+        }
+
+        /// Sends and answers `text` until one more would pass 9 MiB, then
+        /// brings the size to exactly that with a last, short message, claimed.
+        fn fill(&mut self) -> u64 {
+            let wide = "\u{1f411}".repeat(4000);
+            self.answered(&wide);
+            while self.size() + 40_000 < BYTES {
+                self.answered(&wide);
+            }
+            let probe = self.send("");
+            self.claim(probe);
+            while BYTES - self.size() > 4300 {
+                self.send(&"x".repeat(4000));
+            }
+            let before = self.measured();
+            self.send("");
+            let empty = self.measured() - before;
+            self.send(&"x".repeat(BYTES - self.measured() - empty));
+            assert_eq!(self.measured(), BYTES);
+            probe
+        }
+
         /// A message sent, claimed and replied to; its `seq` and its reply's.
         fn answered(&mut self, text: &str) -> (u64, u64) {
             let message = self.send(text);
@@ -229,6 +292,11 @@ mod tests {
             let lists = ["shepherd_messages", "shepherd_replies"];
             let entries = lists.iter().flat_map(|l| self.state[l].as_array().unwrap());
             entries.map(|e| e.to_string().len() + 1).sum()
+        }
+
+        /// What the fold counts them for, which `assert_counted` checks.
+        fn size(&self) -> usize {
+            self.state["shepherd_size"][2].as_u64().unwrap() as usize
         }
 
         fn assert_counted(&self) {
@@ -309,14 +377,16 @@ mod tests {
         let wide = "\u{1f411}".repeat(4000);
         let (oldest, _) = herd.answered("oldest");
         let (next, _) = herd.answered(&wide);
-        while herd.messages()[1] == next {
+        while herd.size() + 40_000 < BYTES {
             herd.answered(&wide);
         }
-        let next = herd.messages()[1];
+        assert_eq!(herd.messages()[..2], [oldest, next]);
         let mut late = 0;
-        while herd.messages().contains(&next) {
+        // 16,000 bytes each, so the third is past the limit.
+        for _ in 0..3 {
             late = herd.reply(oldest, &wide);
         }
+        assert!(!herd.messages().contains(&next));
         assert_eq!(herd.messages()[0], oldest);
         assert_eq!(herd.replies().last(), Some(&late));
         herd.assert_counted();
@@ -379,6 +449,89 @@ mod tests {
         assert_eq!(kept, sent[sent.len() - kept.len()..]);
         assert!(herd.measured() <= BYTES);
         herd.assert_counted();
+    }
+
+    #[test]
+    fn a_thousand_of_the_longest_have_room_for_replies_that_10_people_saw() {
+        // As far into its log as a herd is that has written them all.
+        let mut herd = Herd {
+            seq: 13 * MESSAGES as u64,
+            ..Herd::default()
+        };
+        let (_, reply) = herd.answered(&"x".repeat(4000));
+        for person in 0..10 {
+            herd.seen(reply, person);
+        }
+        herd.assert_counted();
+        assert!(herd.measured() * MESSAGES <= BYTES, "{}", herd.measured());
+    }
+
+    #[test]
+    fn work_and_a_receipt_past_9_mib_drop_the_oldest_and_never_their_own() {
+        let mut full = Herd::default();
+        let read = full.fill();
+        for kind in ["shepherd.working", "shepherd.stopped"] {
+            let mut herd = full.clone();
+            let oldest = herd.messages()[0];
+            herd.work(kind, read);
+            assert!(!herd.messages().contains(&oldest), "{kind}");
+            assert!(herd.messages().contains(&read), "{kind}");
+            herd.assert_counted();
+        }
+
+        let mut herd = full;
+        let (oldest, next) = (herd.messages()[0], herd.messages()[1]);
+        let reply = herd.replies()[0];
+        herd.seen(reply, 1);
+        assert_eq!(herd.messages()[0], oldest);
+        assert_eq!(herd.replies()[0], reply);
+        assert_eq!(
+            herd.state["shepherd_replies"][0]["seen"][0]["at"],
+            "2026-12-29T10:03:00Z"
+        );
+        assert!(!herd.messages().contains(&next));
+        herd.assert_counted();
+    }
+
+    #[test]
+    fn a_dropped_message_takes_its_work_along_and_a_dropped_reply_its_seen() {
+        let mut herd = Herd::default();
+        let worked = herd.send("worked on");
+        herd.claim(worked);
+        herd.work("shepherd.working", worked);
+        let (seen, reply) = herd.answered("seen");
+        herd.seen(reply, 1);
+        assert!(herd.state.to_string().contains("\"work\""));
+        assert!(herd.state.to_string().contains("\"seen\""));
+
+        for _ in 0..MESSAGES {
+            herd.answered("more");
+        }
+
+        assert!(!herd.messages().contains(&worked) && !herd.messages().contains(&seen));
+        assert!(!herd.state.to_string().contains("\"work\""));
+        assert!(!herd.state.to_string().contains("\"seen\""));
+        herd.assert_counted();
+    }
+
+    #[test]
+    fn work_and_receipts_for_what_is_no_longer_kept_change_nothing() {
+        let mut herd = Herd::default();
+        let read = herd.send("read");
+        herd.claim(read);
+        let (_, reply) = herd.answered("answered");
+        for _ in 0..MESSAGES {
+            herd.answered("more");
+        }
+        assert!(!herd.messages().contains(&read) && !herd.replies().contains(&reply));
+        let before = herd.state.clone();
+
+        herd.work("shepherd.working", read);
+        assert_eq!(herd.state, before);
+        herd.work("shepherd.stopped", read);
+        assert_eq!(herd.state, before);
+        herd.seen(reply, 1);
+        assert_eq!(herd.state, before);
     }
 
     #[test]

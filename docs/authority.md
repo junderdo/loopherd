@@ -1243,7 +1243,10 @@ Other machines `join` the same authority as in step 5.
   [on the phone page](#message-the-shepherd): a `loopherd watch` of the
   keeper's shepherd, on this host or a joined machine, claims the message once
   and prints it, `loopherd shepherd reply` answers it, and this host's
-  `[notify]` sends `shepherd_reply`. The cloud writes each message itself, so no
+  `[notify]` sends `shepherd_reply`. While the shepherd works on a message it
+  read on this host, the host says so in the herd's log, and says once that it
+  stopped without a reply; everyone in the account can read that
+  ([D515](decisions/D515.md)). The cloud writes each message itself, so no
   machine's token can forge one. Keep `loopherd host` running, as it grants the
   claims. While it has no list of the authority's people it refuses them,
   saying why, and the messages wait.

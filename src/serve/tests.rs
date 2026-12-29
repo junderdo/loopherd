@@ -265,8 +265,8 @@ fn a_herd_near_every_limit_at_once_opens_snapshots_and_compacts() {
     // The herd file, a ledger of retired members, and two full gate files.
     let definition = json!({"kind": "herd.defined", "definition": "", "prompts": {"lead.md": "p".repeat(60_000)}});
     write("authority:adopt-1".into(), definition);
-    for n in 0..700 {
-        let record = json!({"retired": true, "prompt": "r".repeat(3000)});
+    for n in 0..40 {
+        let record = json!({"retired": true, "prompt": "r".repeat(60_000)});
         let body =
             json!({"kind": "ledger.member_set", "member": format!("old-{n}"), "record": record});
         write(format!("authority:sync-ledger-{n}"), body);

@@ -8,6 +8,7 @@ pub mod outbox;
 pub mod requests;
 #[cfg(all(test, unix))]
 mod shared_answers;
+mod shepherd_work;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +35,7 @@ use crate::watch::loop_checks;
 use mirror::{Loops, Mirror, Pass, Published, PushedAgents};
 use outbox::Outbox;
 use requests::{Desk, Requests, Writer};
+use shepherd_work::ShepherdWork;
 
 /// How often the publisher reads the state files, which nothing announces a change to.
 const MIRROR_POLL: Duration = Duration::from_secs(1);
@@ -75,7 +77,10 @@ impl HostLoop<'_> {
             .sharing(self.sharing.clone());
         let (herds, published) = mpsc::channel();
         let loops = Arc::new(Loops::default());
-        let mirror = mirror.telling(loops.clone());
+        let shepherds = ShepherdWork::new(Box::new(|herd, agents| {
+            shepherd_work::look(&desk.authority, desk.herdr, desk.procs, herd, agents)
+        }));
+        let mirror = mirror.telling(loops.clone()).with_shepherds(shepherds);
         let checks = check_loops(desk, loops, published, stop.clone());
         let followed = Following::default();
         let _stop_following = followed.stopping();
