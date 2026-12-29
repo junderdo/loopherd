@@ -339,6 +339,49 @@ mod tests {
     }
 
     #[test]
+    fn text_counts_for_its_length_as_sent_escapes_included() {
+        for (text, sent) in [
+            ("\"", 2),
+            ("\\", 2),
+            ("\n", 2),
+            ("\u{1}", 6),
+            ("\u{1f411}", 4),
+        ] {
+            let mut herd = Herd::default();
+            herd.send("");
+            let empty = herd.measured();
+            herd.send(&text.repeat(4000));
+            assert_eq!(herd.measured(), 2 * empty + 4000 * sent, "{text:?}");
+            herd.assert_counted();
+        }
+    }
+
+    #[test]
+    fn past_9_mib_of_escapes_the_oldest_go() {
+        let mut herd = Herd::default();
+        // 24,000 bytes as sent.
+        let escaped = "\u{1}".repeat(4000);
+        for _ in 0..250 {
+            herd.answered(&escaped);
+        }
+        assert!(herd.measured() <= BYTES);
+        assert!(herd.measured() > BYTES - 2 * 25_000);
+        herd.assert_counted();
+    }
+
+    #[test]
+    fn with_only_waiting_messages_left_the_oldest_goes() {
+        let mut herd = Herd::default();
+        let escaped = "\u{1}".repeat(4000);
+        let sent: Vec<u64> = (0..400).map(|_| herd.send(&escaped)).collect();
+        let kept = herd.messages();
+        assert!(kept.len() < sent.len());
+        assert_eq!(kept, sent[sent.len() - kept.len()..]);
+        assert!(herd.measured() <= BYTES);
+        herd.assert_counted();
+    }
+
+    #[test]
     fn a_state_from_before_the_count_is_measured_at_its_next_message() {
         let mut herd = Herd::default();
         let (dropped, orphan) = herd.answered("one that a 50-message fold dropped");

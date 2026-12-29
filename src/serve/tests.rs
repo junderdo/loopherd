@@ -246,7 +246,7 @@ fn client(running: &Running, token: &str) -> RemoteLog {
 }
 
 #[test]
-fn a_herd_with_1000_of_the_longest_messages_opens_snapshots_and_compacts() {
+fn a_herd_near_every_limit_at_once_opens_snapshots_and_compacts() {
     let dir = TempDir::new().unwrap();
     let journals = dir.path().join("journals");
     let open = || JournaledLog::open(&journals, crate::herd_state::fold).unwrap();
@@ -262,6 +262,20 @@ fn a_herd_with_1000_of_the_longest_messages_opens_snapshots_and_compacts() {
         let body = json!({"kind": "mailbox.appended", "member": format!("lh-{member}"), "index": n, "entry": entry});
         write(format!("authority:sync-{member}-{n}"), body);
     }
+    // The herd file, a ledger of retired members, and two full gate files.
+    let definition = json!({"kind": "herd.defined", "definition": "", "prompts": {"lead.md": "p".repeat(60_000)}});
+    write("authority:adopt-1".into(), definition);
+    for n in 0..700 {
+        let record = json!({"retired": true, "prompt": "r".repeat(3000)});
+        let body =
+            json!({"kind": "ledger.member_set", "member": format!("old-{n}"), "record": record});
+        write(format!("authority:sync-ledger-{n}"), body);
+    }
+    for n in 0..40 {
+        let body =
+            json!({"kind": "gates.recorded", "index": n, "run": {"head": "g".repeat(52_000)}});
+        write(format!("authority:sync-gates-{n}"), body);
+    }
     let text = "x".repeat(4000);
     for n in 0..1001 {
         let sent = json!({"kind": "shepherd.message", "from": "olive", "at": "2026-12-29T10:00:00Z", "about": null, "text": text});
@@ -275,7 +289,8 @@ fn a_herd_with_1000_of_the_longest_messages_opens_snapshots_and_compacts() {
     assert_eq!(crate::shepherd_mail::messages(&folded.state).len(), 1000);
     assert_eq!(crate::shepherd_mail::replies(&folded.state).len(), 1000);
     let sent = folded.state.to_string().len();
-    assert!((12 << 20..13 << 20).contains(&sent), "{sent}");
+    // Over the 16 MiB that a client took of one frame before D516.
+    assert!((16 << 20..18 << 20).contains(&sent), "{sent}");
     log.compact("alpha", folded.cursor).unwrap();
     drop(log);
 

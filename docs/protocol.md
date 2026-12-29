@@ -315,7 +315,7 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "reservations": {"<member>": {"card": "<task>", "host": "<label>", "at": "2026-12-19T10:00:00Z"}},
   "shepherd_messages": [{"seq": 41, "from": "olive", "at": "2026-12-21T10:00:00Z", "about": null, "text": "…", "state": "replied", "host": "<label>"}],
   "shepherd_replies": [{"seq": 45, "message": 41, "from": "shepherd", "host": "<label>", "at": "2026-12-21T10:05:00Z", "text": "…"}],
-  "shepherd_size": [1, 1, 290]
+  "shepherd_size": [1, 1, 215]
 }
 ```
 
@@ -582,8 +582,9 @@ Readers can ignore it.
 **An event about a message or a reply that was dropped** changes nothing. A
 reply to one is refused, as the herd doesn't hold it.
 
-**A snapshot** must stay under 16 MiB, the longest frame a loopherd client
-takes. Mailboxes may take 4 MiB of it and messages 9 MiB.
+**A snapshot** is one frame. A loopherd client takes one of up to 64 MiB, and
+one from before D516 up to 16 MiB. Mailboxes may take 4 MiB of it and messages
+9 MiB. Nothing limits the ledger.
 
 **An older loopherd** cuts its own copy to the newest 50 messages and 50 replies
 at the next one it folds. An older authority keeps only those, and refuses a
