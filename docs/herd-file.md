@@ -86,7 +86,8 @@ max = 3
 
 [template.issue]
 # The words each task line carries, in order. None may be named as a
-# placeholder loopherd fills: {herd}, or one listed at `prompt` below.
+# placeholder loopherd fills: {herd}, {gh_account}, or one listed at `prompt`
+# below; nor, with `attended = true`, as {shepherd_pane}.
 params = ["number", "type", "skill", "slug"]
 # The member's name. {herd} and any param are placeholders. `loopherd init`
 # writes a short prefix instead, as in "ma-{number}", asking for it.

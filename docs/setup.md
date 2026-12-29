@@ -95,6 +95,31 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   `loopherd doctor` warn while it is on, and doctor on macOS names the
   `gh` failure while it is off. It does nothing on Linux or Windows
   ([D488](decisions/D488.md)).
+- **After a herdr restart.** herdr brings a Claude back without its launch
+  arguments, so a lead comes back outside its sandbox. `loopherd revive` says
+  so and names the fix: quit the lead's Claude, then run
+  `loopherd revive --name <lead>`. It exits 1 and doesn't prompt the lead to
+  go on, unless its `[lead]` sets `sandbox = "prefer"`
+  ([D511](decisions/D511.md)). The
+  herdr plugin runs that check by itself only with
+  [`revive_on_startup`](install.md#startup-revive) on; without it, run
+  `loopherd revive` after each herdr restart. A line saying `its sandbox
+  couldn't be checked` means the lead may be outside it: run
+  `loopherd doctor`, which checks again. This is tested with stand-ins, not
+  yet through a real herdr restart, so run `loopherd doctor` after the first
+  one.
+- **A `gh` token that expires.** `gh auth login` asks for one by default since
+  gh 2.108, and a sandboxed lead's `gh` can't renew it. The lead's broker has
+  gh do it, looking every 3 minutes ([D512](decisions/D512.md)), and leaves a
+  note in the lead's mailbox when that fails. It renews one account on
+  github.com: the herd's `gh_account` as this machine names it, or gh's active
+  account when the herd names none. Any other account the lead's `gh` uses
+  isn't renewed, nor is a sandboxed worker's where no lead's broker runs. It
+  hasn't been tried with a real expiring token yet. To not depend on it, log in
+  with `gh auth login --no-expiring`, which asks GitHub for a token that
+  doesn't expire. `loopherd doctor` warns when a lead's token expires and its
+  broker isn't running. A `merge_guard = "credentials"` lead uses its own fixed
+  token and needs none of this.
 - **What still gets past it.** Workers run unsandboxed, so a lead can have
   one act for it, and most of the state dir stays writable to it.
 - **The broker.** Its `tell`, `read`, `status`, `feed`, `add`, `prompt`,
@@ -285,10 +310,11 @@ herd file setting `shepherd = "<name>"`, else `shepherd`, for a prompt that
 pings it ([D355](decisions/D355.md)). A param used in `name`,
 `branch` or `worktree`, or any param of a template with no `name`, must be a
 plain word (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`). No param may have the name
-of a placeholder loopherd fills, such as `name` or `requested_by`: the herd
-file is refused with `param <name> is a built-in placeholder`. A `[queue]`, a `[lead]`
-table and the rest are what `init` writes; start from its output or from
-[herd-file.md](herd-file.md).
+of a placeholder loopherd fills: `name`, `herd`, `branch`, `worktree`, `pane`,
+`gh_account`, `requested_by` or `shepherd`, nor `shepherd_pane` in a template
+with `attended = true`. The herd file is refused with `param <name> is a
+built-in placeholder`. A `[queue]`, a `[lead]` table and the rest are what
+`init` writes; start from its output or from [herd-file.md](herd-file.md).
 
 An optional top-level `stalled_after = <minutes>` (default 30, at least 1)
 sets how long a member may sit idle after a paused stop before a watch

@@ -77,9 +77,14 @@ upgrade and says herds weren't offered new features.
 
 After an update, restart `loopherd authority serve`, `loopherd host`, any
 open `loopherd view` and the shepherd's `loopherd watch` on each machine that
-runs them, or the old binary keeps running. Update a laptop that [shares its
+runs them, or the old binary keeps running. On Windows, also run
+`loopherd broker-restart <lead>` for each running lead, whose broker keeps the
+old build until then. Update a laptop that [shares its
 herds on another machine's `serve`](authority.md#host-on-a-remote-authority)
-together with that machine, the laptop first.
+together with that machine, the laptop first: restart its `loopherd host`
+before that machine's `serve`. Update the machines that only
+follow herds too: an older loopherd there can print a report again or skip one
+once the authority has [cut a long mailbox](protocol.md#cut-mailboxes).
 
 ## Windows
 
@@ -534,6 +539,8 @@ revive_on_startup = true
 
 The full revive is off without that key. herdr shows nothing of its run,
 so the full revive leaves a `note` in each lead's mailbox instead, which
-the shepherd's watch shows.
+the shepherd's watch shows. The note also says when herdr brought a lead back
+[outside its sandbox](setup.md#the-leads-sandbox), and how to fix it. With the
+key off nothing says so until you run `loopherd revive` or `loopherd doctor`.
 
 Remove the plugin with `herdr plugin uninstall loopherd`.

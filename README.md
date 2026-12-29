@@ -48,8 +48,8 @@ and nothing moves until someone notices. loopherd gives that job to agents:
   steers it on the LAN, where an owner can message the shepherd and read its
   replies. The laptop's own herds stay private until `loopherd herd share
   <herd>` publishes one, and `status`, `watch` and `view` there cover them
-  and the herds it follows together. The phone can't message the shepherd of a herd a
-  laptop shares on the desktop's `serve` yet.
+  and the herds it follows together. The phone can't message the shepherd of a
+  herd a laptop shares on the desktop's `serve` yet.
 
 ## Is it for you?
 
