@@ -674,8 +674,7 @@ change herd files, run only on the host, and refuse here, naming the host:
 loopherd restart: `restart` runs on the herd's host; this machine is joined to https://192.168.1.20:7443 (D277)
 ```
 
-The others are `herd set`, `unset`, `upgrade`, `remove` and `rename`, and
-`view` on a machine with no herd of its own.
+The others are `herd set`, `unset`, `upgrade`, `remove` and `rename`.
 
 `read` prints the screen of a member this machine hosts, offline too. A
 member's screen never leaves its host, so for one hosted elsewhere it
@@ -1027,7 +1026,7 @@ nor what a name did in another herd.
 It refuses, changing nothing and saying what to do, when:
 
 - this machine isn't paired, or is paired as an operator's device;
-- no `loopherd host` runs here;
+- no `loopherd host` runs here, or the one running is from an older loopherd;
 - another device publishes a herd of that name. Rename this one with
   `loopherd herd rename`;
 - an event is over 65,536 bytes, unless the authority is a machine's own
@@ -1207,19 +1206,20 @@ Other machines `join` the same authority as in step 5.
 
 Joined machines reach the herd only through the host's `serve`. When the
 host sleeps, shuts down, loses its network, or `serve` stops, every
-connection to it drops. Then `herds`, `reports` and `watch` on a
-joined machine, and `join`, fail with the authority unreachable and the
-reason, such as `Connection refused` (nothing listens at that port) or
-`Connection timed out`. `status` says the same, then shows the herds as
-this machine last synced them, each marked `stale since <T>`, and exits 1:
+connection to it drops. Then `reports` on a joined machine, and `join`,
+fail with the authority unreachable and the reason, such as `Connection refused` (nothing listens at that port) or
+`Connection timed out`. `herds` and `status` say the same, then show the
+followed herds as this machine last synced them, each marked `stale since
+<T>`, and exit 1:
 
 ```text
 loopherd status: list the authority's herds: the authority is unreachable: Connection refused (os error 111)
 ```
 
-A `watch` that is already waiting tries to reconnect a few times over about
-three seconds, then fails the same way. `doctor`'s `authority` check fails
-with the same reason. Nothing is lost: once the host is back, each command
+On a machine with no herds of its own, a `watch` fails too: one already
+waiting tries to reconnect a few times over about three seconds first. With
+herds of its own [it goes on](#your-own-herds-stay-private). `doctor`'s
+`authority` check fails with the same reason. Nothing is lost: once the host is back, each command
 picks up from where this machine last read, so a `watch` started again
 wakes on what happened meanwhile. The herd's members on the host keep their
 state; they pause only if the host itself sleeps.

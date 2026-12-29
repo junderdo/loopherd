@@ -75,10 +75,11 @@ installs, or finds nothing new, it runs the installed binary's
 `herd upgrade`, so for a `--version` older than v0.2.1 it skips the
 upgrade and says herds weren't offered new features.
 
-After an update, restart `loopherd authority serve` and `loopherd host` on
-each machine that runs them, or the old binary keeps running. Update a laptop
-that [hosts its herds on another machine's
-`serve`](authority.md#host-on-a-remote-authority) together with that machine.
+After an update, restart `loopherd authority serve`, `loopherd host`, any
+open `loopherd view` and the shepherd's `loopherd watch` on each machine that
+runs them, or the old binary keeps running. Update a laptop that [shares its
+herds on another machine's `serve`](authority.md#host-on-a-remote-authority)
+together with that machine, the laptop first.
 
 ## Windows
 
@@ -353,7 +354,8 @@ loopherd doctor                # its authority check says the host answers
 
 `serve` refuses to start without an address: [set where it
 listens](authority.md#2-set-where-it-listens) first, or pass `--listen`.
-`join` refuses while the new machine has live members of its own herds.
+Herds the new machine already has [stay
+private](authority.md#your-own-herds-stay-private) and keep running.
 [Hosting a herd's authority](authority.md) covers the host's `serve`, the
 other person's credentials, and WSL2's networking.
 
