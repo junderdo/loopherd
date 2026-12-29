@@ -2494,7 +2494,8 @@ pub fn live_launch(paths: &Paths, procs: &dyn Procs, lead: &AgentRecord) -> Live
         });
     };
     let pid = process.pid;
-    let Some(args) = procs.cmdline(pid) else {
+    // An exited process not yet reaped has an empty one.
+    let Some(args) = procs.cmdline(pid).filter(|args| !args.is_empty()) else {
         return LiveLaunch::Unread(format!(
             "can't read the command line of its Claude, pid {pid}"
         ));
