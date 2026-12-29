@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 pub const LEASH_ENV: &str = "LOOPHERD_BROKER_LEASH_PID";
 
 /// Leashes the brokers `loopherd` starts, itself or through `broker-restart`, to this test process.
+/// It also keeps them from running gh on the login of whoever runs the tests (D512).
 pub fn leashed(loopherd: &mut Command) -> &mut Command {
     loopherd.env(LEASH_ENV, std::process::id().to_string())
 }
@@ -47,6 +48,10 @@ impl Broker {
         if !loopherd.get_envs().any(|(name, _)| name == LEASH_ENV) {
             leashed(&mut loopherd);
         }
+        assert!(
+            is_leashed(&loopherd) || has_own_gh(&loopherd),
+            "an unleashed broker runs gh on the real login: put a stand-in gh in its PATH's first dir"
+        );
         let sandbox = config.join("sandbox");
         fs::create_dir_all(&sandbox).unwrap();
         fs::write(
@@ -112,6 +117,25 @@ impl Drop for Broker {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Whether `loopherd` sets a leash its broker takes.
+fn is_leashed(loopherd: &Command) -> bool {
+    let leash =
+        (loopherd.get_envs()).find_map(|(name, value)| (name == LEASH_ENV).then_some(value));
+    let pid = leash
+        .flatten()
+        .and_then(|leash| leash.to_str()?.parse::<i32>().ok());
+    pid.is_some_and(|pid| pid > 0)
+}
+
+/// Whether the first gh on the `PATH` that `loopherd` sets is in its first dir, a test's own.
+fn has_own_gh(loopherd: &Command) -> bool {
+    let path = (loopherd.get_envs()).find_map(|(name, value)| (name == "PATH").then_some(value));
+    let first = path
+        .flatten()
+        .and_then(|path| std::env::split_paths(path).next());
+    first.is_some_and(|dir| dir.join("gh").is_file())
 }
 
 /// How soon after its leash's death a broker with every request answered must have stopped:
