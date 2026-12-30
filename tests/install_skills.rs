@@ -5,6 +5,8 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/programs.rs"]
+mod programs;
 #[path = "common/terminal.rs"]
 mod terminal;
 
@@ -24,19 +26,59 @@ fn path_without_claude(dir: &Path) -> String {
 
 /// A dir of links to everything on the test's PATH except `name`.
 fn path_without(dir: &Path, name: &str) -> String {
-    fs::create_dir_all(dir).unwrap();
-    for bin in std::env::var("PATH").unwrap().split(':') {
-        let Ok(entries) = fs::read_dir(bin) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let link = dir.join(entry.file_name());
-            if entry.file_name() != name && !link.exists() {
-                std::os::unix::fs::symlink(entry.path(), link).ok();
-            }
-        }
-    }
-    dir.display().to_string()
+    let path = std::env::var_os("PATH").unwrap();
+    programs::link_all_but(
+        dir,
+        name,
+        &programs::search_dirs(&path),
+        programs::INSTALL_NEEDS,
+    )
+}
+
+#[test]
+fn a_path_without_a_program_links_the_systems_rm_not_a_stand_in_first_on_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let stand_in = dir.path().join("stand-in");
+    fs::create_dir(&stand_in).unwrap();
+    // Needs another rm on PATH, as Claude Code's does.
+    executable(
+        &stand_in.join("rm"),
+        "#!/bin/sh\necho 'rm: command not found' >&2\nexit 127\n",
+    );
+    let path = std::env::join_paths([&stand_in, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let doomed = dir.path().join("doomed");
+    fs::write(&doomed, "").unwrap();
+
+    let bare = programs::link_all_but(
+        &dir.path().join("bare"),
+        "claude",
+        &programs::search_dirs(&path),
+        &["rm"],
+    );
+
+    let out = Command::new(Path::new(&bare).join("rm"))
+        .arg(&doomed)
+        .env("PATH", &bare)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!doomed.exists());
+}
+
+#[test]
+#[should_panic(expected = "no rm in ")]
+fn a_path_missing_a_program_the_installer_needs_fails_where_it_is_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let only_cp = dir.path().join("only-cp");
+    fs::create_dir(&only_cp).unwrap();
+    executable(&only_cp.join("cp"), "#!/bin/sh\n");
+
+    programs::link_all_but(
+        &dir.path().join("bare"),
+        "claude",
+        &[only_cp],
+        &["cp", "rm"],
+    );
 }
 
 /// The installer under a temp root with a temp HOME and state dir, a fake
