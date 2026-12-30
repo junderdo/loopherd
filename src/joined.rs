@@ -6,7 +6,7 @@ mod copies;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,6 +84,11 @@ impl Synced {
         if let Some(publisher) = Writer::publishing(&event.write_id) {
             self.publisher = Some(publisher);
         }
+    }
+
+    /// Everything in it but the state, which only changes with the cursor.
+    fn version(&self) -> (u64, Option<Writer>, bool) {
+        (self.cursor, self.publisher.clone(), self.self_hosted)
     }
 
     /// Whether the herd's host removed its file since.
@@ -608,6 +613,19 @@ impl Place {
         serde_json::from_str(&text).ok()
     }
 
+    /// The cursor stored for `herd`, read without the state after it. Another
+    /// process may have left one other than this one's last.
+    fn saved_cursor(&self, herd: &str) -> Option<u64> {
+        let file = fs::File::open(self.cursor(herd)).ok()?;
+        let mut start = vec![];
+        let mut head = BufReader::with_capacity(64, file).take(64);
+        head.read_until(b',', &mut start).ok()?;
+        // `cursor` is the first field of [`Synced`].
+        let start = std::str::from_utf8(&start).ok()?;
+        let cursor = start.strip_prefix("{\"cursor\":")?.strip_suffix(',')?;
+        cursor.parse().ok()
+    }
+
     pub fn save(&self, herd: &str, synced: &Synced) -> Result<()> {
         write_replacing(&self.cursor(herd), &serde_json::to_string(synced)?)
     }
@@ -930,6 +948,8 @@ impl JoinedAuthority {
             }
             let stored = self.herds.remove(&herd).or_else(|| self.place.load(&herd));
             let known = stored.as_ref().and_then(|synced| synced.publisher.clone());
+            let whole = stored.as_ref().filter(|s| !folded_without_loop(&s.state));
+            let before = whole.map(Synced::version);
             let read = || format!("read {herd} from the authority");
             let (mut synced, events) = catch_up(&*log, &herd, stored).with_context(read)?;
             if synced.publisher.is_none() {
@@ -940,7 +960,11 @@ impl JoinedAuthority {
             synced.self_hosted = listing.self_hosted;
             // First, as these events aren't read again once the cursor is saved.
             self.place.copy_mailboxes(&events, &synced)?;
-            self.place.save(&herd, &synced)?;
+            // `loopherd host` syncs every second, and a state may take 9 MiB.
+            let saved = || self.place.saved_cursor(&herd) == Some(synced.cursor);
+            if before != Some(synced.version()) || !saved() {
+                self.place.save(&herd, &synced)?;
+            }
             herds.insert(herd, synced);
         }
         self.herds = herds;
@@ -3552,6 +3576,44 @@ mod tests {
             .unwrap();
 
         assert_eq!(all_lines(&newer, "lh-1").len(), 9);
+    }
+
+    #[test]
+    fn a_sync_saves_a_herd_only_when_it_changed_or_its_copy_here_isnt_the_one_synced() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        let state = TempDir::new().unwrap();
+        let mut joined = joined_to(&desktop, &state);
+        let place = Place::new(state.path(), &PIN);
+        let copy = place.cursor("alpha");
+        // A save writes no newline, so one left there says that nothing was saved.
+        let mark = || {
+            let text = fs::read_to_string(&copy).unwrap() + "\n";
+            fs::write(&copy, &text).unwrap();
+            text
+        };
+
+        let marked = mark();
+        joined.sync().unwrap();
+        joined.sync().unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), marked);
+        joined_to(&desktop, &state);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), marked, "a new process");
+
+        let older = place.load("alpha").unwrap();
+        desktop.member("alpha", "lh-2");
+        joined.sync().unwrap();
+        assert_eq!(place.load("alpha").unwrap(), joined.states()["alpha"]);
+        assert_eq!(place.load("alpha").unwrap().cursor, 2);
+
+        // As another process that read the log before this one may leave it.
+        place.save("alpha", &older).unwrap();
+        joined.sync().unwrap();
+        assert_eq!(place.load("alpha").unwrap().cursor, 2);
+
+        fs::remove_file(&copy).unwrap();
+        joined.sync().unwrap();
+        assert_eq!(place.load("alpha").unwrap().cursor, 2);
     }
 
     #[test]

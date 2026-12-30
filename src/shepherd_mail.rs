@@ -225,16 +225,10 @@ fn fold_receipt(state: &mut Value, event: &Event) {
     }
 }
 
-/// The names of who has seen reply `seq` of `state`, a herd's fold, the first first.
-fn seen_by(state: &Value, seq: u64) -> Vec<&str> {
-    let replies = state[REPLIES].as_array().into_iter().flatten();
-    let reply = { replies }.find(|r| r["seq"] == seq);
-    let seen = reply.and_then(|r| r["seen"].as_array());
-    let names = seen
-        .into_iter()
-        .flatten()
-        .filter_map(|s| s["name"].as_str());
-    names.collect()
+/// The names of who has seen `reply`, one a herd's fold keeps, the first first.
+fn seen_by(reply: &Value) -> Vec<&str> {
+    let seen = reply["seen"].as_array().into_iter().flatten();
+    seen.filter_map(|s| s["name"].as_str()).collect()
 }
 
 /// Folds `event` into the messages and replies `state` keeps, and into who
@@ -348,49 +342,65 @@ const EARLIER: usize = 4;
 /// How much of an earlier entry's text it prints.
 const EARLIER_CHARS: usize = 500;
 
-/// The latest [`EARLIER`] entries before `message` of `herd`'s in its
-/// shepherd's thread, one line each under a heading; empty when it has none.
-/// `states` are the folds of the shepherd's herds. A message still waiting or
-/// withdrawn is left out, since the shepherd was never given it.
-pub fn earlier(states: &[(String, Value)], herd: &str, message: &Message) -> Vec<String> {
-    let mut entries = vec![];
-    for (of, state) in states {
-        for m in messages(state) {
-            if matches!(m.state, State::Read { .. } | State::Replied { .. }) {
-                let about = m
-                    .about
-                    .map_or(String::new(), |herd| format!(", about {herd}"));
-                let head = format!("{}, {}{about}", m.from, minute(&m.at));
-                entries.push((m.at, of.as_str(), m.seq, head, m.text));
+/// What was said in a shepherd's thread, in time order, to print before the
+/// messages claimed together.
+pub struct Thread<'a>(Vec<Said<'a>>);
+
+/// A message or a reply: when it was sent, its herd and `seq`, then who sent it and its text.
+type Said<'a> = (String, &'a str, u64, String, String);
+
+impl<'a> Thread<'a> {
+    /// The thread in `states`, the folds of the shepherd's herds. A message
+    /// still waiting or withdrawn is left out, since the shepherd was never
+    /// given it.
+    pub fn of(states: &'a [(String, Value)]) -> Thread<'a> {
+        let mut entries = vec![];
+        for (of, state) in states {
+            for m in messages(state) {
+                if matches!(m.state, State::Read { .. } | State::Replied { .. }) {
+                    let about = m
+                        .about
+                        .map_or(String::new(), |herd| format!(", about {herd}"));
+                    let head = format!("{}, {}{about}", m.from, minute(&m.at));
+                    entries.push((m.at, of.as_str(), m.seq, head, m.text));
+                }
+            }
+            for kept in state[REPLIES].as_array().into_iter().flatten() {
+                let Ok(r) = Reply::deserialize(kept) else {
+                    continue;
+                };
+                let seen = match seen_by(kept) {
+                    names if names.is_empty() => String::new(),
+                    names => format!(", seen by {}", names.join(", ")),
+                };
+                let head = format!(
+                    "{}, {}, replying to {of}/{}{seen}",
+                    r.from,
+                    minute(&r.at),
+                    r.message
+                );
+                entries.push((r.at, of.as_str(), r.seq, head, r.text));
             }
         }
-        for r in replies(state) {
-            let seen = match seen_by(state, r.seq) {
-                names if names.is_empty() => String::new(),
-                names => format!(", seen by {}", names.join(", ")),
-            };
-            let head = format!(
-                "{}, {}, replying to {of}/{}{seen}",
-                r.from,
-                minute(&r.at),
-                r.message
-            );
-            entries.push((r.at, of.as_str(), r.seq, head, r.text));
+        entries.sort();
+        Thread(entries)
+    }
+
+    /// The latest [`EARLIER`] entries before `message` of `herd`'s, one line
+    /// each under a heading; empty when it has none.
+    pub fn before(&self, herd: &str, message: &Message) -> Vec<String> {
+        let sent = (message.at.as_str(), herd, message.seq);
+        let end = { &self.0 }.partition_point(|(at, of, seq, ..)| (at.as_str(), *of, *seq) < sent);
+        let latest = &self.0[end.saturating_sub(EARLIER)..end];
+        if latest.is_empty() {
+            return vec![];
         }
+        let shown = latest
+            .iter()
+            .map(|(.., head, text)| format!("    {}", disclaimed(&visible(&one_line(head, text)))));
+        let heading = "earlier in this phone thread, for context:".to_string();
+        std::iter::once(heading).chain(shown).collect()
     }
-    entries.retain(|(at, of, seq, ..)| {
-        (at.as_str(), *of, *seq) < (message.at.as_str(), herd, message.seq)
-    });
-    entries.sort();
-    let latest = &entries[entries.len().saturating_sub(EARLIER)..];
-    if latest.is_empty() {
-        return vec![];
-    }
-    let shown = latest
-        .iter()
-        .map(|(.., head, text)| format!("    {}", disclaimed(&visible(&one_line(head, text)))));
-    let heading = "earlier in this phone thread, for context:".to_string();
-    std::iter::once(heading).chain(shown).collect()
 }
 
 fn one_line(head: &str, text: &str) -> String {
@@ -554,6 +564,10 @@ mod tests {
             text: text.into(),
             state: State::Waiting,
         }
+    }
+
+    fn earlier(states: &[(String, Value)], herd: &str, message: &Message) -> Vec<String> {
+        Thread::of(states).before(herd, message)
     }
 
     const REPLY: &str = "\n    reply with: loopherd shepherd reply alpha/12 \"<text>\"";

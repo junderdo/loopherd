@@ -16,7 +16,7 @@ use crate::herd_log::{Appended, Followed, HerdLog, LogError};
 use crate::host_loop::requests::{self, Request, Unanswered, WriteIds};
 use crate::joined::{Follows, shepherd_in_file, write_replacing};
 use crate::lock::{self, Lock};
-use crate::shepherd_mail::{self, Message, State};
+use crate::shepherd_mail::{self, Message, State, Thread};
 
 /// How long a follow that failed waits before it connects again.
 const RECONNECT: Duration = Duration::from_secs(5);
@@ -427,11 +427,12 @@ impl Claims {
             stored?;
             return failed.map_or(Ok(None), Err);
         }
-        let states = thread(connection, herds);
+        let states = folds(connection, herds);
+        let thread = Thread::of(&states);
         let lines = granted
             .iter()
             .flat_map(|(herd, message)| {
-                let mut lines = shepherd_mail::earlier(&states, herd, message);
+                let mut lines = thread.before(herd, message);
                 lines.push(shepherd_mail::line(herd, message));
                 lines
             })
@@ -499,7 +500,7 @@ impl Claim {
 
 /// What each of `herds` keeps of its shepherd's thread. One that can't be
 /// read is left out: a granted message is printed even without what came before it.
-fn thread(connection: &Connection, herds: &[String]) -> Vec<(String, Value)> {
+fn folds(connection: &Connection, herds: &[String]) -> Vec<(String, Value)> {
     let kept = |herd: &String| {
         let mut snapshot = connection.log.snapshot(herd).ok()?;
         Some((herd.clone(), shepherd_mail::taken(&mut snapshot.state)))

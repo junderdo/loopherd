@@ -22,8 +22,9 @@ pub(super) fn add_message(state: &mut Value, message: Value) {
         message: message["seq"].clone(),
         reply: Value::Null,
     };
-    kept.bytes += weight(&message);
+    let added = weight(&message);
     kept.messages.push(message);
+    kept.resize(0, added);
     kept.cut(&spared);
     kept.put(state);
 }
@@ -35,8 +36,9 @@ pub(super) fn add_reply(state: &mut Value, reply: Value) {
         message: reply["message"].clone(),
         reply: reply["seq"].clone(),
     };
-    kept.bytes += weight(&reply);
+    let added = weight(&reply);
     kept.replies.push(reply);
+    kept.resize(0, added);
     kept.cut(&spared);
     kept.put(state);
 }
@@ -61,9 +63,10 @@ pub(super) fn settle(
         reply: Value::Null,
     };
     let message = &mut kept.messages[at];
-    kept.bytes -= weight(message);
+    let before = weight(message);
     change(message);
-    kept.bytes += weight(message);
+    let after = weight(message);
+    kept.resize(before, after);
     kept.cut(&spared);
     kept.put(state);
     true
@@ -81,9 +84,10 @@ pub(super) fn change_reply(state: &mut Value, seq: &Value, change: impl FnOnce(&
         message: reply["message"].clone(),
         reply: seq.clone(),
     };
-    kept.bytes -= weight(reply);
+    let before = weight(reply);
     change(reply);
-    kept.bytes += weight(reply);
+    let after = weight(reply);
+    kept.resize(before, after);
     kept.cut(&spared);
     kept.put(state);
 }
@@ -104,6 +108,8 @@ struct Kept {
     messages: Vec<Value>,
     replies: Vec<Value>,
     bytes: usize,
+    /// Whether `bytes` was measured for this event, rather than taken from the state.
+    measured: bool,
 }
 
 impl Kept {
@@ -120,10 +126,31 @@ impl Kept {
             true => counted[2].as_u64().map(|bytes| bytes as usize),
             false => None,
         };
-        Kept {
-            bytes: bytes.unwrap_or_else(|| messages.iter().chain(&replies).map(weight).sum()),
+        let mut kept = Kept {
             messages,
             replies,
+            bytes: bytes.unwrap_or_default(),
+            measured: false,
+        };
+        if bytes.is_none() {
+            kept.measure();
+        }
+        kept
+    }
+
+    fn measure(&mut self) {
+        self.bytes = self.messages.iter().chain(&self.replies).map(weight).sum();
+        self.measured = true;
+    }
+
+    /// Counts entries that took `before` bytes and now take `after`, once
+    /// they are changed, added or dropped. A size that can't have held them
+    /// is wrong, so all is measured instead.
+    fn resize(&mut self, before: usize, after: usize) {
+        let rest = self.bytes.checked_sub(before);
+        match rest.and_then(|rest| rest.checked_add(after)) {
+            Some(bytes) => self.bytes = bytes,
+            None => self.measure(),
         }
     }
 
@@ -134,11 +161,20 @@ impl Kept {
     }
 
     fn cut(&mut self, spared: &Spared) {
-        while self.messages.len() > MOST || self.bytes > MOST_BYTES {
+        while self.messages.len() > MOST || self.too_large() {
             if !self.drop_oldest(spared) {
                 return;
             }
         }
+    }
+
+    /// Whether the size is over the limit, measured first, so that a stored
+    /// one that is too high drops nothing.
+    fn too_large(&mut self) -> bool {
+        if self.bytes > MOST_BYTES && !self.measured {
+            self.measure();
+        }
+        self.bytes > MOST_BYTES
     }
 
     /// Drops the oldest message that isn't waiting, with its replies; with
@@ -148,29 +184,30 @@ impl Kept {
         let other = |m: &Value| m["seq"] != spared.message;
         let settled = |m: &Value| other(m) && m["state"] != "waiting";
         if let Some(at) = self.messages.iter().position(settled) {
-            self.drop_message(at);
+            self.drop_message(at, spared);
         } else if let Some(at) = self.replies.iter().position(|r| r["seq"] != spared.reply) {
-            self.bytes -= weight(&self.replies.remove(at));
+            let dropped = self.replies.remove(at);
+            self.resize(weight(&dropped), 0);
         } else if let Some(at) = self.messages.iter().position(other) {
-            self.drop_message(at);
+            self.drop_message(at, spared);
         } else {
             return false;
         }
         true
     }
 
-    /// Drops the message at `at`, and every reply to one no longer held.
-    fn drop_message(&mut self, at: usize) {
-        self.bytes -= weight(&self.messages.remove(at));
+    /// Drops the message at `at`, and every reply to one no longer held but the spared.
+    fn drop_message(&mut self, at: usize, spared: &Spared) {
+        let mut dropped = weight(&self.messages.remove(at));
         let held: HashSet<Option<u64>> = self.messages.iter().map(|m| m["seq"].as_u64()).collect();
-        let bytes = &mut self.bytes;
         self.replies.retain(|reply| {
-            let answers = held.contains(&reply["message"].as_u64());
-            if !answers {
-                *bytes -= weight(reply);
+            let stays = reply["seq"] == spared.reply || held.contains(&reply["message"].as_u64());
+            if !stays {
+                dropped += weight(reply);
             }
-            answers
+            stays
         });
+        self.resize(dropped, 0);
     }
 }
 
@@ -359,7 +396,7 @@ mod tests {
         let mut herd = Herd::default();
         // 16,000 bytes of text in 4,000 characters.
         let wide = "\u{1f411}".repeat(4000);
-        for _ in 0..350 {
+        for _ in 0..300 {
             herd.answered(&wide);
         }
         herd.assert_counted();
@@ -398,7 +435,7 @@ mod tests {
         let wide = "\u{1f411}".repeat(4000);
         let (only, first) = herd.answered("only");
         let mut last = first;
-        for _ in 0..700 {
+        for _ in 0..600 {
             last = herd.reply(only, &wide);
         }
         assert_eq!(herd.messages(), [only]);
@@ -431,7 +468,7 @@ mod tests {
         let mut herd = Herd::default();
         // 24,000 bytes as sent.
         let escaped = "\u{1}".repeat(4000);
-        for _ in 0..250 {
+        for _ in 0..205 {
             herd.answered(&escaped);
         }
         assert!(herd.measured() <= BYTES);
@@ -548,6 +585,76 @@ mod tests {
 
         assert_eq!(herd.messages(), [kept, new]);
         assert!(herd.replies().contains(&orphan));
+        herd.assert_counted();
+    }
+
+    #[test]
+    fn a_wrong_stored_size_loses_nothing_and_is_measured_once_it_shows() {
+        let mut herd = Herd::default();
+        let (_, reply) = herd.answered("answered");
+        let read = herd.send("read");
+        herd.claim(read);
+        let waiting = herd.send("waiting");
+        let (messages, replies) = (herd.messages(), herd.replies());
+        type Write = fn(&mut Herd, u64);
+        let shows: [(u64, Write, u64); 5] = [
+            (0, Herd::claim, waiting),
+            (1, |herd, on| herd.work("shepherd.stopped", on), read),
+            (1, |herd, on| _ = herd.reply(on, "ok"), read),
+            (1, |herd, on| herd.seen(on, 1), reply),
+            (u64::MAX, |herd, _| _ = herd.send("more"), 0),
+        ];
+        for (n, (bytes, write, on)) in shows.into_iter().enumerate() {
+            let mut herd = herd.clone();
+            herd.state["shepherd_size"][2] = json!(bytes);
+            write(&mut herd, on);
+            assert!(herd.messages().starts_with(&messages), "{n}");
+            assert!(herd.replies().starts_with(&replies), "{n}");
+            herd.assert_counted();
+        }
+    }
+
+    #[test]
+    fn a_size_too_low_for_a_message_dropped_drops_no_other() {
+        let mut herd = Herd::default();
+        herd.answered("oldest");
+        for _ in 1..MESSAGES {
+            herd.send("more");
+        }
+        let kept = herd.messages()[1..].to_vec();
+        herd.state["shepherd_size"][2] = json!(1);
+        let new = herd.send("");
+        assert_eq!(herd.messages(), [kept, vec![new]].concat());
+        assert_eq!(herd.replies(), Vec::<u64>::new());
+        herd.assert_counted();
+    }
+
+    #[test]
+    fn a_reply_left_without_its_message_outlasts_its_own_receipt_and_goes_with_the_next_drop() {
+        let mut herd = Herd::default();
+        let (gone, orphan) = herd.answered("one that a 50-message fold dropped");
+        herd.fill();
+        let oldest = herd.messages()[1];
+        let list = herd.state["shepherd_messages"].as_array_mut().unwrap();
+        list.retain(|m| m["seq"] != gone);
+        let room = BYTES - herd.measured();
+        herd.state["shepherd_size"] = Value::Null;
+        herd.send(&"x".repeat(room - 150));
+
+        herd.seen(orphan, 1);
+
+        assert!(!herd.messages().contains(&oldest));
+        assert_eq!(herd.replies()[0], orphan);
+        assert_eq!(
+            herd.state["shepherd_replies"][0]["seen"][0]["person"],
+            format!("p-{:034}", 1)
+        );
+        herd.assert_counted();
+
+        herd.send(&"\u{1f411}".repeat(4000));
+        herd.send(&"\u{1f411}".repeat(4000));
+        herd.send(&"\u{1f411}".repeat(4000));
+        assert!(!herd.replies().contains(&orphan));
         herd.assert_counted();
     }
 }

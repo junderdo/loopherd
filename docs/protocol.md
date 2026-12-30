@@ -569,15 +569,16 @@ and while the state holds more than 1,000 messages or their size is over
 9,437,184 bytes (9 MiB), one of these is dropped, the first there is:
 
 1. the oldest message that isn't `waiting`, and with it every reply whose
-   `message` the state no longer holds;
+   `message` the state no longer holds, but not the reply the event is about;
 2. the oldest reply;
 3. the oldest message.
 
 The message and the reply that the event adds or is about are never dropped,
 nor is the message that reply answers. So a `shepherd.claimed`, `.working` or
 `.stopped` spares its message, and a `shepherd.seen` its reply and the message
-answered. The choice is made again for each one
-dropped.
+answered. A reply whose message is already gone, as an older loopherd may have
+left it, outlasts its own `shepherd.seen` too, and goes with the next message
+dropped for another event. The choice is made again for each one dropped.
 
 **Size.** An entry of `shepherd_messages` or `shepherd_replies` counts for its
 length in UTF-8 bytes as compact JSON, written as for [a mailbox's
@@ -585,8 +586,20 @@ size](#cut-mailboxes), and 1 more. All its fields count, `work` and `seen` too.
 
 **`shepherd_size`** is `[messages, replies, bytes]`: how many of each the state
 holds, and their size together, so that an event measures only what it changes.
-It is `null` before the first message. When it is absent, or its counts don't
-match, the fold measures them all again at the next event about a message.
+It is `null` before the first message. The fold measures every entry again,
+rather than trust it:
+
+- **When it is absent, or its counts don't match,** at the next event that adds
+  a message or a reply, or that is about one the state holds, in a state [the
+  table](#herd-state) asks for. That includes an event that then leaves the
+  entry as it was, such as a second `shepherd.working`. Any other event leaves
+  the size as it is.
+- **When its bytes are too low,** once an event changes or drops entries that
+  take more than it counts for all of them. Until one does, a size that is too
+  low goes unnoticed, and only keeps more than the limit.
+- **Before the first entry is dropped for the size,** so bytes that are too
+  high drop nothing.
+
 Readers can ignore it.
 
 **An event about a message or a reply that was dropped** changes nothing, a
