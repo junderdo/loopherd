@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 /// What `scripts/install` and its extras run from `PATH`. A test's own stubs
 /// (`cargo`, `claude`, `herdr`, `curl`) and what the scripts do without
-/// (`timeout`, `setsid`, `git`, a checksum tool) aren't here.
+/// (`timeout`, `setsid`, `git`, `ps`, a checksum tool) aren't here.
 #[allow(dead_code)]
 pub const INSTALL_NEEDS: &[&str] = &[
-    "bash", "cat", "chmod", "cmp", "cp", "cut", "dirname", "env", "grep", "head", "jq", "mkdir",
-    "mktemp", "mv", "rm", "sed", "sh", "sort", "tail", "tr", "uname",
+    "awk", "bash", "cat", "chmod", "cmp", "cp", "cut", "date", "dirname", "env", "find", "grep",
+    "head", "jq", "mkdir", "mktemp", "mv", "rm", "sed", "sh", "sort", "tail", "tr", "true",
+    "uname",
 ];
 
 /// Where a test takes real programs from: the system's dirs, then `path`.

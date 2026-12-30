@@ -29,10 +29,12 @@ const TARGETS: [&str; 4] = [
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
 ];
-/// What `scripts/install.sh` runs from `PATH`, besides a checksum tool and the
-/// fake `uname`.
+/// What `scripts/install.sh` and its extras run from `PATH`, and the `cat` the
+/// fake `loopherd` runs. The fake `uname`, a checksum tool and what the scripts
+/// do without (`cmp`, `jq`, `timeout`, `setsid`, `ps`) aren't here.
 const NEEDS: &[&str] = &[
-    "sh", "curl", "tar", "gzip", "mktemp", "mkdir", "rm", "mv", "cp", "chmod", "awk",
+    "awk", "bash", "cat", "chmod", "cp", "curl", "cut", "date", "dirname", "find", "gzip", "head",
+    "mkdir", "mktemp", "mv", "rm", "sed", "sh", "sort", "tail", "tar", "tr", "true",
 ];
 const AGENTS: [&str; 4] = ["builder", "researcher", "reviewer", "scout"];
 
