@@ -23,6 +23,7 @@ pub fn search_dirs(path: &OsStr) -> Vec<PathBuf> {
 }
 
 /// `name` in the first of `dirs` that has it.
+#[allow(dead_code)]
 pub fn program_in(dirs: &[PathBuf], name: &str) -> PathBuf {
     dirs.iter()
         .map(|dir| dir.join(name))
