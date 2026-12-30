@@ -37,6 +37,7 @@ Routing: add these as needed.
 |---|---|
 | `ready-for-agent` | Fully specified. Any agent may claim it unattended. |
 | `need-human` | Stopped on a question, decision, or credential only the human can supply. The latest comment states exactly what is needed. |
+| `ready-for-human` | A task only the human can do, such as a live check on their own machine or a purchase. Never claimed by an agent. |
 | `blocked` | Waiting on other cards, named by a `blocked-by:` line in the description. |
 
 Mode: add these to a `wayfinding:grilling` card.
