@@ -240,7 +240,9 @@ fn title_kind(doc: &str) -> Option<String> {
 
 fn read_labels(repo: &Path) -> Result<Labels> {
     let mut labels = Labels::default();
-    let Some(doc) = read(&repo.join(LABELS_DOC))? else {
+    let doc = read(&repo.join(LABELS_DOC))
+        .with_context(|| LabelsDocError(format!("{LABELS_DOC} can't be read")))?;
+    let Some(doc) = doc else {
         return Ok(labels);
     };
     let mut mapped = std::collections::HashSet::new();

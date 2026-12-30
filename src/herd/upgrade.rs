@@ -56,9 +56,9 @@ pub struct RepoSetup {
     pub creates: Vec<(String, String)>,
     /// What the human must place, each a heading saying why over the text.
     pub by_hand: Vec<(String, String)>,
-    /// Whether gh failed, as may pass, while a doc lacks its section, so an
-    /// answer to what is shown by hand must not decline the section for good.
-    pub ask_again: bool,
+    /// What must happen before a later run can offer what is shown by hand,
+    /// as "gh works", when an answer now must not decline it for good.
+    pub again_once: Option<String>,
     /// Makes the change as the repo reads now, and says what it did or left.
     pub run: Box<dyn Fn() -> Vec<(String, String)>>,
 }
@@ -1540,8 +1540,8 @@ fn upgrade_herd(
                 show_elsewhere(out, &setup.creates)?;
                 if !applies {
                     show_elsewhere(out, &setup.by_hand)?;
-                    if setup.ask_again {
-                        writeln!(out, "Run loopherd herd upgrade {herd} again once gh works.")?;
+                    if let Some(once) = &setup.again_once {
+                        writeln!(out, "Run loopherd herd upgrade {herd} again once {once}.")?;
                         continue;
                     }
                     ask(input, out, "Stop offering this?", false)?
