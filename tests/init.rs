@@ -10665,6 +10665,91 @@ fn herd_upgrade_can_decline_the_section_when_something_but_gh_keeps_it_from_sett
 }
 
 #[test]
+fn herd_upgrade_offers_the_wayfinding_setup_again_once_the_triage_labels_doc_is_fixed() {
+    let one_label = "| Role | Label |\n|---|---|\n| `needs-info` | `ready-for-agent` |\n";
+    let cases: [(&[&str], bool, &[u8], &str); 5] = [
+        (
+            TRACKERS[0],
+            true,
+            PROSE_LABELS.as_bytes(),
+            "maps needs-info to \"A ",
+        ),
+        (
+            TRACKERS[0],
+            false,
+            PROSE_LABELS.as_bytes(),
+            "maps needs-info to \"A ",
+        ),
+        (
+            TRACKERS[1],
+            false,
+            PROSE_LABELS.as_bytes(),
+            "maps needs-info to \"A ",
+        ),
+        (
+            TRACKERS[0],
+            true,
+            one_label.as_bytes(),
+            "maps ready-for-agent and needs-info to one label",
+        ),
+        (TRACKERS[0], true, b"\xff", "can't be read: "),
+    ];
+    for (tracker, has_sections, broken, why) in cases {
+        let fixture = Fixture::with_herd(tracker);
+        let docs = || WAYFINDING_DOCS.map(|doc| repo_file(&fixture, doc));
+        let as_init_writes = docs();
+        match has_sections {
+            true => fixture.gh_json("labels.json", "[]"),
+            false => fixture.forget_wayfinding_setup(),
+        }
+        let herd = fixture.herd_file();
+        let labels_doc = fixture.repo().join("docs/agents/triage-labels.md");
+        let fixed = fs::read(&labels_doc).unwrap();
+        fs::write(&labels_doc, broken).unwrap();
+
+        // A yes to any question it asked would decline the offer for good.
+        let Some(out) =
+            fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], &"y\n".repeat(8))
+        else {
+            return;
+        };
+
+        assert_ok(&out);
+        let shown = text(&out.stdout).replace('\r', "");
+        assert!(
+            shown.contains(&format!("as docs/agents/triage-labels.md {why}")),
+            "{shown}"
+        );
+        assert_eq!(
+            shown.contains("  ## Wayfinding tasks"),
+            !has_sections,
+            "{shown}"
+        );
+        assert!(!shown.contains("Stop offering this?"), "{shown}");
+        assert!(!shown.contains("once gh works"), "{shown}");
+        assert!(
+            shown.contains(
+                "Run loopherd herd upgrade widgets again once docs/agents/triage-labels.md is \
+                 fixed."
+            ),
+            "{shown}"
+        );
+        assert_eq!(fixture.herd_file(), herd);
+
+        fs::write(&labels_doc, fixed).unwrap();
+        fs::remove_file(fixture.gh_dir().join("calls")).ok();
+        fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n");
+        assert_eq!(docs(), as_init_writes);
+        let calls = fixture.gh_calls();
+        assert_eq!(
+            calls.contains("label create wayfinding:research --repo acme/widgets"),
+            tracker == TRACKERS[0],
+            "{calls}"
+        );
+    }
+}
+
+#[test]
 fn herd_upgrade_names_the_labels_a_yes_may_create_when_it_cant_list_them() {
     let fixture = Fixture::with_herd(TRACKERS[0]);
     fixture.forget_wayfinding_setup();

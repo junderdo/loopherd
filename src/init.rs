@@ -2282,7 +2282,10 @@ fn wayfinding_setup_by_hand(
         .filter(|doc| !has_section(doc))
         .map(|doc| section_not_added(doc, &format!("as {error:#}"), &section))
         .collect();
-    let ask_again = !by_hand.is_empty() && may_pass(error);
+    let again_once = match error.downcast_ref::<LabelsDocError>() {
+        Some(_) => Some(format!("{} is fixed", tracker::LABELS_DOC)),
+        None => once_gh_works(!by_hand.is_empty(), error),
+    };
     let slug = recorded_slug(paths, herd, &repo).filter(|_| kind == tracker::Kind::GitHub);
     if let Some(slug) = slug {
         let account = recorded_account(paths, herd);
@@ -2293,9 +2296,15 @@ fn wayfinding_setup_by_hand(
         edits: vec![],
         creates: vec![],
         by_hand,
-        ask_again,
+        again_once,
         run: Box::new(Vec::new),
     })
+}
+
+/// [`herd::RepoSetup::again_once`] for a failure of gh: only while a doc lacks
+/// its section, which a yes would decline over a failure that may pass.
+fn once_gh_works(lacks_section: bool, error: &anyhow::Error) -> Option<String> {
+    (lacks_section && may_pass(error)).then(|| "gh works".to_string())
 }
 
 /// The text init's tracker doc has above its sections, for the tracker the repo's names.
@@ -2443,7 +2452,7 @@ impl WayfindingSetup {
             }
         }
         let docs_by_hand = !by_hand.is_empty();
-        let mut ask_again = false;
+        let mut again_once = None;
         let mut creates = vec![];
         if let Some(github) = &self.github {
             let wanted = wayfinding_labels();
@@ -2463,7 +2472,7 @@ impl WayfindingSetup {
                     label_creates(github, &wanted),
                 )),
                 Err(e) => {
-                    ask_again = docs_by_hand && may_pass(&e);
+                    again_once = once_gh_works(docs_by_hand, &e);
                     let creates = label_creates(github, &wanted);
                     by_hand.push(labels_not_created(&github.slug, creates, &e));
                 }
@@ -2473,7 +2482,7 @@ impl WayfindingSetup {
             edits,
             creates,
             by_hand,
-            ask_again,
+            again_once,
             run: Box::new(move || self.run()),
         }
     }
