@@ -4,6 +4,8 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/programs.rs"]
+mod programs;
 #[path = "common/terminal.rs"]
 mod terminal;
 
@@ -26,6 +28,13 @@ const TARGETS: [&str; 4] = [
     "aarch64-unknown-linux-musl",
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
+];
+/// What `scripts/install.sh` and its extras run from `PATH`, and the `cat` the
+/// fake `loopherd` runs. The fake `uname`, a checksum tool and what the scripts
+/// do without (`cmp`, `jq`, `timeout`, `setsid`, `ps`) aren't here.
+const NEEDS: &[&str] = &[
+    "awk", "bash", "cat", "chmod", "cp", "curl", "cut", "date", "dirname", "find", "gzip", "head",
+    "mkdir", "mktemp", "mv", "rm", "sed", "sh", "sort", "tail", "tar", "tr", "true",
 ];
 const AGENTS: [&str; 4] = ["builder", "researcher", "reviewer", "scout"];
 
@@ -778,16 +787,9 @@ fn a_missing_checksum_tool_is_named() {
     let bin = release.dir.path().join("bare-bin");
     fs::create_dir_all(&bin).unwrap();
     symlink(release.fake_bin.join("uname"), bin.join("uname")).unwrap();
-    for tool in [
-        "sh", "curl", "tar", "gzip", "mktemp", "mkdir", "rm", "mv", "cp", "chmod", "awk",
-    ] {
-        let found = run_ok(
-            Command::new("sh")
-                .arg("-c")
-                .arg(format!("command -v {tool}")),
-        );
-        let found = String::from_utf8(found).unwrap();
-        symlink(found.trim(), bin.join(tool)).unwrap();
+    let dirs = programs::search_dirs(&std::env::var_os("PATH").unwrap());
+    for tool in NEEDS {
+        symlink(programs::program_in(&dirs, tool), bin.join(tool)).unwrap();
     }
     let out = release.run(INSTALL_SH, bin.to_str().unwrap(), &[]);
     assert!(!out.status.success());
@@ -971,16 +973,9 @@ impl Release {
     /// The fake bin, then links to everything in the system dirs but `tool`.
     fn path_without(&self, tool: &str) -> String {
         let bin = self.dir.path().join(format!("no-{tool}-bin"));
-        fs::create_dir_all(&bin).unwrap();
-        for dir in ["/usr/bin", "/bin"] {
-            for entry in fs::read_dir(dir).unwrap().flatten() {
-                let link = bin.join(entry.file_name());
-                if entry.file_name() != tool && fs::symlink_metadata(&link).is_err() {
-                    symlink(entry.path(), link).unwrap();
-                }
-            }
-        }
-        format!("{}:{}", self.fake_bin.display(), bin.display())
+        let dirs = ["/usr/bin".into(), "/bin".into()];
+        let linked = programs::link_all_but(&bin, tool, &dirs, NEEDS);
+        format!("{}:{linked}", self.fake_bin.display())
     }
 }
 

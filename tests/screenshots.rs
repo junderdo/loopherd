@@ -4,6 +4,8 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/programs.rs"]
+mod programs;
 
 use fakes::executable;
 use std::fs;
@@ -31,11 +33,9 @@ esac
 fn command(home: &Path, stubs: &[(&str, String)], args: &[&str]) -> Command {
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();
+    let dirs = programs::search_dirs(&std::env::var_os("PATH").unwrap());
     for tool in ["env", "python3", "sh", "sleep", "touch", "rm"] {
-        let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|dir| dir.join(tool))
-            .find(|path| path.is_file())
-            .unwrap_or_else(|| panic!("no {tool} on PATH"));
+        let found = programs::program_in(&dirs, tool);
         std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
     }
     for (name, script) in stubs {

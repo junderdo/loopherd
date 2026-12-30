@@ -5,6 +5,8 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/programs.rs"]
+mod programs;
 #[path = "common/terminal.rs"]
 mod terminal;
 
@@ -20,19 +22,13 @@ const UPDATE: &str = "herdr plugin update loopherd";
 
 /// A dir of links to everything on the test's PATH except `herdr`.
 fn path_without_herdr(dir: &Path) -> String {
-    fs::create_dir_all(dir).unwrap();
-    for bin in std::env::var("PATH").unwrap().split(':') {
-        let Ok(entries) = fs::read_dir(bin) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let link = dir.join(entry.file_name());
-            if entry.file_name() != "herdr" && !link.exists() {
-                std::os::unix::fs::symlink(entry.path(), link).ok();
-            }
-        }
-    }
-    dir.display().to_string()
+    let path = std::env::var_os("PATH").unwrap();
+    programs::link_all_but(
+        dir,
+        "herdr",
+        &programs::search_dirs(&path),
+        programs::INSTALL_NEEDS,
+    )
 }
 
 fn entry(version: &str, kind: &str) -> String {
