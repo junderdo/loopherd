@@ -3206,7 +3206,6 @@ fn serve_with_an_unreadable_config_proceeds_on_a_machine_that_has_served() {
 }
 
 /// Adds `body` to `desktop`'s log of herd `alpha` as its host does, while nothing serves it.
-#[cfg(unix)]
 fn logged_unserved(desktop: &Machine, write_id: &str, body: Value) -> usize {
     logged_unserved_in("alpha", desktop, write_id, body)
 }
@@ -4227,6 +4226,87 @@ fn one_watch_wakes_on_private_shared_and_followed_herds() {
         assert!(out.contains("lh-1 question"), "{out}");
         assert_eq!(err.matches(unwatched).count(), 1, "{err}");
     });
+}
+
+/// The laptop's own herd is private and drained, so only the followed one is listened to.
+#[test]
+fn a_drained_shepherds_watch_still_prints_a_followed_herds_phone_message() {
+    let desktop = desktop_with_a_herd();
+    std::fs::write(desktop.state().join("ledger.json"), "{}").unwrap();
+    let (served, url) = serve(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+    let config = config_of(&laptop).replace("zeta = true\n", "");
+    std::fs::write(laptop.config().join("config.toml"), config).unwrap();
+    let lead = serde_json::json!({
+        "name": "lead-mine", "pane_id": "w1:p-lead-mine", "session_id": "s-lead-mine",
+        "repo": "/r", "worktree": null, "workspace": "w1", "prompt": null, "role": "lead",
+        "prompt_sent": true, "created": "2026-12-17T00:00:00Z", "herd": "mine",
+    });
+    let ledger = serde_json::json!({"lead-mine": lead});
+    std::fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    herdr_with(&laptop, &[], &["shepherd", "lead-mine"]);
+    let (out, err, code) = laptop.run_loopherd(&["pause", "mine"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let watch = |timeout: &str| watch_as(&laptop, "shepherd", &["--timeout", timeout]);
+
+    // No broker runs for its lead, which one watch may say first.
+    let said: Vec<_> = std::iter::repeat_with(|| watch("20")).take(2).collect();
+    let drains = |(out, ..): &&(String, String, Option<i32>)| out.contains("all drained");
+    assert_eq!(said.iter().filter(drains).count(), 1, "{said:?}");
+    let (out, err, code) = watch("5");
+    assert_eq!((out.as_str(), code), ("", Some(2)), "{err}");
+
+    drop(served);
+    let message = serde_json::json!({
+        "kind": "shepherd.message", "from": "dana", "at": "2026-12-21T10:00:00Z",
+        "about": "alpha", "text": "what needs me?",
+    });
+    let seq = logged_unserved(&desktop, "authority:shepherd-message-1", message);
+    let (_served, _) = serve_on(&desktop, url.trim_start_matches("https://"));
+    let (out, err, code) = watch("30");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let message = format!("phone message alpha/{seq} from dana");
+    assert!(out.contains(&message), "{out}{err}");
+}
+
+/// The only followed herd is another shepherd's, so ann has nothing to wait for.
+#[test]
+fn a_private_shepherds_watch_says_all_drained_at_once_whatever_the_joined_authority_does() {
+    let desktop = desktop_with_a_herd();
+    std::fs::write(desktop.state().join("ledger.json"), "{}").unwrap();
+    let (served, url) = serve(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "shepherd = \"ann\"\n");
+    let config = config_of(&laptop).replace("zeta = true\n", "");
+    std::fs::write(laptop.config().join("config.toml"), config).unwrap();
+    let lead = serde_json::json!({
+        "name": "lead-mine", "pane_id": "w1:p-lead-mine", "session_id": "s-lead-mine",
+        "repo": "/r", "worktree": null, "workspace": "w1", "prompt": null, "role": "lead",
+        "prompt_sent": true, "created": "2026-12-17T00:00:00Z", "herd": "mine",
+    });
+    let ledger = serde_json::json!({"lead-mine": lead});
+    std::fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    herdr_with(&laptop, &[], &["shepherd", "shepherd-ann", "lead-mine"]);
+    for args in [["pause", "mine"].as_slice(), &["herds"]] {
+        let (out, err, code) = laptop.run_loopherd(args, "");
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+    }
+    // With no time to wait, a watch that waits for anything says nothing.
+    let at_once = |authority: &str| {
+        for _ in 0..3 {
+            let (out, err, code) = watch_as(&laptop, "shepherd-ann", &["--timeout", "0"]);
+            assert_eq!(
+                (out.as_str(), code),
+                ("all drained\n", Some(0)),
+                "{authority}: {err}"
+            );
+        }
+    };
+
+    at_once("up");
+    drop(served);
+    at_once("refusing");
+    let _hangs = std::net::TcpListener::bind(url.trim_start_matches("https://")).unwrap();
+    at_once("hanging");
 }
 
 #[test]

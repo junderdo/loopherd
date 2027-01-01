@@ -20,6 +20,7 @@ use crate::herd_log::{Follow, HerdLog, LogError};
 use crate::herd_state;
 use crate::host_loop::requests::{self, Done, Request, Whose, WriteIds};
 use crate::serve;
+use crate::shepherd_inbox::Listening;
 
 pub struct Addressed {
     label: String,
@@ -285,6 +286,33 @@ impl OwnHerds {
             _ => return self.shares(herd).unwrap_or(false),
         };
         self.told_so_far(&url, herd).unwrap_or(false)
+    }
+
+    /// As [`OwnHerds::shares_so_far`], but of an authority that hasn't said
+    /// so far, what it last said.
+    pub fn told_shared(self: &Arc<Self>, herd: &str) -> Listening {
+        let file = crate::config::read(&self.config.join("config.toml"));
+        let told = match file.map(|file| file.authority) {
+            Ok(Some(AuthoritySetting::Hosts(url))) => {
+                let told = self.told_so_far(&url, herd);
+                if told.is_none() {
+                    let asking = !self.asked.lock().unwrap().untold.contains(herd);
+                    return match self.last_told(&url).get(herd) {
+                        Some(true) if asking => Listening::STARTING,
+                        // Nothing can be read there now.
+                        Some(true) => Listening::YES,
+                        None if asking => Listening::UNTOLD,
+                        Some(false) | None => Listening::NO,
+                    };
+                }
+                told == Some(true)
+            }
+            _ => self.shares(herd).unwrap_or(false),
+        };
+        match told {
+            true => Listening::STARTING,
+            false => Listening::NO,
+        }
     }
 
     /// Whether the authority at `url` said this process that `herd` is
@@ -1007,6 +1035,7 @@ mod tests {
 
         let start = Instant::now();
         assert!(!own.shares_so_far("alpha"));
+        assert_eq!(own.told_shared("alpha"), Listening::UNTOLD);
         // Asked meanwhile, and never answered.
         let _asking = listener.accept().unwrap();
         assert!(!own.shares_so_far("alpha") && !own.shares_so_far("beta"));
@@ -1029,12 +1058,18 @@ mod tests {
         let own = fresh();
         assert!(own.shares("alpha").unwrap() && !own.shares("mine").unwrap());
         remote.stop();
+        // Before this process was told anything.
+        assert_eq!(fresh().told_shared("mine"), Listening::NO);
+        assert!(fresh().told_shared("alpha").shared);
 
         let own = fresh();
 
         assert_eq!(own.keeps_private("mine"), Some(true));
         assert_eq!(own.keeps_private("alpha"), Some(false));
         assert_eq!(own.keeps_private("new"), None);
+        // Asked of all three by now, and told of none.
+        let told = ["alpha", "mine", "new"].map(|herd| own.told_shared(herd));
+        assert_eq!(told, [Listening::YES, Listening::NO, Listening::NO]);
     }
 
     #[test]
@@ -1074,6 +1109,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!own.shares_so_far("beta"));
+        assert_eq!(own.told_shared("alpha"), Listening::STARTING);
     }
 
     #[test]

@@ -37,7 +37,7 @@ use crate::process::{Procs, live};
 use crate::report::{
     Body, Filter, Mailbox, Mailboxes, Marks, Pending, Read, Stop, member_of_own_pane,
 };
-use crate::shepherd_inbox::{Claimed, Inbox, Printed};
+use crate::shepherd_inbox::{Claimed, Inbox, Listening, Printed};
 use crate::shepherd_mail;
 use crate::stall;
 use crate::status;
@@ -205,6 +205,8 @@ pub trait Beside {
     fn poll(&mut self, warn: &mut dyn FnMut(&str)) -> Option<BesideWake>;
     /// Whether one of them has work left, which holds off `all drained`.
     fn has_work(&self) -> bool;
+    /// Whether the phone's messages in them are heard, as of the last poll.
+    fn listening(&self) -> Listening;
 }
 
 pub struct BesideWake {
@@ -232,6 +234,10 @@ const LEAD_START_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a lead may take to start after its handoff before the shepherd's watch asks.
 const RESTART_GRACE: Duration = Duration::from_secs(180);
+
+/// How long `all drained` waits for the phone's messages to be read, since an
+/// authority may take long to answer, or not answer.
+const FIRST_READ: Duration = Duration::from_secs(10);
 
 /// What woke the watch, one rendered line each. Nothing is marked read until
 /// [`Wake::mark_read`], so a wake lost before it's printed comes back.
@@ -752,21 +758,47 @@ pub fn watch(
                 marks.unblocked(mailboxes, &member.name)?;
             }
         }
-        let claimed = claim_messages(req, &reader, ledger, &mut unclaimed, warn)?;
+        let (listening, claimed) = claim_messages(req, &reader, ledger, &mut unclaimed, warn)?;
         let followed = beside.as_mut().and_then(|beside| beside.poll(warn));
         let followed_work = beside.as_ref().is_some_and(|beside| beside.has_work());
+        let beside_it = beside.as_ref().map(|beside| beside.listening());
+        let listening = listening.and(beside_it.unwrap_or_default());
         let quiet = lines.is_empty() && claimed.is_none() && followed.is_none();
+        let flight = Flight {
+            mailboxes,
+            seen_live: &seen_live,
+            before: &before,
+        };
+        if let (Reader::Shepherd(scope), Some(unled)) = (&reader, unled.as_mut())
+            && unled.fired.holds_drains()
+        {
+            let members = members.iter().chain(&led_members);
+            let work = followed_work || flight.work(&ledger.entries()?, scope, members);
+            unled.fired.end_drains(scope, req.paused, work);
+        }
         // A lock question this poll wrote wakes the next, before any `drained` ends the watch.
-        if !lock_asked.take() && quiet && !followed_work {
-            let flight = Flight {
-                mailboxes,
-                seen_live: &seen_live,
-                before: &before,
+        if !lock_asked.take() && quiet {
+            let drained = match followed_work {
+                true => None,
+                false => drained(ledger, &flight, req, &reader, &members, &led_members)?,
             };
-            let drained = drained(ledger, &flight, req, &reader, &members, &led_members)?;
-            // After the ledger's read, so a worker it shows gone has its failed unlock seen.
-            if drained.is_some() && !question_to_come(ledger, req, &reader)? {
-                lines.extend(drained);
+            let reading = listening.asking && clock.elapsed() < FIRST_READ;
+            match drained {
+                None => {}
+                Some(_) if reading => {}
+                // After the ledger's read, so a worker it shows gone has its failed unlock seen.
+                Some(_) if question_to_come(ledger, req, &reader)? => {}
+                Some(drained) => match unled.as_mut().filter(|_| listening.shared) {
+                    // The watch stays up past a drain it said, for the messages still to come.
+                    Some(unled) => {
+                        let new = unled.fired.new_drains(&drained);
+                        if !new.is_empty() {
+                            fired = Some(unled.fired.with(&new, warn));
+                            lines.push(drained.line);
+                        }
+                    }
+                    None => lines.push(drained.line),
+                },
             }
         }
         if let (Some(notify_own), Some(merges), Some(checks)) = (
@@ -868,20 +900,20 @@ pub fn watch(
 
 /// Claims the phone's messages waiting in the herds this shepherd's watch
 /// reads and this device's person keeps. A lead's watch, or one a member runs
-/// in its pane, claims none; `last` is the failure last warned of.
+/// in its pane, claims none and hears of none; `last` is the failure last warned of.
 fn claim_messages(
     req: &Request,
     reader: &Reader,
     ledger: &dyn Ledger,
     last: &mut Option<String>,
     warn: &mut dyn FnMut(&str),
-) -> Result<Option<Claimed>> {
+) -> Result<(Listening, Option<Claimed>)> {
     let (Reader::Shepherd(scope), Some(inbox), Some(paths)) = (reader, req.inbox, req.herd_files)
     else {
-        return Ok(None);
+        return Ok((Listening::NO, None));
     };
     if in_a_members_pane(ledger, req)? {
-        return Ok(None);
+        return Ok((Listening::NO, None));
     }
     let mut herds = paths.definitions.names().unwrap_or_default();
     herds.retain(|herd| scope.herd(herd) && kept_elsewhere(req, herd).is_none());
@@ -889,7 +921,7 @@ fn claim_messages(
     let failure = claimed.as_ref().err();
     let failure = failure.map(|e| format!("warning: claim the phone's messages: {e:#}"));
     warn_once(last, failure, warn);
-    Ok(claimed.ok().flatten())
+    Ok((inbox.listening(), claimed.ok().flatten()))
 }
 
 fn in_a_members_pane(ledger: &dyn Ledger, req: &Request) -> Result<bool> {
@@ -964,7 +996,14 @@ fn question_to_come(ledger: &dyn Ledger, req: &Request, reader: &Reader) -> Resu
         .any(|herd| to_come(herd)))
 }
 
-/// The line ending a watch over herds paused with nothing left in flight:
+/// A watch's herds paused with nothing left in flight.
+struct Drained {
+    line: String,
+    /// The key of each herd's pause on the shepherd's watch, which a later pause changes.
+    pauses: Vec<String>,
+}
+
+/// What ends a watch over herds paused with nothing left in flight:
 /// a lead's herd has no open worker; the shepherd reads at least one herd,
 /// each drained, and no member it reads has work in flight. Pauses are read
 /// now, so a resume since the members were read counts.
@@ -975,38 +1014,57 @@ fn drained(
     reader: &Reader,
     members: &[Member],
     led_members: &[Member],
-) -> Result<Option<String>> {
+) -> Result<Option<Drained>> {
     if req.herd_files.is_none() {
         return Ok(None);
     }
-    let paused = |herd: &str| matches!(req.paused.read(herd), pause::Reading::Paused(_));
+    let pause = |herd: &str| match req.paused.read(herd) {
+        pause::Reading::Paused(pause) => Some(pause),
+        _ => None,
+    };
     let entries = ledger.entries()?;
     // A slot-less member is no worker, but while it may still work its events need
     // the watch; an attended one's are the human's, so only a gone not yet printed counts.
     let attended = |m: &Member| entries.get(&m.name).is_some_and(|e| e.attended.is_some());
     let carries = |m: &Member| (m.gone || !attended(m)) && flight.carries(m);
     if let Reader::Lead { herd, .. } = reader {
-        let drained =
-            paused(herd) && !open(&entries, herd, holds_slot) && !members.iter().any(carries);
-        return Ok(drained.then(|| format!("{herd} {}", line::DRAINED)));
+        let drained = pause(herd).is_some()
+            && !open(&entries, herd, holds_slot)
+            && !members.iter().any(carries);
+        return Ok(drained.then(|| Drained {
+            line: format!("{herd} {}", line::DRAINED),
+            pauses: vec![],
+        }));
     }
     let open_worker = |herd: &str| open(&entries, herd, holds_slot);
-    let mut herds = 0;
+    let mut pauses = vec![];
     for member in members {
         let entry = entries.get(&member.name);
         match entry.and_then(|e| e.herd.as_deref()) {
             None => {}
             // Not a worker, but its flight below still counts.
             Some(_) if entry.is_some_and(|e| e.slotless()) => {}
-            Some(herd) if member.lead && paused(herd) && !open_worker(herd) => herds += 1,
-            Some(_) => return Ok(None),
+            Some(herd) => match pause(herd).filter(|_| member.lead && !open_worker(herd)) {
+                Some(pause) => pauses.push(drain_key(herd, &pause)),
+                None => return Ok(None),
+            },
         }
     }
     let slotless_of_led =
         (led_members.iter()).filter(|m| entries.get(&m.name).is_some_and(|e| e.slotless()));
     // Mailboxes last: most polls end above without reading them.
-    let drained = herds > 0 && !members.iter().chain(slotless_of_led).any(carries);
-    Ok(drained.then(|| format!("all {}", line::DRAINED)))
+    let drained = !pauses.is_empty() && !members.iter().chain(slotless_of_led).any(carries);
+    Ok(drained.then(|| Drained {
+        line: format!("all {}", line::DRAINED),
+        pauses,
+    }))
+}
+
+/// Starts the key of each herd's pause that an `all drained` was said of.
+const DRAIN_KEY: &str = "all drained  ";
+
+fn drain_key(herd: &str, pause: &pause::Pause) -> String {
+    format!("{DRAIN_KEY}{herd} paused {}", pause.when())
 }
 
 /// What a watch has seen that says whether a member may still work.
@@ -1036,9 +1094,31 @@ impl Flight<'_> {
         if busy(member.status) || self.before.get(&member.name).copied().is_some_and(busy) {
             return true;
         }
-        let Ok((entries, _)) = self.mailboxes.history(&member.name) else {
-            return true;
+        self.left_work(member).unwrap_or(true)
+    }
+
+    /// Whether work is seen in `scope`: an open worker, or one of `members`
+    /// at work. What can't be read, an unknown status included, is none.
+    fn work<'m>(
+        &self,
+        entries: &BTreeMap<String, AgentRecord>,
+        scope: &Scope,
+        members: impl Iterator<Item = &'m Member>,
+    ) -> bool {
+        let in_scope = |e: &AgentRecord| e.herd.as_deref().is_some_and(|herd| scope.herd(herd));
+        let worker = |e: &AgentRecord| !e.retired && holds_slot(e) && in_scope(e);
+        let attended = |m: &Member| entries.get(&m.name).is_some_and(|e| e.attended.is_some());
+        let works = |m: &Member| {
+            matches!(m.status, AgentStatus::Working | AgentStatus::Blocked)
+                || self.left_work(m).unwrap_or(false)
         };
+        entries.values().any(worker) || members.filter(|m| !m.gone && !attended(m)).any(works)
+    }
+
+    /// Whether `member`'s last stop since its start failed or left work in
+    /// flight, `None` when its mailbox can't be read.
+    fn left_work(&self, member: &Member) -> Option<bool> {
+        let (entries, _) = self.mailboxes.history(&member.name).ok()?;
         let mut pending = false;
         for entry in entries {
             match entry.body {
@@ -1047,7 +1127,7 @@ impl Flight<'_> {
                 _ => {}
             }
         }
-        pending
+        Some(pending)
     }
 }
 
@@ -2628,6 +2708,41 @@ impl Fired {
             .cloned()
             .collect();
         open.iter().for_each(|key| self.end(key));
+    }
+
+    /// An event for each pause of `drained` that no `all drained` was said of yet.
+    fn new_drains(&self, drained: &Drained) -> Vec<Event> {
+        let new = (drained.pauses.iter()).filter(|key| !self.keys.contains(*key));
+        new.map(|key| Event {
+            key: key.clone(),
+            line: drained.line.clone(),
+            covers: None,
+            waiting: None,
+        })
+        .collect()
+    }
+
+    fn holds_drains(&self) -> bool {
+        self.keys.iter().any(|key| key.starts_with(DRAIN_KEY))
+    }
+
+    /// Ends the drain of each herd in `scope` that is no longer in the pause
+    /// it was said of, and of each one while there is `work`.
+    fn end_drains(&mut self, scope: &Scope, paused: &dyn Paused, work: bool) {
+        let over = |key: &&String| {
+            let herd = key
+                .strip_prefix(DRAIN_KEY)
+                .and_then(|k| k.split(' ').next());
+            herd.filter(|herd| scope.herd(herd)).is_some_and(|herd| {
+                work || match paused.read(herd) {
+                    pause::Reading::Unpaused => true,
+                    pause::Reading::Paused(pause) => **key != drain_key(herd, &pause),
+                    pause::Reading::Unreadable(_) => false,
+                }
+            })
+        };
+        let ended: Vec<String> = self.keys.iter().filter(over).cloned().collect();
+        ended.iter().for_each(|key| self.end(key));
     }
 
     fn end(&mut self, key: &str) {
@@ -12449,6 +12564,7 @@ mod tests {
         lines: Vec<String>,
         busy: bool,
         marked: std::rc::Rc<std::cell::Cell<bool>>,
+        listening: std::rc::Rc<std::cell::Cell<Listening>>,
     }
 
     impl Beside for Followed {
@@ -12468,6 +12584,45 @@ mod tests {
         fn has_work(&self) -> bool {
             self.busy
         }
+
+        fn listening(&self) -> Listening {
+            self.listening.get()
+        }
+    }
+
+    #[test]
+    fn all_drained_waits_for_the_followed_herds_messages_to_be_read_then_is_said_once() {
+        let world = Checked::drained();
+        let listening = std::rc::Rc::new(std::cell::Cell::new(Listening::STARTING));
+        let start = |_: &str| -> Result<Box<dyn Beside>> {
+            Ok(Box::new(Followed {
+                lines: vec![],
+                busy: false,
+                marked: Default::default(),
+                listening: listening.clone(),
+            }))
+        };
+        let dir = world.config.path().join("reports");
+        let req = Request {
+            beside: Some(&start),
+            timeout: Some(Duration::from_secs(6)),
+            ..world.shepherd_request()
+        };
+        let polls = std::cell::Cell::new(0);
+        let woke = || {
+            polls.set(0);
+            let mut clock = steps(|poll| {
+                polls.set(poll);
+                if poll == 2 {
+                    listening.set(Listening::YES);
+                }
+            });
+            run(&world.herdr, &world.ledger, &dir, &req, &mut clock)
+        };
+
+        assert_eq!(woke().unwrap(), ["all drained"]);
+        assert_eq!(polls.get(), 2);
+        assert_eq!(woke(), None);
     }
 
     #[test]
@@ -12482,6 +12637,7 @@ mod tests {
                     lines: lines.iter().map(|l| l.to_string()).collect(),
                     busy,
                     marked: marked.clone(),
+                    listening: Default::default(),
                 }))
             };
             let dir = world.config.path().join("reports");
@@ -14474,6 +14630,288 @@ mod tests {
                 [format!("phone message beta/{beta} {sent} two\n    reply with: loopherd shepherd reply beta/{beta} \"<text>\"")]
             );
         });
+    }
+
+    /// A `Served` whose herd alpha is paused with only its idle lead left.
+    struct PausedAndServed {
+        served: crate::shepherd_inbox::fake::Served,
+        ledger: MemLedger,
+        herdr: FakeHerdr,
+        reports: tempfile::TempDir,
+        _broker: Lock,
+    }
+
+    impl PausedAndServed {
+        fn new() -> PausedAndServed {
+            let served = crate::shepherd_inbox::fake::Served::new();
+            let world = PausedAndServed {
+                _broker: crate::broker::stand_in(&served.paths, "lead-alpha"),
+                served,
+                ledger: ledger(vec![lead("lead-alpha", "w9:p1", "alpha")]),
+                herdr: FakeHerdr::new(&[]).with_agent_in("lead-alpha", AgentStatus::Idle),
+                reports: tempfile::tempdir().unwrap(),
+            };
+            world.pause("2026-11-01T08:00:00Z");
+            world
+        }
+
+        fn paused(&self) -> crate::pause::FilePaused {
+            crate::pause::FilePaused::new(&self.served.paths.paused)
+        }
+
+        /// Pauses alpha, resumed first if it was paused.
+        fn pause(&self, at: &str) {
+            let _ = fs::remove_file(self.served.paths.paused.join("alpha"));
+            let herds = crate::pause::Herds::One("alpha");
+            let at = humantime::parse_rfc3339(at).unwrap();
+            crate::pause::pause(&self.served.paths, &self.paused(), herds, None, at).unwrap();
+        }
+
+        /// What a new shepherd's watch with `inbox` prints, `step` run between its polls.
+        fn watched(
+            &self,
+            inbox: &Inbox,
+            timeout: Duration,
+            step: impl FnMut(u32),
+        ) -> Option<Vec<String>> {
+            let paused = self.paused();
+            let req = Request {
+                inbox: Some(inbox),
+                herd_files: Some(&self.served.paths),
+                paused: &paused,
+                check_timeout: || Ok(Duration::from_secs(5)),
+                timeout: Some(timeout),
+                ..EVERY
+            };
+            let mut clock = steps(step);
+            run(
+                &self.herdr,
+                &self.ledger,
+                self.reports.path(),
+                &req,
+                &mut clock,
+            )
+        }
+    }
+
+    #[test]
+    fn a_message_waiting_in_a_drained_herd_is_printed_by_the_next_shepherds_watch() {
+        let world = PausedAndServed::new();
+        let seq = world.served.sent("alpha", "resume it");
+        let inbox = world.served.inbox("desk");
+        let lines = world
+            .served
+            .answering(|| world.watched(&inbox, LONG, |_| heard(&inbox)));
+        told_of(&lines.unwrap(), seq);
+    }
+
+    const LONG: Duration = Duration::from_secs(150);
+
+    /// Waits until the follow of each herd `inbox` reads has read it.
+    fn heard(inbox: &Inbox) {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while inbox.hears().asking {
+            assert!(std::time::Instant::now() < until, "a herd is never read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn told_of(lines: &[String], seq: u64) {
+        let message = format!("phone message alpha/{seq} ");
+        assert!(lines[0].starts_with(&message), "{lines:?}");
+    }
+
+    #[test]
+    fn a_message_sent_to_a_drained_herd_wakes_the_watch_that_stayed_up_past_all_drained() {
+        let world = PausedAndServed::new();
+        let first = world.served.inbox("desk");
+        let said = world.watched(&first, LONG, |_| heard(&first));
+        assert_eq!(said.unwrap(), ["all drained"]);
+
+        let inbox = world.served.inbox("desk");
+        let mut seq = 0;
+        let lines = world.served.answering(|| {
+            world.watched(&inbox, LONG, |poll| match poll {
+                5 => seq = world.served.sent("alpha", "resume it"),
+                // Until its follow has it, for which 90 polls are left.
+                6.. => std::thread::sleep(Duration::from_millis(50)),
+                _ => heard(&inbox),
+            })
+        });
+        told_of(&lines.unwrap(), seq);
+    }
+
+    #[test]
+    fn all_drained_is_said_once_a_drain_while_a_herd_is_shared() {
+        let world = PausedAndServed::new();
+        let said = || {
+            let inbox = world.served.inbox("desk");
+            world.watched(&inbox, Duration::from_secs(20), |_| heard(&inbox))
+        };
+        assert_eq!(said().unwrap(), ["all drained"]);
+        assert_eq!(said(), None);
+
+        // Resumed and paused again with no watch running.
+        world.pause("2026-11-01T08:30:00Z");
+        assert_eq!(said().unwrap(), ["all drained"]);
+        assert_eq!(said(), None);
+
+        // Its lead works and stops, still paused.
+        world.herdr.set_status("lead-alpha", AgentStatus::Working);
+        assert_eq!(said(), None);
+        world.herdr.set_status("lead-alpha", AgentStatus::Idle);
+        assert_eq!(said().unwrap(), ["all drained"]);
+        assert_eq!(said(), None);
+    }
+
+    /// What a new watch of `herds`, each one when empty, prints once their messages were read.
+    fn said_over(world: &PausedAndServed, herds: &[&str]) -> Option<Vec<String>> {
+        let inbox = world.served.inbox("desk");
+        let herds: Vec<String> = herds.iter().map(|h| h.to_string()).collect();
+        let paused = world.paused();
+        let req = Request {
+            herds: &herds,
+            inbox: Some(&inbox),
+            herd_files: Some(&world.served.paths),
+            paused: &paused,
+            check_timeout: || Ok(Duration::from_secs(5)),
+            timeout: Some(Duration::from_secs(20)),
+            ..EVERY
+        };
+        let mut clock = steps(|_| heard(&inbox));
+        let (herdr, reports) = (&world.herdr, world.reports.path());
+        run(herdr, &world.ledger, reports, &req, &mut clock)
+    }
+
+    #[test]
+    fn a_narrower_watch_ends_the_drain_of_no_herd_it_doesnt_read() {
+        let mut world = PausedAndServed::new();
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+        assert_eq!(said_over(&world, &["delta"]), None, "delta has no lead");
+        assert_eq!(said_over(&world, &[]), None);
+
+        // Now delta has one, and both are drained.
+        let lead = lead("lead-delta", "w9:p2", "delta");
+        world.ledger.0.insert(lead.name.clone(), lead);
+        world.herdr = world.herdr.with_agent_in("lead-delta", AgentStatus::Idle);
+        let _broker = crate::broker::stand_in(&world.served.paths, "lead-delta");
+        let pause = |at: &str| {
+            let _ = fs::remove_file(world.served.paths.paused.join("delta"));
+            let herds = crate::pause::Herds::One("delta");
+            let at = humantime::parse_rfc3339(at).unwrap();
+            crate::pause::pause(&world.served.paths, &world.paused(), herds, None, at).unwrap();
+        };
+        pause("2026-11-01T08:10:00Z");
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+        assert_eq!(said_over(&world, &["alpha"]), None);
+        assert_eq!(said_over(&world, &[]), None);
+
+        // A narrow watch does see the end of its own herd's drain.
+        world.herdr.set_status("lead-delta", AgentStatus::Working);
+        assert_eq!(said_over(&world, &["delta"]), None);
+        world.herdr.set_status("lead-delta", AgentStatus::Idle);
+        assert_eq!(said_over(&world, &["alpha"]), None);
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+        pause("2026-11-01T08:20:00Z");
+        assert_eq!(said_over(&world, &["alpha"]), None);
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+    }
+
+    #[test]
+    fn a_status_that_cant_be_read_ends_no_drain() {
+        let world = PausedAndServed::new();
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+
+        world.herdr.set_status("lead-alpha", AgentStatus::Unknown);
+        assert_eq!(said_over(&world, &[]), None);
+        world.herdr.set_status("lead-alpha", AgentStatus::Idle);
+        assert_eq!(said_over(&world, &[]), None, "after an unknown status");
+
+        world.herdr.set_unreachable(true);
+        assert_eq!(said_over(&world, &[]), None);
+        world.herdr.set_unreachable(false);
+        assert_eq!(said_over(&world, &[]), None, "after an unreadable herdr");
+    }
+
+    #[test]
+    fn not_knowing_whether_a_herd_is_shared_holds_all_drained_up_but_never_drops_it() {
+        let world = PausedAndServed::new();
+        for _ in 0..3 {
+            let inbox = (world.served).inbox_sharing("desk", |_| Listening::UNTOLD);
+            let mut polls = 0;
+            let said = world.watched(&inbox, Duration::from_secs(20), |poll| polls = poll);
+            assert_eq!(said.unwrap(), ["all drained"]);
+            assert_eq!(polls, 5);
+        }
+    }
+
+    #[test]
+    fn a_timeout_before_the_messages_are_read_says_nothing() {
+        let world = PausedAndServed::new();
+        let inbox = world.served.inbox("desk");
+        assert_eq!(world.watched(&inbox, Duration::ZERO, |_| {}), None);
+    }
+
+    #[test]
+    fn an_authority_out_of_reach_holds_all_drained_up_briefly_and_it_is_still_said_once() {
+        use crate::shepherd_inbox::Connect;
+
+        let refuses: std::sync::Arc<Connect> = std::sync::Arc::new(|| bail!("refused"));
+        let hangs: std::sync::Arc<Connect> = std::sync::Arc::new(|| {
+            std::thread::park_timeout(Duration::from_secs(600));
+            bail!("timed out")
+        });
+        for (connect, waits) in [(refuses, 1), (hangs, 5)] {
+            let world = PausedAndServed::new();
+            let watched = |polls: &mut u32| {
+                let claims = world.served.dir.path().join("claims");
+                let inbox = Inbox::new(connect.clone(), claims);
+                world.watched(&inbox, Duration::from_secs(20), |poll| {
+                    *polls = poll;
+                    if waits == 1 {
+                        heard(&inbox);
+                    }
+                })
+            };
+            let mut polls = 0;
+            assert_eq!(watched(&mut polls).unwrap(), ["all drained"]);
+            assert_eq!(polls, waits);
+            assert_eq!(watched(&mut polls), None);
+        }
+    }
+
+    #[test]
+    fn with_every_herd_private_each_watch_says_all_drained_at_once() {
+        let world = PausedAndServed::new();
+        let inbox = world.served.inbox_sharing("desk", |_| Listening::NO);
+        for _ in 0..2 {
+            let said = world.watched(&inbox, LONG, |_| panic!("slept"));
+            assert_eq!(said.unwrap(), ["all drained"]);
+        }
+    }
+
+    #[test]
+    fn a_leads_watch_says_its_herd_drained_each_time_though_it_is_shared() {
+        let world = PausedAndServed::new();
+        let (inbox, paused) = (world.served.inbox("desk"), world.paused());
+        let req = Request {
+            inbox: Some(&inbox),
+            herd_files: Some(&world.served.paths),
+            paused: &paused,
+            check_timeout: || Ok(Duration::from_secs(5)),
+            ..from_pane("w9:p1")
+        };
+        for _ in 0..2 {
+            let mut clock = steps(|_| panic!("slept"));
+            let said = run(
+                &world.herdr,
+                &world.ledger,
+                world.reports.path(),
+                &req,
+                &mut clock,
+            );
+            assert_eq!(said.unwrap(), ["alpha drained"]);
+        }
     }
 
     #[test]
