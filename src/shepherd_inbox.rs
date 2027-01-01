@@ -44,21 +44,42 @@ struct Found {
 
 type Waiting = Mutex<Found>;
 
-/// Whether a watch hears of its shepherd's messages. Of two inboxes' answers the greater holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Listening {
-    /// It reads no shared herd, so none can come.
-    #[default]
-    No,
-    /// Each shared herd it reads was read once, or couldn't be.
-    Yes,
+/// Whether a watch hears of its shepherd's messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Listening {
+    /// A herd it reads is known to be shared, so messages can come.
+    pub shared: bool,
     /// Which herds are shared, or what waits in one, is still being asked.
-    Starting,
+    pub asking: bool,
+}
+
+impl Listening {
+    pub const NO: Listening = Listening::of(false, false);
+    /// Each shared herd was read once, or couldn't be.
+    pub const YES: Listening = Listening::of(true, false);
+    pub const STARTING: Listening = Listening::of(true, true);
+    /// Nobody said yet whether a herd is shared.
+    pub const UNTOLD: Listening = Listening::of(false, true);
+
+    const fn of(shared: bool, asking: bool) -> Listening {
+        Listening { shared, asking }
+    }
+
+    /// Of both this one's herds and `other`'s.
+    pub fn and(self, other: Listening) -> Listening {
+        Listening::of(self.shared || other.shared, self.asking || other.asking)
+    }
+
+    /// Once the asking is over, whatever came of it.
+    pub fn asked(self) -> Listening {
+        Listening::of(self.shared, false)
+    }
 }
 
 /// Whether a herd's log is asked for at an authority.
 pub type Asks = dyn Fn(&str) -> bool + Send + Sync;
-pub type Shares = dyn Fn(&str) -> Option<bool> + Send + Sync;
+/// Whether a herd may be sent messages, before any that wait in it were read.
+pub type Shares = dyn Fn(&str) -> Listening + Send + Sync;
 
 /// Where messages are claimed, and for which herds.
 #[derive(Clone)]
@@ -68,7 +89,7 @@ pub struct Route {
     pub dir: PathBuf,
     /// The others aren't asked for, not even by name.
     pub asks: Arc<Asks>,
-    /// Whether a herd is on an authority, whose page may send it messages; `None` until that is told.
+    /// Whether a herd is on an authority, whose page may send it messages.
     pub shares: Arc<Shares>,
     /// Whether the herds are followed ones, which this machine's `config.toml`
     /// may give another shepherd than their files name. The machine publishing
@@ -161,7 +182,7 @@ impl Inbox {
             connect,
             dir,
             asks,
-            shares: Arc::new(|_: &str| Some(true)),
+            shares: Arc::new(|_: &str| Listening::STARTING),
             followed: false,
             left: None,
         };
@@ -182,7 +203,7 @@ impl Inbox {
     /// `None` when nothing new was granted. A message still unanswered is
     /// asked about again on a later call.
     pub fn claim(&self, shepherd: &str, herds: &[String]) -> Result<Option<Claimed>> {
-        self.listening.set(Listening::No);
+        self.listening.set(Listening::NO);
         let Some(route) = (self.route)()? else {
             return Ok(None);
         };
@@ -225,13 +246,10 @@ impl Desk {
     fn listening(&self, herds: &[String]) -> Listening {
         let found = self.waiting.lock().unwrap();
         let of = |herd: &String| match (self.route.shares)(herd) {
-            None => Listening::Starting,
-            Some(false) => Listening::No,
-            // One not asked for is known to be shared only from before, its authority now down.
-            Some(true) if found.tried.contains(herd) || !(self.route.asks)(herd) => Listening::Yes,
-            Some(true) => Listening::Starting,
+            shared if found.tried.contains(herd) => shared.asked(),
+            shared => shared,
         };
-        herds.iter().map(of).max().unwrap_or_default()
+        herds.iter().map(of).fold(Listening::NO, Listening::and)
     }
 
     fn claim(&mut self, shepherd: &str, herds: &[String]) -> Result<Option<Claimed>> {
@@ -693,10 +711,10 @@ pub(crate) mod fake {
         }
 
         /// [`Served::inbox`] on a machine that shares only the herds `shares` says.
-        pub fn inbox_sharing(&self, device: &str, shares: fn(&str) -> Option<bool>) -> Inbox {
+        pub fn inbox_sharing(&self, device: &str, shares: fn(&str) -> Listening) -> Inbox {
             let route = (self.inbox(device).route)().unwrap().unwrap();
             let route = Route {
-                asks: Arc::new(move |herd: &str| shares(herd) == Some(true)),
+                asks: Arc::new(move |herd: &str| shares(herd).shared),
                 shares: Arc::new(shares),
                 ..route
             };
@@ -925,7 +943,10 @@ mod tests {
                 connect: Arc::new(connect),
                 dir: dir.join(if to_serve { "own" } else { "remote" }),
                 asks: Arc::new(move |herd: &str| to_serve || herd == "alpha"),
-                shares: Arc::new(move |herd: &str| Some(to_serve || herd == "alpha")),
+                shares: Arc::new(move |herd: &str| match to_serve || herd == "alpha" {
+                    true => Listening::STARTING,
+                    false => Listening::NO,
+                }),
                 followed: false,
                 left: None,
             }))
@@ -980,25 +1001,31 @@ mod tests {
             inbox.claim("shepherd", &herds).unwrap();
             let first = inbox.listening();
             let until = Instant::now() + Duration::from_secs(2);
-            while inbox.listening() == Listening::Starting && Instant::now() < until {
+            while inbox.listening().asking && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(5));
                 inbox.claim("shepherd", &herds).unwrap();
             }
             (first, inbox.listening())
         };
-        use Listening::{No, Starting, Yes};
+        const NO: Listening = Listening::NO;
+        const YES: Listening = Listening::YES;
+        const STARTING: Listening = Listening::STARTING;
+        const UNTOLD: Listening = Listening::UNTOLD;
 
-        let shared = served.inbox_sharing("desk", |herd| Some(herd == "alpha"));
-        assert_eq!(after_claims(&shared, &["alpha", "delta"]), (Starting, Yes));
-        assert_eq!(after_claims(&shared, &["delta"]), (No, No));
-        assert_eq!(after_claims(&shared, &[]), (No, No));
-        let untold = served.inbox_sharing("desk", |_| None);
-        assert_eq!(after_claims(&untold, &["alpha"]), (Starting, Starting));
+        let shared = served.inbox_sharing("desk", |herd| match herd {
+            "alpha" => STARTING,
+            _ => NO,
+        });
+        assert_eq!(after_claims(&shared, &["alpha", "delta"]), (STARTING, YES));
+        assert_eq!(after_claims(&shared, &["delta"]), (NO, NO));
+        assert_eq!(after_claims(&shared, &[]), (NO, NO));
+        let untold = served.inbox_sharing("desk", |_| UNTOLD);
+        assert_eq!(after_claims(&untold, &["alpha"]), (UNTOLD, UNTOLD));
         let down = Inbox::new(
             Arc::new(|| anyhow::bail!("down")),
             served.dir.path().join("claims"),
         );
-        assert_eq!(after_claims(&down, &["alpha"]), (Starting, Yes));
+        assert_eq!(after_claims(&down, &["alpha"]), (STARTING, YES));
     }
 
     #[test]

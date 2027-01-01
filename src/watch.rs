@@ -761,32 +761,34 @@ pub fn watch(
         let (listening, claimed) = claim_messages(req, &reader, ledger, &mut unclaimed, warn)?;
         let followed = beside.as_mut().and_then(|beside| beside.poll(warn));
         let followed_work = beside.as_ref().is_some_and(|beside| beside.has_work());
-        let listening = listening.max(beside.as_ref().map_or(Listening::No, |b| b.listening()));
+        let beside_it = beside.as_ref().map(|beside| beside.listening());
+        let listening = listening.and(beside_it.unwrap_or_default());
         let quiet = lines.is_empty() && claimed.is_none() && followed.is_none();
+        let flight = Flight {
+            mailboxes,
+            seen_live: &seen_live,
+            before: &before,
+        };
+        if let (Reader::Shepherd(scope), Some(unled)) = (&reader, unled.as_mut())
+            && unled.fired.holds_drains()
+        {
+            let members = members.iter().chain(&led_members);
+            let work = followed_work || flight.work(&ledger.entries()?, scope, members);
+            unled.fired.end_drains(scope, req.paused, work);
+        }
         // A lock question this poll wrote wakes the next, before any `drained` ends the watch.
         if !lock_asked.take() && quiet {
-            let flight = Flight {
-                mailboxes,
-                seen_live: &seen_live,
-                before: &before,
-            };
             let drained = match followed_work {
                 true => None,
                 false => drained(ledger, &flight, req, &reader, &members, &led_members)?,
             };
-            let reading = listening == Listening::Starting && clock.elapsed() < FIRST_READ;
+            let reading = listening.asking && clock.elapsed() < FIRST_READ;
             match drained {
-                // With herdr unreadable, nobody can tell whether the drain goes on.
-                None if agents_read => {
-                    if let Some(unled) = unled.as_mut() {
-                        unled.fired.end_drains_but(&[]);
-                    }
-                }
                 None => {}
                 Some(_) if reading => {}
                 // After the ledger's read, so a worker it shows gone has its failed unlock seen.
                 Some(_) if question_to_come(ledger, req, &reader)? => {}
-                Some(drained) => match unled.as_mut().filter(|_| listening != Listening::No) {
+                Some(drained) => match unled.as_mut().filter(|_| listening.shared) {
                     // The watch stays up past a drain it said, for the messages still to come.
                     Some(unled) => {
                         let new = unled.fired.new_drains(&drained);
@@ -908,10 +910,10 @@ fn claim_messages(
 ) -> Result<(Listening, Option<Claimed>)> {
     let (Reader::Shepherd(scope), Some(inbox), Some(paths)) = (reader, req.inbox, req.herd_files)
     else {
-        return Ok((Listening::No, None));
+        return Ok((Listening::NO, None));
     };
     if in_a_members_pane(ledger, req)? {
-        return Ok((Listening::No, None));
+        return Ok((Listening::NO, None));
     }
     let mut herds = paths.definitions.names().unwrap_or_default();
     herds.retain(|herd| scope.herd(herd) && kept_elsewhere(req, herd).is_none());
@@ -1092,9 +1094,31 @@ impl Flight<'_> {
         if busy(member.status) || self.before.get(&member.name).copied().is_some_and(busy) {
             return true;
         }
-        let Ok((entries, _)) = self.mailboxes.history(&member.name) else {
-            return true;
+        self.left_work(member).unwrap_or(true)
+    }
+
+    /// Whether work is seen in `scope`: an open worker, or one of `members`
+    /// at work. What can't be read, an unknown status included, is none.
+    fn work<'m>(
+        &self,
+        entries: &BTreeMap<String, AgentRecord>,
+        scope: &Scope,
+        members: impl Iterator<Item = &'m Member>,
+    ) -> bool {
+        let in_scope = |e: &AgentRecord| e.herd.as_deref().is_some_and(|herd| scope.herd(herd));
+        let worker = |e: &AgentRecord| !e.retired && holds_slot(e) && in_scope(e);
+        let attended = |m: &Member| entries.get(&m.name).is_some_and(|e| e.attended.is_some());
+        let works = |m: &Member| {
+            matches!(m.status, AgentStatus::Working | AgentStatus::Blocked)
+                || self.left_work(m).unwrap_or(false)
         };
+        entries.values().any(worker) || members.filter(|m| !m.gone && !attended(m)).any(works)
+    }
+
+    /// Whether `member`'s last stop since its start failed or left work in
+    /// flight, `None` when its mailbox can't be read.
+    fn left_work(&self, member: &Member) -> Option<bool> {
+        let (entries, _) = self.mailboxes.history(&member.name).ok()?;
         let mut pending = false;
         for entry in entries {
             match entry.body {
@@ -1103,7 +1127,7 @@ impl Flight<'_> {
                 _ => {}
             }
         }
-        pending
+        Some(pending)
     }
 }
 
@@ -2686,10 +2710,8 @@ impl Fired {
         open.iter().for_each(|key| self.end(key));
     }
 
-    /// An event for each pause of `drained` that no `all drained` was said of
-    /// yet; the drains of any other pause have ended.
-    fn new_drains(&mut self, drained: &Drained) -> Vec<Event> {
-        self.end_drains_but(&drained.pauses);
+    /// An event for each pause of `drained` that no `all drained` was said of yet.
+    fn new_drains(&self, drained: &Drained) -> Vec<Event> {
         let new = (drained.pauses.iter()).filter(|key| !self.keys.contains(*key));
         new.map(|key| Event {
             key: key.clone(),
@@ -2700,11 +2722,26 @@ impl Fired {
         .collect()
     }
 
-    fn end_drains_but(&mut self, pauses: &[String]) {
-        let ended: Vec<String> = (self.keys.iter())
-            .filter(|k| k.starts_with(DRAIN_KEY) && !pauses.contains(k))
-            .cloned()
-            .collect();
+    fn holds_drains(&self) -> bool {
+        self.keys.iter().any(|key| key.starts_with(DRAIN_KEY))
+    }
+
+    /// Ends the drain of each herd in `scope` that is no longer in the pause
+    /// it was said of, and of each one while there is `work`.
+    fn end_drains(&mut self, scope: &Scope, paused: &dyn Paused, work: bool) {
+        let over = |key: &&String| {
+            let herd = key
+                .strip_prefix(DRAIN_KEY)
+                .and_then(|k| k.split(' ').next());
+            herd.filter(|herd| scope.herd(herd)).is_some_and(|herd| {
+                work || match paused.read(herd) {
+                    pause::Reading::Unpaused => true,
+                    pause::Reading::Paused(pause) => **key != drain_key(herd, &pause),
+                    pause::Reading::Unreadable(_) => false,
+                }
+            })
+        };
+        let ended: Vec<String> = self.keys.iter().filter(over).cloned().collect();
         ended.iter().for_each(|key| self.end(key));
     }
 
@@ -12556,7 +12593,7 @@ mod tests {
     #[test]
     fn all_drained_waits_for_the_followed_herds_messages_to_be_read_then_is_said_once() {
         let world = Checked::drained();
-        let listening = std::rc::Rc::new(std::cell::Cell::new(Listening::Starting));
+        let listening = std::rc::Rc::new(std::cell::Cell::new(Listening::STARTING));
         let start = |_: &str| -> Result<Box<dyn Beside>> {
             Ok(Box::new(Followed {
                 lines: vec![],
@@ -12577,7 +12614,7 @@ mod tests {
             let mut clock = steps(|poll| {
                 polls.set(poll);
                 if poll == 2 {
-                    listening.set(Listening::Yes);
+                    listening.set(Listening::YES);
                 }
             });
             run(&world.herdr, &world.ledger, &dir, &req, &mut clock)
@@ -14673,7 +14710,7 @@ mod tests {
     /// Waits until the follow of each herd `inbox` reads has read it.
     fn heard(inbox: &Inbox) {
         let until = std::time::Instant::now() + Duration::from_secs(20);
-        while inbox.hears() == Listening::Starting {
+        while inbox.hears().asking {
             assert!(std::time::Instant::now() < until, "a herd is never read");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -14727,6 +14764,87 @@ mod tests {
         assert_eq!(said(), None);
     }
 
+    /// What a new watch of `herds`, each one when empty, prints once their messages were read.
+    fn said_over(world: &PausedAndServed, herds: &[&str]) -> Option<Vec<String>> {
+        let inbox = world.served.inbox("desk");
+        let herds: Vec<String> = herds.iter().map(|h| h.to_string()).collect();
+        let paused = world.paused();
+        let req = Request {
+            herds: &herds,
+            inbox: Some(&inbox),
+            herd_files: Some(&world.served.paths),
+            paused: &paused,
+            check_timeout: || Ok(Duration::from_secs(5)),
+            timeout: Some(Duration::from_secs(20)),
+            ..EVERY
+        };
+        let mut clock = steps(|_| heard(&inbox));
+        let (herdr, reports) = (&world.herdr, world.reports.path());
+        run(herdr, &world.ledger, reports, &req, &mut clock)
+    }
+
+    #[test]
+    fn a_narrower_watch_ends_the_drain_of_no_herd_it_doesnt_read() {
+        let mut world = PausedAndServed::new();
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+        assert_eq!(said_over(&world, &["delta"]), None, "delta has no lead");
+        assert_eq!(said_over(&world, &[]), None);
+
+        // Now delta has one, and both are drained.
+        let lead = lead("lead-delta", "w9:p2", "delta");
+        world.ledger.0.insert(lead.name.clone(), lead);
+        world.herdr = world.herdr.with_agent_in("lead-delta", AgentStatus::Idle);
+        let _broker = crate::broker::stand_in(&world.served.paths, "lead-delta");
+        let pause = |at: &str| {
+            let _ = fs::remove_file(world.served.paths.paused.join("delta"));
+            let herds = crate::pause::Herds::One("delta");
+            let at = humantime::parse_rfc3339(at).unwrap();
+            crate::pause::pause(&world.served.paths, &world.paused(), herds, None, at).unwrap();
+        };
+        pause("2026-11-01T08:10:00Z");
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+        assert_eq!(said_over(&world, &["alpha"]), None);
+        assert_eq!(said_over(&world, &[]), None);
+
+        // A narrow watch does see the end of its own herd's drain.
+        world.herdr.set_status("lead-delta", AgentStatus::Working);
+        assert_eq!(said_over(&world, &["delta"]), None);
+        world.herdr.set_status("lead-delta", AgentStatus::Idle);
+        assert_eq!(said_over(&world, &["alpha"]), None);
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+        pause("2026-11-01T08:20:00Z");
+        assert_eq!(said_over(&world, &["alpha"]), None);
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+    }
+
+    #[test]
+    fn a_status_that_cant_be_read_ends_no_drain() {
+        let world = PausedAndServed::new();
+        assert_eq!(said_over(&world, &[]).unwrap(), ["all drained"]);
+
+        world.herdr.set_status("lead-alpha", AgentStatus::Unknown);
+        assert_eq!(said_over(&world, &[]), None);
+        world.herdr.set_status("lead-alpha", AgentStatus::Idle);
+        assert_eq!(said_over(&world, &[]), None, "after an unknown status");
+
+        world.herdr.set_unreachable(true);
+        assert_eq!(said_over(&world, &[]), None);
+        world.herdr.set_unreachable(false);
+        assert_eq!(said_over(&world, &[]), None, "after an unreadable herdr");
+    }
+
+    #[test]
+    fn not_knowing_whether_a_herd_is_shared_holds_all_drained_up_but_never_drops_it() {
+        let world = PausedAndServed::new();
+        for _ in 0..3 {
+            let inbox = (world.served).inbox_sharing("desk", |_| Listening::UNTOLD);
+            let mut polls = 0;
+            let said = world.watched(&inbox, Duration::from_secs(20), |poll| polls = poll);
+            assert_eq!(said.unwrap(), ["all drained"]);
+            assert_eq!(polls, 5);
+        }
+    }
+
     #[test]
     fn a_timeout_before_the_messages_are_read_says_nothing() {
         let world = PausedAndServed::new();
@@ -14765,7 +14883,7 @@ mod tests {
     #[test]
     fn with_every_herd_private_each_watch_says_all_drained_at_once() {
         let world = PausedAndServed::new();
-        let inbox = world.served.inbox_sharing("desk", |_| Some(false));
+        let inbox = world.served.inbox_sharing("desk", |_| Listening::NO);
         for _ in 0..2 {
             let said = world.watched(&inbox, LONG, |_| panic!("slept"));
             assert_eq!(said.unwrap(), ["all drained"]);

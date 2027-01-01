@@ -2686,10 +2686,11 @@ impl Heard {
         *self.0.lock().unwrap()
     }
 
-    /// Keeps what was told before while an authority is asked anew.
+    /// Keeps that they were heard while an authority is asked anew.
     fn tell(&self, listening: shepherd_inbox::Listening) {
-        if listening != shepherd_inbox::Listening::Starting {
-            *self.0.lock().unwrap() = listening;
+        let mut heard = self.0.lock().unwrap();
+        if !(listening.asking && *heard == shepherd_inbox::Listening::YES) {
+            *heard = listening;
         }
     }
 }
@@ -2838,7 +2839,7 @@ fn watch_followed(
         }),
         dir: authority.place().message_claims.clone(),
         asks: std::sync::Arc::new(|_: &str| true),
-        shares: std::sync::Arc::new(|_: &str| Some(true)),
+        shares: std::sync::Arc::new(|_: &str| shepherd_inbox::Listening::STARTING),
         followed: true,
         left: None,
     };
@@ -2862,7 +2863,7 @@ fn watch_followed(
         true => Some(&mut claim),
         false => {
             if let Some(beside) = beside {
-                beside.heard.tell(shepherd_inbox::Listening::No);
+                beside.heard.tell(shepherd_inbox::Listening::NO);
             }
             None
         }
@@ -2950,11 +2951,13 @@ impl FollowedWatch {
         let open = Arc::new(AtomicBool::new(
             states.any(|state| joined::has_work(&state)),
         ));
-        let heard = Arc::new(Heard(Listening::Starting.into()));
-        let unreached = match ours.is_empty() {
-            true => Listening::No,
-            false => Listening::Yes,
+        // A shepherd with no followed herd never waits for the authority.
+        let heard = match ours.is_empty() {
+            false => Listening::STARTING,
+            true if place.ever_synced() => Listening::NO,
+            true => Listening::UNTOLD,
         };
+        let heard = Arc::new(Heard(heard.into()));
         let (send, news) = std::sync::mpsc::channel();
         let (again, dropped) = std::sync::mpsc::channel();
         let (shepherd, still_open) = (shepherd.to_string(), open.clone());
@@ -2979,9 +2982,7 @@ impl FollowedWatch {
                     }
                     Ok(FollowedEnd::TimedOut | FollowedEnd::Rescoped) => continue,
                     Err(e) => {
-                        if still_heard.get() == Listening::Starting {
-                            still_heard.tell(unreached);
-                        }
+                        still_heard.tell(still_heard.get().asked());
                         FollowedNews::Unread(format!("{e:#}"))
                     }
                 };
@@ -5401,7 +5402,10 @@ fn own_route(
                 None,
                 asks,
                 // `serve` leaves its pairing behind as it stops, and may be back.
-                std::sync::Arc::new(move |_: &str| Some(serve::has_served(&serves))),
+                std::sync::Arc::new(move |_: &str| match serve::has_served(&serves) {
+                    true => shepherd_inbox::Listening::STARTING,
+                    false => shepherd_inbox::Listening::NO,
+                }),
             )
         }
         Some(_) => {
@@ -8071,12 +8075,14 @@ mod tests {
         let shares = config("[shared]\nalpha = true\n");
         assert_ne!(shares.dir, private.dir);
         assert!((shares.asks)("alpha") && !(shares.asks)("beta"));
+        use crate::shepherd_inbox::Listening;
         let told = ["alpha", "beta"].map(|herd| (shares.shares)(herd));
-        assert_eq!(told, [Some(true), Some(false)]);
-        assert_eq!((private.shares)("alpha"), Some(false));
+        assert_eq!(told, [Listening::STARTING, Listening::NO]);
+        assert_eq!((private.shares)("alpha"), Listening::NO);
         let local = dir.path().join("authority/local.json");
         std::fs::write(&local, "{}").unwrap();
-        assert_eq!((private.shares)("alpha"), Some(true), "`serve` ran here");
+        let served = (private.shares)("alpha");
+        assert_eq!(served, Listening::STARTING, "`serve` ran here");
         std::fs::remove_file(local).unwrap();
         assert_eq!((shares.connect)().unwrap().device, "desk");
         assert!(shares.dir.ends_with("shared"));

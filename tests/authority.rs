@@ -4269,6 +4269,46 @@ fn a_drained_shepherds_watch_still_prints_a_followed_herds_phone_message() {
     assert!(out.contains(&message), "{out}{err}");
 }
 
+/// The only followed herd is another shepherd's, so ann has nothing to wait for.
+#[test]
+fn a_private_shepherds_watch_says_all_drained_at_once_whatever_the_joined_authority_does() {
+    let desktop = desktop_with_a_herd();
+    std::fs::write(desktop.state().join("ledger.json"), "{}").unwrap();
+    let (served, url) = serve(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "shepherd = \"ann\"\n");
+    let config = config_of(&laptop).replace("zeta = true\n", "");
+    std::fs::write(laptop.config().join("config.toml"), config).unwrap();
+    let lead = serde_json::json!({
+        "name": "lead-mine", "pane_id": "w1:p-lead-mine", "session_id": "s-lead-mine",
+        "repo": "/r", "worktree": null, "workspace": "w1", "prompt": null, "role": "lead",
+        "prompt_sent": true, "created": "2026-12-17T00:00:00Z", "herd": "mine",
+    });
+    let ledger = serde_json::json!({"lead-mine": lead});
+    std::fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+    herdr_with(&laptop, &[], &["shepherd", "shepherd-ann", "lead-mine"]);
+    for args in [["pause", "mine"].as_slice(), &["herds"]] {
+        let (out, err, code) = laptop.run_loopherd(args, "");
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+    }
+    // With no time to wait, a watch that waits for anything says nothing.
+    let at_once = |authority: &str| {
+        for _ in 0..3 {
+            let (out, err, code) = watch_as(&laptop, "shepherd-ann", &["--timeout", "0"]);
+            assert_eq!(
+                (out.as_str(), code),
+                ("all drained\n", Some(0)),
+                "{authority}: {err}"
+            );
+        }
+    };
+
+    at_once("up");
+    drop(served);
+    at_once("refusing");
+    let _hangs = std::net::TcpListener::bind(url.trim_start_matches("https://")).unwrap();
+    at_once("hanging");
+}
+
 #[test]
 fn two_shepherds_on_one_machine_never_both_read_a_herd_of_any_kind() {
     let desktop = desktop_with_a_herd();

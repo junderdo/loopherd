@@ -545,6 +545,11 @@ impl Place {
         Some(fs::read_to_string(&self.synced).ok()?.trim().to_string())
     }
 
+    /// Whether every herd was synced once, so what is saved says which are followed.
+    pub fn ever_synced(&self) -> bool {
+        self.load_synced().is_some()
+    }
+
     fn save_refused(&self, herd: &str, write_id: &str, refusal: &LogError) -> Result<()> {
         let detail = match refusal {
             LogError::QuotaExceeded { message, .. } => format!(": {message}"),
