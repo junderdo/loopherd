@@ -15,12 +15,10 @@ agents_recorded() {
   LEDGER_PATH="$1" awk '{ h = $1; sub(/^[^ ]+ /, ""); if ($0 == ENVIRON["LEDGER_PATH"]) r = h } END { print r }' "$agents_ledger"
 }
 
-# offer_agents runs where set -e is off, its failure being caught, so each step
-# that writes returns its own failure.
 agents_record() {
   local path=$1 sha=$2 tmp
-  mkdir -p "$(dirname "$agents_ledger")" || return 1
-  tmp=$(mktemp "$agents_ledger.XXXXXX") || return 1
+  mkdir -p "$(dirname "$agents_ledger")"
+  tmp=$(mktemp "$agents_ledger.XXXXXX")
   {
     { [[ ! -r "$agents_ledger" ]] ||
       LEDGER_PATH="$path" awk '{ line = $0; sub(/^[^ ]+ /, ""); if ($0 != ENVIRON["LEDGER_PATH"]) print line }' "$agents_ledger" >"$tmp"; } &&
@@ -32,8 +30,8 @@ agents_record() {
 # Copies by rename, so a symlink at $2 is replaced rather than written through.
 agents_copy() {
   local want=$1 target=$2 tmp
-  mkdir -p "$(dirname "$target")" || return 1
-  tmp=$(mktemp "$(dirname "$target")/.loopherd-agent.XXXXXX") || return 1
+  mkdir -p "$(dirname "$target")"
+  tmp=$(mktemp "$(dirname "$target")/.loopherd-agent.XXXXXX")
   { cp "$want" "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$target"; } || { rm -f "$tmp"; return 1; }
   agents_record "$target" "$(agents_sha "$want")"
 }
@@ -58,9 +56,11 @@ agents_declaring() {
 # loopherd's text, or unchanged since loopherd installed it. Sets
 # conflict_elsewhere when the clash is another file, so overwriting $2 can't
 # settle it, with conflict_short naming only the first of several, and conflict_ours when $2 is then still as loopherd installed it. Anything it can't read or hash counts as the human's.
+# Sets target_sha to $2's hash, empty when it is absent or can't be read or hashed.
 agents_check() {
-  local want=$1 target=$2 agent=$3 sha recorded others
-  conflict= conflict_elsewhere= conflict_ours= conflict_short=
+  local want=$1 target=$2 agent=$3 recorded others
+  conflict= conflict_elsewhere= conflict_ours= conflict_short= target_sha=
+  [[ ! -f "$target" || ! -r "$target" ]] || target_sha=$(agents_sha "$target") || target_sha=
   others=$(agents_declaring "$agent" "$target")
   if [[ -n "$others" ]]; then
     conflict="${others//$'\n'/, } already declares name: $agent" conflict_elsewhere=1
@@ -68,25 +68,23 @@ agents_check() {
     if [[ "$others" == *$'\n'* ]]; then
       conflict_short="${others%%$'\n'*} and $(($(wc -l <<<"$others") - 1)) more already declare name: $agent"
     fi
-    if [[ -f "$target" && -r "$target" && ! -L "$target" ]]; then
-      sha=$(agents_sha "$target")
-      [[ "$sha" != "$(agents_recorded "$target")" ]] || conflict_ours=1
+    if [[ -n "$target_sha" && ! -L "$target" ]]; then
+      [[ "$target_sha" != "$(agents_recorded "$target")" ]] || conflict_ours=1
     fi
     return
   fi
   [[ -e "$target" || -L "$target" ]] || return 0
-  if [[ ! -f "$target" || ! -r "$target" ]]; then
+  if [[ -z "$target_sha" ]]; then
     conflict="yours and unreadable"
     return
   fi
-  sha=$(agents_sha "$target")
-  [[ -n "$sha" && "$sha" != "$(agents_sha "$want")" ]] || return 0
+  [[ "$target_sha" != "$(agents_sha "$want")" ]] || return 0
   if [[ -L "$target" ]]; then
     conflict="a symlink you own"
     return
   fi
   recorded=$(agents_recorded "$target")
-  [[ -z "$recorded" || "$sha" != "$recorded" ]] || return 0
+  [[ -z "$recorded" || "$target_sha" != "$recorded" ]] || return 0
   if [[ -n "$recorded" ]]; then conflict="edited since loopherd installed it"; else conflict="yours, not loopherd's"; fi
 }
 
@@ -101,13 +99,13 @@ agents_place() {
   agents_check "$want" "$target" "$agent"
   if [[ -z "$conflict" ]]; then
     if [[ ! -e "$target" && ! -L "$target" ]]; then
-      agents_copy "$want" "$target" || return 1
+      agents_copy "$want" "$target"
       look_detail installed "=$target"
-    elif [[ "$(agents_sha "$target")" == "$(agents_sha "$want")" ]]; then
-      [[ -L "$target" ]] || agents_record "$target" "$(agents_sha "$want")" || return 1
+    elif [[ "$target_sha" == "$(agents_sha "$want")" ]]; then
+      [[ -L "$target" ]] || agents_record "$target" "$(agents_sha "$want")"
       look_detail "=$target" "already up to date"
     else
-      agents_copy "$want" "$target" || return 1
+      agents_copy "$want" "$target"
       look_detail updated "=$target"
     fi
     return
@@ -122,7 +120,7 @@ agents_place() {
     return
   fi
   local can_overwrite=
-  [[ -n "$conflict_elsewhere" || ! -f "$target" || ! -r "$target" ]] || can_overwrite=1
+  [[ -n "$conflict_elsewhere" || -z "$target_sha" ]] || can_overwrite=1
   local options="[k]eep it" keys=K answer about=("=$target" "$conflict.")
   [[ -z "$can_overwrite" ]] || options+=", [o]verwrite it after a backup" keys+=/o
   [[ -z "$can_alias" ]] || options+=", or add [l]oopherd-$name.md" keys+=/l
@@ -144,11 +142,11 @@ agents_place() {
         agents_kept=1
         return
       fi
-      agents_copy "$want" "$target" || return 1
+      agents_copy "$want" "$target"
       look_result done overwrote "=$target;" backup "=$backup"
       ;;
     alias)
-      want=$(agents_aliased "$name") || return 1
+      want=$(agents_aliased "$name")
       agents_place "$name" "$want" "$agents_dir/loopherd-$name.md" "loopherd-$name" ""
       ;;
     keep) look_result skipped kept "=$target"; agents_kept=1 ;;
@@ -165,49 +163,39 @@ agents_resolve_dir() {
 agents_pick() {
   local alias="$agents_dir/loopherd-$1.md"
   if [[ -e "$alias" && -n "$(agents_recorded "$alias")" ]]; then
-    pick_want=$(agents_aliased "$1") || return 1
+    pick_want=$(agents_aliased "$1")
     pick_target=$alias pick_agent="loopherd-$1" pick_can_alias=
   else
     pick_want="$agents_src/$1.md" pick_target="$agents_dir/$1.md" pick_agent=$1 pick_can_alias=1
   fi
 }
 
-# Stops at the first that fails: the rest would fail the same way.
-agents_place_all() {
-  local name
-  mkdir -p "$agents_dir" || return 1
-  agents_resolve_dir
-  agents_kept=
-  for name in "${agent_names[@]}"; do
-    agents_pick "$name" || return 1
-    agents_place "$name" "$pick_want" "$pick_target" "$pick_agent" "$pick_can_alias" || return 1
-  done
-}
-
 # Usage: offer_agents <ask|--with-agents|--no-extras|--update> <source dir> <agents dir> <ledger>
 # --update refreshes only the agent types still in the agents dir that the ledger says loopherd installed.
+# Its steps stop it by set -e, so never call it, or a function here that writes,
+# where its failure is tested (if, ||, &&): bash ignores set -e all through such a call.
 offer_agents() {
   local extras=$1 name answer
   agents_src=$2 agents_dir=$3 agents_ledger=$4
   [[ "$extras" != --no-extras ]] || return 0
   agents_resolve_dir
-  agents_tmp=$(mktemp -d) || return 1
+  agents_tmp=$(mktemp -d)
   trap 'rm -rf "$agents_tmp"' EXIT
   if [[ "$extras" == --update ]]; then
     for name in "${agent_names[@]}"; do
-      agents_pick "$name" || return 1
+      agents_pick "$name"
       [[ -z "$(agents_recorded "$pick_target")" || ! (-e "$pick_target" || -L "$pick_target") ]] ||
-        agents_place "$name" "$pick_want" "$pick_target" "$pick_agent" "$pick_can_alias" || return 1
+        agents_place "$name" "$pick_want" "$pick_target" "$pick_agent" "$pick_can_alias"
     done
     rm -rf "$agents_tmp"
     return 0
   fi
   local overlaps=() installed=1
   for name in "${agent_names[@]}"; do
-    agents_pick "$name" || return 1
+    agents_pick "$name"
     agents_check "$pick_want" "$pick_target" "$pick_agent"
     [[ -z "$conflict" ]] || overlaps+=("  $pick_target: $conflict")
-    [[ -z "$conflict" && -f "$pick_target" && "$(agents_sha "$pick_target")" == "$(agents_sha "$pick_want")" ]] || installed=
+    [[ -z "$conflict" && -f "$pick_target" && "$target_sha" == "$(agents_sha "$pick_want")" ]] || installed=
   done
   # Unasked, so the ledger is left alone: a copy the human made stays theirs.
   if [[ -n "$installed" && "$extras" == ask ]]; then
@@ -233,11 +221,13 @@ offer_agents() {
     look_ask "Install them? [y/N]" ""
     [[ "$answer" == [yY]* ]] || { look_result skipped skipped; record_extra agents no; rm -rf "$agents_tmp"; return 0; }
   fi
-  if ! agents_place_all; then
-    record_extra agents failed
-    [[ "$extras" != ask ]] || look_result failed failed
-    return 1
-  fi
+  mkdir -p "$agents_dir"
+  agents_resolve_dir
+  agents_kept=
+  for name in "${agent_names[@]}"; do
+    agents_pick "$name"
+    agents_place "$name" "$pick_want" "$pick_target" "$pick_agent" "$pick_can_alias"
+  done
   if [[ -n "$agents_kept" ]]; then
     record_extra agents partly
     [[ "$extras" != ask ]] || look_result done "installed, apart from the files you kept"

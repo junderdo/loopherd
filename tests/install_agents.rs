@@ -914,6 +914,109 @@ fn a_failed_agent_types_install_is_recorded_as_failed_and_fails_the_offers() {
     }
 }
 
+/// Runs the offers alone, without a terminal, with every extra but the agent types off.
+fn agents_offer(sandbox: &Sandbox, agents: &str) -> Output {
+    let mut cmd = Command::new("bash");
+    cmd.arg(sandbox.root.join("scripts/install-extras"))
+        .args(["offers", agents, "no", "no", "no", "no", "/bin/true"])
+        .stdin(Stdio::null());
+    sandbox.env(&mut cmd);
+    cmd.output().unwrap()
+}
+
+/// Makes hashing any text that holds `text` fail, as a read error would.
+fn fail_to_hash(sandbox: &Sandbox, text: &str) {
+    let (fake_bin, path) = sandbox.path.split_once(':').unwrap();
+    executable(
+        &Path::new(fake_bin).join("sha256sum"),
+        format!(
+            "#!/bin/sh\nPATH='{path}'\nin=$(cat; echo x)\n\
+             case \"$in\" in *'{text}'*) echo 'read error' >&2; exit 1 ;; esac\n\
+             if command -v sha256sum >/dev/null; then set -- sha256sum; else set -- shasum -a 256; fi\n\
+             printf %s \"${{in%x}}\" | \"$@\"\n"
+        ),
+    );
+}
+
+#[test]
+fn a_file_that_cant_be_hashed_is_kept_by_with_agents_and_update() {
+    for (agents, recorded) in [("yes", false), ("yes", true), ("update", true)] {
+        let sandbox = Sandbox::new();
+        if recorded {
+            sandbox.install(&["--with-agents"]);
+        }
+        sandbox.put("builder.md", "my builder\n");
+        fail_to_hash(&sandbox, "my builder");
+        sandbox.set_ours("scout", "---\nname: scout\n---\nnewer\n");
+
+        let out = agents_offer(&sandbox, agents);
+
+        assert!(out.status.success(), "{agents}: {out:?}");
+        assert_eq!(sandbox.read("builder.md"), "my builder\n", "{agents}");
+        let said = flat(stdout(&out));
+        assert!(said.contains("kept "), "{agents}: {said}");
+        assert!(said.contains("(yours and unreadable)"), "{agents}: {said}");
+        assert_eq!(sandbox.read("scout.md"), sandbox.ours("scout"), "{agents}");
+    }
+}
+
+#[test]
+fn on_a_terminal_a_file_that_cant_be_hashed_is_asked_about_and_not_offered_overwrite() {
+    let sandbox = Sandbox::new();
+    sandbox.put("builder.md", "my builder\n");
+    fail_to_hash(&sandbox, "my builder");
+
+    let Some(out) = sandbox.install_on_terminal(&[], "y\no\nn\n") else {
+        return;
+    };
+
+    assert!(out.contains("Keep yours? [K/l]"), "{out}");
+    assert_eq!(sandbox.read("builder.md"), "my builder\n");
+}
+
+#[test]
+fn a_file_that_cant_be_hashed_is_not_loopherds_when_another_declares_its_name() {
+    let sandbox = Sandbox::new();
+    sandbox.put("builder.md", "my builder\n");
+    sandbox.put("mine.md", "---\nname: builder\n---\nmine\n");
+    fail_to_hash(&sandbox, "my builder");
+
+    let said = stdout(&agents_offer(&sandbox, "yes"));
+
+    assert!(!said.contains("left loopherd's"), "{said}");
+    assert!(said.contains("kept "), "{said}");
+}
+
+#[test]
+fn an_agents_dir_that_cant_be_entered_fails_the_offer_and_the_next_offers_come() {
+    // Root enters any directory.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--with-agents"]);
+    let mode = |mode| {
+        fs::set_permissions(sandbox.agents_dir(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let update = agents_offer(&sandbox, "update");
+    let yes = agents_offer(&sandbox, "yes");
+    let asked = sandbox.output_on_terminal(&[], "n\n");
+    mode(0o755);
+
+    assert_eq!(update.status.code(), Some(1), "{update:?}");
+    assert_eq!(yes.status.code(), Some(1), "{yes:?}");
+    let Some(asked) = asked else { return };
+    assert!(!asked.status.success(), "{asked:?}");
+    let asked = stdout(&asked).replace('\r', "");
+    assert!(!asked.contains("Install them?"), "{asked}");
+    let (_, after) = asked
+        .split_once("failed to install loopherd's agent types")
+        .unwrap_or_else(|| panic!("{asked}"));
+    assert!(after.contains("Allow rules (optional)"), "{asked}");
+    assert!(after.contains("2 of 4"), "{asked}");
+}
+
 /// The lines between a question's title and the blank line before its prompt.
 fn explanation<'a>(out: &'a str, title: &str) -> Vec<&'a str> {
     let (_, rest) = out
