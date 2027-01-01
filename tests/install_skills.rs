@@ -5,12 +5,15 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/programs.rs"]
 mod programs;
 #[path = "common/terminal.rs"]
 mod terminal;
 
 use fakes::executable;
+use flat::flat;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -112,6 +115,7 @@ impl Sandbox {
             "install-skills.bash",
             "install-herdr-plugin.bash",
             "install-herdr-keys.bash",
+            "install-look.bash",
         ] {
             fs::copy(
                 format!("{REPO}/scripts/{file}"),
@@ -299,6 +303,7 @@ esac
             .env("PATH", path)
             .env("LOOPHERD_CONFIG_DIR", self.home.join(".config/loopherd"))
             .env("LOOPHERD_NO_SPLASH", "1")
+            .env("NO_COLOR", "1")
             .env("HERDR_SOCKET_PATH", self.home.join("no-herdr.sock"))
             .env_remove("CLAUDE_CONFIG_DIR");
         cmd
@@ -533,7 +538,7 @@ fn on_a_terminal_the_overlaps_come_before_the_question_and_yes_installs() {
         ))
         .unwrap_or_else(|| panic!("{out}"));
     let question = out
-        .find("Install the mattpocock-skills plugin")
+        .find("Install it? [Y/n]")
         .unwrap_or_else(|| panic!("{out}"));
     assert!(overlap < question, "{out}");
     assert_eq!(
@@ -550,10 +555,7 @@ fn on_a_terminal_the_question_defaults_to_yes() {
         return;
     };
 
-    assert!(
-        out.contains("Install the mattpocock-skills plugin"),
-        "{out}"
-    );
+    assert!(out.contains("Skills plugin (recommended)"), "{out}");
     assert!(out.contains("[Y/n]"), "{out}");
     assert_eq!(
         sandbox.claude_calls().last().unwrap(),
@@ -574,10 +576,7 @@ fn ctrl_d_at_the_question_installs_no_plugin() {
     };
 
     assert!(out.contains("[Y/n]"), "{out}");
-    assert!(
-        out.contains("skipped the mattpocock-skills plugin"),
-        "{out}"
-    );
+    assert!(out.contains("- skipped"), "{out}");
     assert!(
         !sandbox
             .claude_calls()
@@ -596,10 +595,7 @@ fn no_on_a_terminal_installs_no_plugin() {
         return;
     };
 
-    assert!(
-        out.contains("skipped the mattpocock-skills plugin"),
-        "{out}"
-    );
+    assert!(out.contains("- skipped"), "{out}");
     assert!(
         !sandbox
             .claude_calls()
@@ -677,10 +673,7 @@ fn naming_one_extra_installs_only_that_one_without_questions() {
     };
 
     assert!(!out.contains("agent types"), "{out}");
-    assert!(
-        !out.contains("Install the mattpocock-skills plugin"),
-        "{out}"
-    );
+    assert!(!out.contains("Skills plugin (recommended)"), "{out}");
     assert!(!sandbox.home.join(".claude/agents").exists());
     assert_eq!(
         sandbox.claude_calls().last().unwrap(),
@@ -875,15 +868,12 @@ fn with_settings_the_config_dir_is_named_in_what_it_prints() {
 
     let named = format!(" in {}", dir.display());
     assert!(
-        out.contains(&format!(
-            "mattpocock-skills@claude-plugins-official){named}? [Y/n]"
+        flat(&out).contains(&format!(
+            "Adds the mattpocock-skills plugin to Claude Code{named}."
         )),
         "{out}"
     );
-    assert!(
-        out.contains(&format!("installed the mattpocock-skills plugin{named}\n")),
-        "{out}"
-    );
+    assert!(out.contains(" installed\n"), "{out}");
 }
 
 #[test]
@@ -899,7 +889,7 @@ fn with_settings_an_installed_plugin_names_the_config_dir() {
     ]);
 
     assert!(
-        out.contains(&format!(
+        flat(&out).contains(&format!(
             "already installed in {}; left as is",
             dir.display()
         )),
@@ -1041,10 +1031,7 @@ fn on_a_terminal_a_claude_reading_its_stdin_neither_stops_nor_takes_the_answers(
         return;
     };
 
-    assert!(
-        out.contains("Install the mattpocock-skills plugin"),
-        "{out}"
-    );
+    assert!(out.contains("Skills plugin (recommended)"), "{out}");
     assert_eq!(
         sandbox.claude_calls().last().unwrap(),
         &format!("claude plugin install {PLUGIN}")
@@ -1073,10 +1060,7 @@ fn on_a_terminal_a_claude_opening_the_terminal_cannot_hang_the_offers() {
         return;
     };
 
-    assert!(
-        out.contains("Install the mattpocock-skills plugin"),
-        "{out}"
-    );
+    assert!(out.contains("Skills plugin (recommended)"), "{out}");
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
 
@@ -1097,10 +1081,7 @@ fn on_a_terminal_the_marketplace_add_and_plugin_install_get_no_terminal_for_stdi
         return;
     };
 
-    assert!(
-        out.contains("installed the mattpocock-skills plugin"),
-        "{out}"
-    );
+    assert!(out.contains(" installed\n"), "{out}");
     assert_eq!(
         stdin_records(&sandbox),
         [

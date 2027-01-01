@@ -5,12 +5,15 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/programs.rs"]
 mod programs;
 #[path = "common/terminal.rs"]
 mod terminal;
 
 use fakes::executable;
+use flat::flat;
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -96,6 +99,7 @@ impl Sandbox {
             "install-skills.bash",
             "install-herdr-plugin.bash",
             "install-herdr-keys.bash",
+            "install-look.bash",
         ] {
             fs::copy(
                 format!("{REPO}/scripts/{file}"),
@@ -288,6 +292,8 @@ exec "$@"
             .env("LOOPHERD_CONFIG_DIR", self.dir.path().join("config"))
             .env("PATH", path)
             .env("LOOPHERD_NO_SPLASH", "1")
+            .env("NO_COLOR", "1")
+            .env("LC_ALL", "C")
             .env_remove("CLAUDE_CONFIG_DIR");
         cmd
     }
@@ -316,7 +322,7 @@ exec "$@"
     fn install(&self, args: &[&str]) -> String {
         let out = self.run(args);
         assert!(out.status.success(), "{out:?}");
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        flat(&out.stdout)
     }
 
     /// Runs the installer on a pty under `path`, typing `answers`, and returns
@@ -330,8 +336,7 @@ exec "$@"
         self.shell_on_terminal(path, &shell, answers)
     }
 
-    /// Runs `shell` on a pty under `path`, typing `answers` then a no to the
-    /// allow rules, the last offer, and returns what it printed; None where
+    /// Runs `shell` on a pty under `path`, typing `answers` then an Enter, and returns what it printed; None where
     /// util-linux `script` isn't available.
     fn shell_on_terminal(&self, path: &str, shell: &str, answers: &str) -> Option<String> {
         let util_linux = Command::new("script")
@@ -354,13 +359,13 @@ exec "$@"
         }
         let out = terminal::output_typing(&mut cmd, &format!("{answers}\n"));
         assert!(out.status.success(), "{out:?}");
-        Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
+        Some(flat(&out.stdout))
     }
 
-    /// On a terminal, declines the agent types, then types `answer` to the
-    /// plugin question.
+    /// On a terminal, declines the agent types and the allow rules, then types
+    /// `answer` to the plugin question.
     fn on_terminal(&self, answer: &str) -> Option<String> {
-        self.on_terminal_with_path(&self.path(), &[], &format!("n\n{answer}\n"))
+        self.on_terminal_with_path(&self.path(), &[], &format!("n\nn\n{answer}\n"))
     }
 }
 
@@ -373,7 +378,11 @@ fn yes_on_a_terminal_installs_the_plugin_and_prints_herdrs_result() {
     };
 
     assert!(
-        out.contains("Install loopherd's herdr plugin (junderdo/loopherd/herdr-plugin)? [Y/n]"),
+        out.contains(
+            "herdr plugin (recommended) Opens the herd view in herdr and tells loopherd when a \
+             pane changes or herdr restarts. Your herdr config stays as it is. Installs it from \
+             junderdo/loopherd/herdr-plugin on GitHub. Install it? [Y/n]"
+        ),
         "{out}"
     );
     assert_eq!(sandbox.changes(), [INSTALL]);
@@ -388,11 +397,11 @@ fn the_plugin_question_comes_after_the_agent_types_and_skills() {
         return;
     };
 
-    let agents = out.find("agent types").unwrap();
+    let agents = out.find("Agent types (optional)").unwrap();
     let skills = out
         .find("mattpocock-skills plugin is already installed")
         .unwrap();
-    let plugin = out.find("herdr plugin (").unwrap();
+    let plugin = out.find(PLUGIN_QUESTION).unwrap();
     assert!(agents < skills && skills < plugin, "{out}");
 }
 
@@ -411,13 +420,14 @@ fn enter_on_a_terminal_installs_the_plugin() {
 fn ctrl_d_on_a_terminal_installs_nothing() {
     let sandbox = Sandbox::new();
 
-    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\n\x04") else {
+    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\nn\n\x04") else {
         return;
     };
 
     assert!(out.contains("[Y/n]"), "{out}");
     assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
-    assert!(out.contains("skipped loopherd's herdr plugin"), "{out}");
+    let (_, answered) = out.split_once(PLUGIN_QUESTION).unwrap();
+    assert!(answered.contains("- skipped"), "{out}");
 }
 
 #[test]
@@ -429,7 +439,8 @@ fn no_on_a_terminal_installs_nothing() {
     };
 
     assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
-    assert!(out.contains("skipped loopherd's herdr plugin"), "{out}");
+    let (_, answered) = out.split_once(PLUGIN_QUESTION).unwrap();
+    assert!(answered.contains("- skipped"), "{out}");
 }
 
 #[test]
@@ -442,9 +453,7 @@ fn an_older_plugin_is_offered_an_update() {
     };
 
     assert!(
-        out.contains(
-            "Update loopherd's herdr plugin (installed 0.2.9, this checkout 0.3.0)? [Y/n]"
-        ),
+        out.contains("Updates it: you have 0.2.9, this checkout has 0.3.0. Update it? [Y/n]"),
         "{out}"
     );
     assert_eq!(sandbox.changes(), [UPDATE]);
@@ -459,7 +468,7 @@ fn a_plugin_at_this_checkouts_version_is_left_without_asking() {
         return;
     };
 
-    assert!(!out.contains("herdr plugin ("), "{out}");
+    assert!(!out.contains(PLUGIN_QUESTION), "{out}");
     assert!(
         out.contains("loopherd's herdr plugin 0.3.0 is already installed; left as is"),
         "{out}"
@@ -596,13 +605,13 @@ fn without_herdr_on_path_nothing_is_asked() {
     fs::remove_file(sandbox.fake_bin.join("herdr")).unwrap();
     let path = format!("{}:{bare}", sandbox.fake_bin.display());
 
-    let Some(out) = sandbox.on_terminal_with_path(&path, &[], "n\ny\n") else {
+    let Some(out) = sandbox.on_terminal_with_path(&path, &[], "n\nn\ny\n") else {
         return;
     };
 
-    assert!(!out.contains("herdr plugin ("), "{out}");
+    assert!(!out.contains(PLUGIN_QUESTION), "{out}");
     assert!(
-        out.contains("skipped loopherd's herdr plugin: no herdr on PATH"),
+        out.contains("herdr ---- - skipped: no herdr on PATH Next:"),
         "{out}"
     );
 }
@@ -833,13 +842,14 @@ fn a_linked_plugin_without_a_version_is_still_left_as_is() {
     assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
 }
 
-const KEYS_QUESTION: &str = "Add herdr key bindings for loopherd's plugin (prefix+m: herd view, prefix+shift+m: view beside shepherd)? [y/N]";
+const PLUGIN_QUESTION: &str = "herdr plugin (recommended)";
+const KEYS_QUESTION: &str = "Key bindings (optional) prefix+m opens the herd view, prefix+shift+m the view beside the shepherd. Off by default: it adds them to herdr's config.toml, apart from any key or action already bound. Add them? [y/N]";
 
 #[test]
 fn yes_to_the_keys_after_installing_the_plugin_binds_them() {
     let sandbox = Sandbox::new();
 
-    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\ny\ny\n") else {
+    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\nn\ny\ny\n") else {
         return;
     };
 
@@ -854,7 +864,7 @@ fn the_keys_are_offered_when_the_plugin_is_already_installed() {
     let sandbox = Sandbox::new();
     sandbox.installed("0.3.0", "github");
 
-    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\ny\n") else {
+    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\nn\ny\n") else {
         return;
     };
 
@@ -867,11 +877,12 @@ fn no_to_the_keys_binds_nothing() {
     let sandbox = Sandbox::new();
     sandbox.installed("0.3.0", "github");
 
-    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\n\n") else {
+    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\nn\n\n") else {
         return;
     };
 
-    assert!(out.contains("skipped herdr key bindings"), "{out}");
+    let (_, answered) = out.split_once(KEYS_QUESTION).unwrap();
+    assert!(answered.contains("- skipped"), "{out}");
     assert!(sandbox.key_installs().is_empty());
 }
 
@@ -879,7 +890,7 @@ fn no_to_the_keys_binds_nothing() {
 fn without_the_plugin_the_keys_are_not_asked() {
     let sandbox = Sandbox::new();
 
-    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\nn\ny\n") else {
+    let Some(out) = sandbox.on_terminal_with_path(&sandbox.path(), &[], "n\nn\nn\ny\n") else {
         return;
     };
 
@@ -912,14 +923,13 @@ fn without_herdr_on_path_the_keys_are_not_asked() {
     fs::remove_file(sandbox.fake_bin.join("herdr")).unwrap();
     let path = format!("{}:{bare}", sandbox.fake_bin.display());
 
-    let Some(out) = sandbox.on_terminal_with_path(&path, &[], "n\ny\n") else {
+    let Some(out) = sandbox.on_terminal_with_path(&path, &[], "n\nn\ny\n") else {
         return;
     };
 
-    assert!(
-        out.contains("skipped herdr key bindings: no herdr on PATH"),
-        "{out}"
-    );
+    // Said once, for the plugin and the keys.
+    assert_eq!(out.matches("no herdr on PATH").count(), 1, "{out}");
+    assert!(!out.contains(KEYS_QUESTION), "{out}");
     assert!(sandbox.key_installs().is_empty());
 }
 
@@ -1122,7 +1132,7 @@ fn on_a_terminal_herdrs_plugin_list_never_reads_the_terminal() {
 #[test]
 fn on_a_terminal_the_install_runs_without_a_timeout_so_ctrl_c_reaches_it() {
     for (args, answers, run) in [
-        (&[][..], "n\ny\n", INSTALL.to_string()),
+        (&[][..], "n\nn\ny\n", INSTALL.to_string()),
         (&["--with-herdr-plugin"][..], "", format!("{INSTALL} --yes")),
     ] {
         let sandbox = Sandbox::new();
@@ -1241,7 +1251,7 @@ fn a_herdr_without_plugin_update_is_not_offered_one() {
         return;
     };
 
-    assert!(!out.contains("Update loopherd's herdr plugin"), "{out}");
+    assert!(!out.contains("Update it?"), "{out}");
     assert!(
         out.contains(
             "loopherd's herdr plugin 0.2.9 is older than this checkout's 0.3.0, and herdr 0.9.3 has no plugin update (0.9.4 or later); reinstall it by hand: herdr plugin install junderdo/loopherd/herdr-plugin"
@@ -1287,7 +1297,7 @@ fn an_update_that_leaves_the_version_is_said() {
 
     assert!(
         out.contains(
-            "loopherd's herdr plugin is still 0.2.9 after the update, not this checkout's 0.3.0: herdr updates from the ref it installed, or GitHub main doesn't have 0.3.0 yet (a branch, or an unpushed main), which no reinstall fixes until it's on main. For a pinned ref, reinstall it by hand: herdr plugin install junderdo/loopherd/herdr-plugin\n"
+            "loopherd's herdr plugin is still 0.2.9 after the update, not this checkout's 0.3.0: herdr updates from the ref it installed, or GitHub main doesn't have 0.3.0 yet (a branch, or an unpushed main), which no reinstall fixes until it's on main. For a pinned ref, reinstall it by hand: herdr plugin install junderdo/loopherd/herdr-plugin"
         ),
         "{out}"
     );
@@ -1337,9 +1347,16 @@ fn on_a_terminal_a_too_old_herdr_is_warned_about_before_the_offers_and_neither_i
         return;
     };
 
-    assert!(out.contains(HERDR_TOO_OLD), "{out}");
-    assert!(!out.contains("herdr plugin ("), "{out}");
-    assert!(!out.contains("Add herdr key bindings"), "{out}");
+    assert!(
+        out.contains(
+            "- skipped: herdr 0.8.2 is older than 0.9.5, the oldest loopherd supports Upgrade \
+             herdr and restart its server; then run scripts/install --with-herdr-plugin \
+             --with-herdr-keys"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains(PLUGIN_QUESTION), "{out}");
+    assert!(!out.contains("Key bindings ("), "{out}");
     assert!(sandbox.changes().is_empty(), "{:?}", sandbox.changes());
     assert!(sandbox.key_installs().is_empty(), "{out}");
 }

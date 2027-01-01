@@ -18,9 +18,9 @@ plugin.
 
 Every install path puts `loopherd` in place, adds loopherd's Claude hooks
 and skill, runs `loopherd setup`, prints a [summary](#the-summary) of what
-it chose, and finishes with `loopherd doctor`, whose failures (say, herdr
-not started yet) are printed but don't fail the install. On Linux and macOS
-the binary is `~/.local/bin/loopherd`; put `~/.local/bin` on `PATH`. The
+it chose, runs `loopherd doctor`, whose failures (say, herdr not started
+yet) are printed but don't fail the install, and ends on the next step,
+`Next: loopherd start`. On Linux and macOS the binary is `~/.local/bin/loopherd`; put `~/.local/bin` on `PATH`. The
 Windows installer has [its own folder](#windows) and sets `Path` itself.
 
 ## From a release
@@ -44,16 +44,29 @@ curl -fsSL https://junderdo.dev/loopherd/install.sh | LOOPHERD_VERSION=v0.2.1 sh
 The junderdo.dev script fetches and runs the release's own installer, served
 as `https://github.com/junderdo/loopherd/releases/latest/download/install.sh`.
 
-The installer takes no options. It plays the splash and asks on the
-terminal about each extra as it installs: loopherd's
-[agent types](#agent-types), the `mattpocock-skills` plugin, the herdr
-plugin and its key bindings, and [allow rules](#allow-rules) for the
-shepherd's loopherd commands. The `mattpocock-skills` plugin and the herdr
-plugin default to yes, so pressing Enter at every question gives what the
-herd templates use; the agent types, key bindings and allow rules default
-to no, since they change your own `~/.claude` and herdr keys. With no terminal it
-installs loopherd and its hooks and skips
-the extras. Two environment variables reach it: `LOOPHERD_VERSION` pins a
+The installer takes no options. It plays the splash, then asks on the
+terminal in four titled sections:
+
+1. **Claude Code:** loopherd's [agent types](#agent-types), the
+   `mattpocock-skills` plugin, and [allow rules](#allow-rules) for the
+   shepherd's loopherd commands.
+2. **herdr:** the [herdr plugin](#herdr-plugin) and its key bindings.
+3. **Handoffs:** the two handoff limits [`loopherd setup`](#loopherd-setup)
+   asks.
+4. **After a restart:** whether loopherd also [resumes
+   members](#startup-revive).
+
+Each question says what it does and what it changes on your machine, and its
+answer is followed by a line with the result. The `mattpocock-skills` plugin
+and the herdr plugin are marked `(recommended)` and default to yes, so
+pressing Enter at every question gives what the herd templates use. The agent
+types, key bindings, allow rules and resuming members are `(optional)` and
+default to no. The handoff limits show their default. A section with nothing
+to ask says why. In a locale that isn't UTF-8, or with `TERM=dumb`, the
+headings and marks are plain ASCII; `NO_COLOR` turns colour off.
+
+With no terminal it installs loopherd and its hooks, skips the extras and
+says how to add each. Two environment variables reach it: `LOOPHERD_VERSION` pins a
 release, as above, and `LOOPHERD_NO_SPLASH=1` skips the splash:
 
 ```bash
@@ -101,7 +114,7 @@ beside that folder points at the current release, and the installer puts
 `bin` on your user `Path`. It removes every other release's folder, newer
 ones included, except one whose `loopherd.exe` is still running. Then it
 does what `install.sh` does, running the extras' offers through Git Bash;
-without Git Bash it skips them.
+without Git Bash it skips them, and the first two sections say so.
 
 After a first install, open a new terminal and restart herdr's server from
 it. A terminal or server already running keeps its old `Path`, so herdr's
@@ -162,8 +175,9 @@ scripts/install
 
 On a terminal it also offers loopherd's [agent types](#agent-types)
 (`builder`, `reviewer`, `researcher`, `scout`), the `mattpocock-skills`
-plugin, loopherd's [herdr plugin](#herdr-plugin) and its key bindings, and
-the allow rules, with the same defaults as the release installer.
+plugin, the allow rules, and loopherd's [herdr plugin](#herdr-plugin) and its
+key bindings, in the same sections and with the same defaults as the release
+installer.
 Unlike the release installer, `scripts/install` takes flags for working
 on loopherd: `--with-agents`, `--with-skills`, `--with-herdr-plugin`,
 `--with-herdr-keys` and `--with-allows` install one
@@ -177,32 +191,43 @@ without asking (naming an extra skips the other offers and setup), and
 ## The summary
 
 Before doctor, each installer (`install.sh`, `install.ps1`,
-`scripts/install`) prints one line per choice with the command that
-changes it, then the next step. An extra is `yes` (installed now or
+`scripts/install`) prints one row per choice: what it is, its state, and the
+command that changes it. An extra is `yes` (installed now or
 before), `no` (declined, or not named beside another `--with-*` flag),
 `skipped` (no terminal, or a tool it needs is missing; the offer said why
 above), `partly` (agent types where you kept a file of yours), `failed` or
 `not offered` (an update, or `install.ps1` without Git Bash). Key bindings
 you added on an earlier run and declined this time read `no`. If
-`config.toml` doesn't load, the limits lines say so. At any question, Enter
+`config.toml` doesn't load, the limits rows say so. At any question, Enter
 takes the default and Ctrl-D is a no. A release pinned with `LOOPHERD_VERSION`
-from before the summary prints none. A release install, piped:
+from before the summary prints none. Doctor's output follows the summary, and
+the next step is the last line, also when doctor finds problems. A release
+install, piped:
 
 ```text
-install: summary
-  binary: /home/you/.local/bin/loopherd; to update: loopherd update
-  hooks: yes, in /home/you/.claude/settings.json; to remove: loopherd install-hook --remove
-  agent types: skipped; to add: run the installer again on a terminal
-  mattpocock-skills plugin: skipped; to add: claude plugin install mattpocock-skills@claude-plugins-official
-  herdr plugin: skipped; to add: herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.3.0
-  herdr key bindings: skipped; to add: loopherd install-herdr-keys
-  allow rules: skipped; to add: loopherd install-allows
-  handoff limits: limit default, shepherd default, window from each model; to change: loopherd setup --context
-  startup revive: off; to change: loopherd setup --revive-on-startup
-install: next: loopherd start
+---- Summary ----
+
+  binary                    installed               update: loopherd update
+    /home/you/.local/bin/loopherd
+  hooks                     yes                     remove: loopherd install-hook --remove
+    in /home/you/.claude/settings.json
+  agent types               skipped                 add: run the installer again
+    it asks on a terminal
+  mattpocock-skills plugin  skipped                 add: claude plugin install mattpocock-skills@claude-plugins-official
+  herdr plugin              skipped                 add: herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.3.0
+  herdr key bindings        skipped                 add: loopherd install-herdr-keys
+  allow rules               skipped                 add: loopherd install-allows
+  handoff limits            limit default           change: loopherd setup --context
+                            shepherd default
+                            window from each model
+  startup revive            off                     change: loopherd setup --revive-on-startup
+
+doctor: 19 ok, 0 warnings, 0 failures
+
+Next: loopherd start
 ```
 
-From a checkout, the agent types, skills plugin and herdr plugin lines name
+From a checkout, the agent types, skills plugin and herdr plugin rows name
 `scripts/install --with-agents`, `--with-skills` and `--with-herdr-plugin`
 instead.
 
@@ -213,7 +238,7 @@ shepherd runs. The allow-rules offer adds `Bash(loopherd <cmd>)` and
 `Bash(loopherd <cmd> *)` to `permissions.allow` in Claude's user settings
 for the commands a lead runs (`feed`, `add`, `tell`, `report`, `status`,
 `retire`, `restart`, …) plus `watch`, `broker-restart`, `lead`,
-`spawn` and `shepherd reply`; the question lists them all. `loopherd install-allows` (or
+`spawn` and `shepherd reply`; the offer lists them all above its question. `loopherd install-allows` (or
 `scripts/install --with-allows`) adds them without asking, after backing
 the settings file up, and writes no deny rules. Your project's own
 commands are yours to allow.
@@ -288,7 +313,8 @@ and there they'd override your own definitions of the same name.
 `loopherd setup` asks for `config.toml`'s machine-wide settings while
 they're unset: what a lead may do by default, the handoff limits, then
 whether herdr's startup hook also resumes members (alive leads' brokers
-start either way). The installers' run asks no lead defaults, so they stay
+start either way). Each question explains itself under the headings the
+installers use, without their numbers. The installers' run asks no lead defaults, so they stay
 unset and every switch is off: `loopherd init` asks each unset one right
 after a yes to giving the herd a lead, and doctor warns about them only
 once a herd file has a `[lead]`. `loopherd setup` run by hand, or
@@ -393,7 +419,7 @@ Agent types an installer copied are yours to remove: the files listed in
 ## herdr plugin
 
 Optional, once loopherd is installed; it needs the herdr loopherd does,
-0.9.5 or later. The installer asks "Install loopherd's herdr plugin?" when
+0.9.5 or later. The installer offers it in its herdr section when
 herdr is on `PATH` and the plugin is missing or older than the one it
 ships, and from source `scripts/install --with-herdr-plugin` installs or
 updates it without asking. When an update leaves the version where it was,

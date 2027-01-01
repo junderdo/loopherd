@@ -3,10 +3,10 @@
 #
 # Takes no options. Installs a released loopherd as ~/.local/bin/loopherd, its
 # Claude hooks and skill, then, like scripts/install, offers the agent types,
-# the mattpocock-skills plugin, the herdr plugin and its key bindings, and
-# allow rules for the shepherd's loopherd commands, asking
-# on /dev/tty, runs `loopherd setup`, prints a summary of what it chose and,
-# last, runs `loopherd doctor`.
+# the mattpocock-skills plugin, allow rules for the shepherd's loopherd
+# commands, and the herdr plugin and its key bindings, asking on /dev/tty,
+# runs `loopherd setup`, prints a summary of what it chose, runs `loopherd
+# doctor` and, last, names the next step.
 # LOOPHERD_NO_SPLASH=1 skips the splash. LOOPHERD_UPDATE=1, set by `loopherd
 # update`, also asks none of the offers, saying so: it refreshes only the agent
 # types and allow rules loopherd installed and names the skills plugin's update, as
@@ -23,9 +23,17 @@ release_tag=
 
 supported="x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin"
 
-say() { printf 'install: %s\n' "$*"; }
+# Breaks at spaces to fit 80 columns; a longer word, such as a path, stays whole.
+say() {
+  printf 'install: %s\n' "$*" | awk '{
+    line = $1
+    for (i = 2; i <= NF; i++)
+      if (length(line) + 1 + length($i) > 80) { print line; line = "  " $i } else line = line " " $i
+    print line
+  }'
+}
 die() {
-  printf 'install: %s\n' "$*" >&2
+  say "$*" >&2
   exit 1
 }
 
@@ -51,7 +59,8 @@ target() {
 run_setup() {
   set -- --skip-lead-defaults
   "$bin_dir/loopherd" setup "$@" --help </dev/null >/dev/null 2>&1 || [ $? -ne 2 ] || set --
-  "$bin_dir/loopherd" setup "$@" </dev/null
+  # A release from before the sections ignores the variable.
+  LOOPHERD_INSTALL_SECTIONS=$sections "$bin_dir/loopherd" setup "$@" </dev/null
 }
 
 # A pinned release from before install-summary refuses it as a usage error,
@@ -140,7 +149,9 @@ warn_missing() {
 }
 
 # Usage: run_extras splash|offers. Reads answers from the terminal: under
-# `curl | sh` stdin is this script.
+# `curl | sh` stdin is this script. Sets sections, for setup, to what the offers
+# printed on a terminal: asked, or the tool they lacked.
+sections=
 run_extras() {
   updating=
   [ "${LOOPHERD_UPDATE:-}" != 1 ] || updating=1
@@ -154,6 +165,7 @@ run_extras() {
   fi
   if ! command -v bash >/dev/null; then
     [ "$1" = splash ] || say "skipped the extras: they need bash"
+    [ -n "$updating" ] || sections=bash
     return 0
   fi
   tty=/dev/null
@@ -165,6 +177,7 @@ run_extras() {
     bash "$extras" offers update update no no update "$bin_dir/loopherd" <"$tty" ||
       say "an extra failed to update (said above); the rest of the install is unaffected"
   else
+    [ "$tty" = /dev/null ] || sections=asked
     LOOPHERD_EXTRAS_NO_TERMINAL="run this installer again in a terminal to be asked" \
       LOOPHERD_EXTRAS_RELEASE=$tag LOOPHERD_EXTRAS_SUMMARY="$work/extras-summary" bash "$extras" offers ask ask ask ask ask "$bin_dir/loopherd" <"$tty" ||
       say "an extra failed to install (said above); the rest of the install is unaffected"
@@ -230,9 +243,10 @@ main() {
   warn_missing
   # An update offers no extras, so the summary says none were offered.
   print_summary || say "couldn't print the summary"
-  say "next: loopherd start"
+  echo
   # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
   "$bin_dir/loopherd" doctor </dev/null || true
+  printf '\nNext: loopherd start\n'
 }
 
 main "$@"

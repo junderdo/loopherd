@@ -97,31 +97,34 @@ agents_place() {
   if [[ -z "$conflict" ]]; then
     if [[ ! -e "$target" && ! -L "$target" ]]; then
       agents_copy "$want" "$target"
-      echo "installed $target"
+      look_detail installed "=$target"
     elif [[ "$(agents_sha "$target")" == "$(agents_sha "$want")" ]]; then
       [[ -L "$target" ]] || agents_record "$target" "$(agents_sha "$want")"
-      echo "$target already up to date"
+      look_detail "=$target" "already up to date"
     else
       agents_copy "$want" "$target"
-      echo "updated $target"
+      look_detail updated "=$target"
     fi
     return
   fi
   if [[ -n "$conflict_ours" ]]; then
-    echo "left loopherd's $target as is: $conflict"
+    look_detail "left loopherd's" "=$target" "as is: $conflict"
     return
   fi
   if [[ ! -t 0 ]]; then
-    echo "kept $target ($conflict); rerun the installer on a terminal to choose"
+    look_detail kept "=$target" "($conflict); rerun the installer on a terminal to choose"
     agents_kept=1
     return
   fi
   local can_overwrite=
   [[ -n "$conflict_elsewhere" || ! -f "$target" || ! -r "$target" ]] || can_overwrite=1
-  local options="[k]eep yours" keys=K
+  local options="[k]eep yours" keys=K answer
   [[ -z "$can_overwrite" ]] || options+=", [o]verwrite after a backup" keys+=/o
   [[ -z "$can_alias" ]] || options+=", or install loopherd's as loopherd-$name.md [l]" keys+=/l
-  read -r -p "$target: $conflict. $options? [$keys] " choice || choice=
+  # Keeping, the default, is a no.
+  look_question "Replace your $agent" optional "=$target" "$conflict." "$options."
+  look_ask "Keep yours? [$keys]" ""
+  choice=$answer
   local action=keep
   case "$choice" in
     o | O) [[ -z "$can_overwrite" ]] || action=overwrite ;;
@@ -131,15 +134,15 @@ agents_place() {
     overwrite)
       backup="$target.$(date -u +%Y%m%dT%H%M%SZ).bak"
       if ! cp -P "$target" "$backup"; then
-        echo "kept $target: could not back it up to $backup"
+        look_result failed kept "=$target:" "could not back it up to" "=$backup"
         agents_kept=1
         return
       fi
       agents_copy "$want" "$target"
-      echo "overwrote $target; backup $backup"
+      look_result done overwrote "=$target;" backup "=$backup"
       ;;
     alias) agents_place "$name" "$(agents_aliased "$name")" "$agents_dir/loopherd-$name.md" "loopherd-$name" "" ;;
-    keep) echo "kept $target"; agents_kept=1 ;;
+    keep) look_result skipped kept "=$target"; agents_kept=1 ;;
   esac
 }
 
@@ -185,23 +188,27 @@ offer_agents() {
   done
   # Unasked, so the ledger is left alone: a copy the human made stays theirs.
   if [[ -n "$installed" && "$extras" == ask ]]; then
-    echo "loopherd's agent types are already installed in $agents_dir; left as is"
+    look_say done "loopherd's agent types are already installed in" "=$agents_dir;" "left as is"
     record_extra agents yes
     rm -rf "$agents_tmp"
     return 0
   fi
   if [[ "$extras" == ask && ! -t 0 ]]; then
-    echo "skipped loopherd's agent types (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-agents to install them}"
+    look_say skipped "skipped loopherd's agent types (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-agents to install them}"
     rm -rf "$agents_tmp"
     return 0
   fi
+  [[ "$extras" != ask ]] || look_question "Agent types" optional \
+    "Adds Claude subagents a herd can use: ${agent_names[*]}." \
+    "Off by default: it adds files to your own Claude config, in" "=$agents_dir."
   if ((${#overlaps[@]})); then
-    echo "loopherd's agent types overlap these files in $agents_dir:"
-    printf '%s\n' "${overlaps[@]}"
+    [[ -z "$look_sections" ]] || echo
+    look_note "loopherd's agent types overlap these files in" "=$agents_dir:"
+    for name in "${overlaps[@]}"; do look_note "=$name"; done
   fi
   if [[ "$extras" == ask ]]; then
-    read -r -p "Install loopherd's agent types (${agent_names[*]}) into $agents_dir? [y/N] " answer || answer=
-    [[ "$answer" == [yY]* ]] || { echo "skipped loopherd's agent types"; record_extra agents no; rm -rf "$agents_tmp"; return 0; }
+    look_ask "Install them? [y/N]" ""
+    [[ "$answer" == [yY]* ]] || { look_result skipped skipped; record_extra agents no; rm -rf "$agents_tmp"; return 0; }
   fi
   mkdir -p "$agents_dir"
   agents_resolve_dir
@@ -210,6 +217,12 @@ offer_agents() {
     agents_pick "$name"
     agents_place "$name" "$pick_want" "$pick_target" "$pick_agent" "$pick_can_alias"
   done
-  if [[ -n "$agents_kept" ]]; then record_extra agents partly; else record_extra agents yes; fi
+  if [[ -n "$agents_kept" ]]; then
+    record_extra agents partly
+    [[ "$extras" != ask ]] || look_result done "installed, apart from the files you kept"
+  else
+    record_extra agents yes
+    [[ "$extras" != ask ]] || look_result done installed
+  fi
   rm -rf "$agents_tmp"
 }

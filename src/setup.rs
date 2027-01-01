@@ -10,6 +10,12 @@ use anyhow::{Context, Result, bail};
 use crate::config::{self, ConfigFile};
 use crate::context::{self, DEFAULT_LIMIT, LARGEST_WINDOW, Limit, MIN_TOKENS};
 use crate::herd::{self, Paths, SwitchValues};
+use crate::look::{Look, Mark, whole, wrapped};
+
+/// Set by an installer whose fresh install is on a terminal: `asked` once the
+/// offers have printed sections 1 and 2, else the missing tool that kept them
+/// from running. Setup then numbers its sections, and prints those two too.
+pub const SECTIONS: &str = "LOOPHERD_INSTALL_SECTIONS";
 
 /// One group of settings: `None` to ask it only while unset (all of them
 /// under `again`), `Some(None)` to ask it, `Some(Some(value))` to set it.
@@ -22,12 +28,15 @@ pub struct Request<'a> {
     pub lead_defaults: Option<Option<String>>,
     pub context: Option<Option<String>>,
     pub revive_on_startup: Option<Option<String>>,
+    /// [`SECTIONS`]'s value.
+    pub sections: Option<String>,
 }
 
 /// The terminal questions go to and answers come from.
 pub struct Tty<'a> {
     pub input: &'a mut dyn BufRead,
     pub output: &'a mut dyn Write,
+    pub look: Look,
 }
 
 /// Each lead switch and what turning it on lets a lead do.
@@ -130,16 +139,16 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
     }
 
     let Some(term) = &mut term else {
-        let mut flags = vec![];
+        let mut flags: Vec<String> = vec![];
         if switches_unset && !req.skip_lead_defaults && !matches!(req.lead_defaults, Some(Some(_)))
         {
-            flags.push(LEAD_FLAG);
+            flags.push(whole(LEAD_FLAG));
         }
         if context_unset && !matches!(req.context, Some(Some(_))) {
-            flags.push(CONTEXT_FLAG);
+            flags.push(whole(CONTEXT_FLAG));
         }
         if revive.is_none() && revive_given.is_none() {
-            flags.push(REVIVE_FLAG);
+            flags.push(whole(REVIVE_FLAG));
         }
         if !flags.is_empty() {
             lines.push(format!(
@@ -149,16 +158,38 @@ pub fn setup(req: Request, tty: Option<Tty>) -> Result<Vec<String>> {
         }
         return Ok(lines);
     };
+    let fresh = req.sections.is_some();
+    if let Some(missing) = req.sections.filter(|s| s != "asked") {
+        for (number, title) in [(1, "Claude Code"), (2, "herdr")] {
+            term.heading(Some(number), title)?;
+            term.say("")?;
+            term.result(Mark::Skipped, &format!("skipped: needs {missing}"))?;
+        }
+    }
+    if ask_context || fresh {
+        term.heading(fresh.then_some(3), "Handoffs")?;
+    }
     if ask_context {
         let context = ask_context_values(term, &file)?;
-        lines.extend(write_context(config, &context)?);
+        write_context(config, &context)?;
+    } else if fresh {
+        term.already_set("loopherd setup --context")?;
+    }
+    if ask_revive || fresh {
+        term.heading(fresh.then_some(4), "After a restart")?;
     }
     if ask_revive {
         let on = ask_revive_on_startup(term, revive.unwrap_or(false))?;
         config::set(config, REVIVE_KEY, &on.to_string())?;
-        lines.push(format!("set revive_on_startup: {on}"));
+        term.result(Mark::Done, on_off(on))?;
+    } else if fresh {
+        term.already_set("loopherd setup --revive-on-startup")?;
     }
     Ok(lines)
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 fn shepherd(file: &ConfigFile) -> Option<Limit> {
@@ -276,11 +307,62 @@ impl Terminal<'_> {
             .read_line(&mut line)
             .context("read the terminal")?
             == 0;
+        if self.ended {
+            writeln!(self.tty.output)?;
+        }
         Ok(line.trim().to_string())
     }
 
     fn say(&mut self, line: &str) -> Result<()> {
         Ok(writeln!(self.tty.output, "{line}")?)
+    }
+
+    fn heading(&mut self, number: Option<usize>, title: &str) -> Result<()> {
+        let heading = self.tty.look.heading(number, title);
+        self.say(&format!("\n{heading}"))
+    }
+
+    /// What a question is about: its title, `mark` in brackets after it, then
+    /// `help`, each line under 79 columns.
+    fn title(&mut self, title: &str, mark: &str, help: &[&str]) -> Result<()> {
+        let title = self.tty.look.bold(title);
+        self.say(&format!("\n  {title} ({mark})"))?;
+        for line in help {
+            self.say(&format!("  {line}"))?;
+        }
+        self.say("")
+    }
+
+    fn result(&mut self, mark: Mark, text: &str) -> Result<()> {
+        let result = self.tty.look.result(mark, text);
+        self.say(&result)
+    }
+
+    fn already_set(&mut self, command: &str) -> Result<()> {
+        self.say("")?;
+        let text = format!("already set; to change it: {}", whole(command));
+        self.result(Mark::Done, &text)
+    }
+
+    /// A yes or no to `title`'s `question`, Enter giving `default`.
+    fn yes_or_no(
+        &mut self,
+        title: &str,
+        help: &[&str],
+        question: &str,
+        default: bool,
+    ) -> Result<bool> {
+        let (mark, options) = match default {
+            true => ("recommended", "[Y/n]"),
+            false => ("optional", "[y/N]"),
+        };
+        self.title(title, mark, help)?;
+        let answer = self.answer(&format!("  {question} {options} "))?;
+        Ok(match answer.chars().next() {
+            Some('y' | 'Y') => true,
+            Some('n' | 'N') => false,
+            _ => default,
+        })
     }
 }
 
@@ -318,22 +400,18 @@ fn ask_lead_defaults_until_accepted(
 
 fn ask_lead_defaults(term: &mut Terminal, current: Option<&SwitchValues>) -> Result<String> {
     let current = current.map(|c| c.over(&Default::default()));
-    term.say("Lead defaults: what a herd's lead may do on its own wherever its herd file's [lead] doesn't say. Off means the human does it.")?;
+    term.heading(None, "Lead defaults")?;
+    term.say("")?;
+    term.say("  What a herd's lead may do on its own where its herd file's [lead] doesn't")?;
+    term.say("  say. Off means the human does it. Saved under [lead_defaults].")?;
     let mut on = vec![];
     for (name, help) in SWITCH_HELP {
         let default = current
             .as_ref()
             .is_some_and(|c| c.named().contains(&(name, true)));
-        let options = if default { "[Y/n]" } else { "[y/N]" };
-        let yes = match term
-            .answer(&format!("  {name}: {help}? {options} "))?
-            .chars()
-            .next()
-        {
-            Some('y' | 'Y') => true,
-            Some('n' | 'N') => false,
-            _ => default,
-        };
+        let help = format!("Lets a lead {help}.");
+        let yes = term.yes_or_no(name, &[&help], "Turn it on?", default)?;
+        term.result(Mark::Done, on_off(yes))?;
         if yes {
             on.push(name);
         }
@@ -346,23 +424,27 @@ fn ask_lead_defaults(term: &mut Terminal, current: Option<&SwitchValues>) -> Res
 }
 
 fn ask_revive_on_startup(term: &mut Terminal, default: bool) -> Result<bool> {
-    term.say("Startup revive: after herdr restores a session, alive leads' brokers start whatever you answer. On, loopherd also resumes the members herdr didn't bring back and prompts each lead to re-arm its watch, unasked.")?;
-    let options = if default { "[Y/n]" } else { "[y/N]" };
-    let question = format!(
-        "  revive_on_startup: resume members and prompt leads when herdr starts? {options} "
-    );
-    Ok(match term.answer(&question)?.chars().next() {
-        Some('y' | 'Y') => true,
-        Some('n' | 'N') => false,
-        _ => default,
-    })
+    term.yes_or_no(
+        "Resume members",
+        &[
+            "After herdr restarts, each lead's broker starts whatever you answer. On,",
+            "loopherd also resumes the members herdr didn't bring back and prompts the",
+            "leads to watch again. Saved as revive_on_startup.",
+        ],
+        "Turn it on?",
+        default,
+    )
 }
 
 /// One value to ask until `parse` takes it and, when `capped`, it's under the
 /// cap of `window`; Enter keeps `shown`, which comes to `kept` tokens.
 struct Question<'a> {
     key: &'a str,
-    help: &'a str,
+    title: &'a str,
+    help: &'a [&'a str],
+    question: &'a str,
+    /// Whether `shown` is the default, rather than a value already set.
+    unset: bool,
     shown: Limit,
     kept: u64,
     window: u64,
@@ -372,21 +454,27 @@ struct Question<'a> {
 
 /// The answer to `q` once it's valid, after saying what it comes to; `None` for Enter.
 fn ask(term: &mut Terminal, q: Question) -> Result<Option<Limit>> {
+    let is = if q.unset { "default" } else { "now" };
+    let shown = match q.shown {
+        Limit::Tokens(_) => format!("{is}: {} tokens", q.shown),
+        Limit::Percent(_) => format!("{is}: {}", q.shown),
+    };
+    term.title(q.title, &shown, q.help)?;
     loop {
-        let text = term.answer(&format!("  {}: {} [{}] ", q.key, q.help, q.shown))?;
+        let text = term.answer(&format!("  {} [{}] ", q.question, q.shown))?;
         if text.is_empty() {
-            term.say(&format!("  = {} tokens", grouped(q.kept)))?;
+            term.result(Mark::Done, &format!("{} tokens", grouped(q.kept)))?;
             return Ok(None);
         }
         let value = match (q.parse)(q.key, &text) {
             Ok(value) => value,
             Err(e) => {
-                term.say(&format!("  {e:#}"))?;
+                term.say(&wrapped("  ", &format!("{e:#}")))?;
                 continue;
             }
         };
         if let Some(over) = q.capped.then(|| over_cap(value, q.window)).flatten() {
-            term.say(&format!("  {over}"))?;
+            term.say(&wrapped("  ", &over))?;
             continue;
         }
         let read = match value {
@@ -397,7 +485,7 @@ fn ask(term: &mut Terminal, q: Question) -> Result<Option<Limit>> {
                 grouped(q.window)
             ),
         };
-        term.say(&format!("  = {read}"))?;
+        term.result(Mark::Done, &read)?;
         return Ok(Some(value));
     }
 }
@@ -431,14 +519,19 @@ fn shown_at(limit: Option<Limit>, window: u64) -> (Limit, u64) {
 }
 
 fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> {
-    term.say("Handoffs: past its handoff limit, a member, lead or the shepherd writes a handoff and starts a fresh session. Give tokens as 250000, 250k or 1.5M, and a limit also as a percentage of the window like 65%. Enter keeps the value shown, saving default_context_limit while unset; the shepherd's, left unset, follows it.")?;
     // Unset, the window comes from each session's model.
     let window = match file.context_window {
         Some(current) => ask(
             term,
             Question {
                 key: "context_window",
-                help: "tokens in your model's context window; no limit goes over 80% of it",
+                title: "Context window",
+                help: &[
+                    "How many tokens every model's context window is taken to hold; no limit",
+                    "goes over 80% of it. Saved as context_window.",
+                ],
+                question: "Window?",
+                unset: false,
                 shown: Limit::Tokens(current),
                 kept: current,
                 window: current,
@@ -447,18 +540,26 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
             },
         )?
         .map(|w| w.of(current)),
-        None => {
-            term.say(&format!("  The context window comes from each session's model; a percentage is of that, shown here for the largest, {}.", grouped(LARGEST_WINDOW)))?;
-            None
-        }
+        None => None,
     };
     let effective_window = window.or(file.context_window).unwrap_or(LARGEST_WINDOW);
+    let forms = match window.or(file.context_window) {
+        Some(_) => "Give tokens (250000, 250k, 1.5M) or a percentage of the window.",
+        None => "Give tokens (250000, 250k, 1.5M) or a percentage of each model's window.",
+    };
     let (shown, kept) = shown_at(file.default_context_limit, effective_window);
     let limit = ask(
         term,
         Question {
             key: "default_context_limit",
-            help: "tokens a member or lead uses before handing off, unless its herd file sets its own",
+            title: "Handoff limit",
+            help: &[
+                "Past it, a member or lead writes a handoff and starts a fresh session,",
+                "unless its herd file sets its own. Saved as default_context_limit.",
+                forms,
+            ],
+            question: "Limit?",
+            unset: file.default_context_limit.is_none(),
             shown,
             kept,
             window: effective_window,
@@ -469,11 +570,21 @@ fn ask_context_values(term: &mut Terminal, file: &ConfigFile) -> Result<Limits> 
     .or(file.default_context_limit.is_none().then_some(shown));
     let effective_limit = limit.or(file.default_context_limit);
     let (shown, kept) = shown_at(shepherd(file).or(effective_limit), effective_window);
+    let unset = shepherd(file).is_none();
     let shepherd = ask(
         term,
         Question {
             key: "shepherd.context_limit",
-            help: "tokens the shepherd uses before handing off",
+            title: "Shepherd's handoff limit",
+            help: match unset {
+                true => &[
+                    "The same for the shepherd. Enter leaves it following the limit above;",
+                    "a number is saved as shepherd.context_limit.",
+                ],
+                false => &["The same for the shepherd. Saved as shepherd.context_limit."],
+            },
+            question: "Limit?",
+            unset,
             shown,
             kept,
             window: effective_window,

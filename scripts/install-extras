@@ -7,7 +7,9 @@
 #
 # Each offer is ask, yes or no; ask reads its answer from stdin. Without a
 # terminal, ask skips, naming the scripts/install flag that adds the extra, or
-# printing the text of LOOPHERD_EXTRAS_NO_TERMINAL when it's set. Agents, skills and allows
+# printing the text of LOOPHERD_EXTRAS_NO_TERMINAL when it's set. On one, they
+# print as sections 1 and 2 of a fresh install, whose 3 and 4 are loopherd
+# setup's (docs/decisions/D517.md). Agents, skills and allows
 # also take update, which refreshes only what is already installed.
 # LOOPHERD_EXTRAS_RELEASE, set by install.sh, names the release tag whose herdr plugin to install.
 # LOOPHERD_EXTRAS_PLUGIN_MARK, set by install.ps1, names a file the offers
@@ -51,9 +53,11 @@ play_splash() {
   splash_play
 }
 
-# The allows come last, and run whichever of the others are skipped.
+# The allows run whichever of the others are skipped.
 run_offers() {
   local agents=$1 skills=$2 herdr_plugin=$3 herdr_keys=$4 allows=$5 loopherd=$6 settings=${7:-}
+  # shellcheck source=SCRIPTDIR/install-look.bash
+  source "$root/scripts/install-look.bash"
   # shellcheck source=SCRIPTDIR/install-agents.bash
   source "$root/scripts/install-agents.bash"
   # shellcheck source=SCRIPTDIR/install-skills.bash
@@ -82,37 +86,38 @@ run_offers() {
     esac
     case $want in no) record_extra "$name" no ;; ask | yes) record_extra "$name" skipped ;; esac
   done
+  # An installer asks about every extra or none.
+  [[ "$agents" != ask || ! -t 0 ]] || look_start_sections
+  look_section 1 "Claude Code"
   case "$agents" in yes) agents=--with-agents ;; no) agents=--no-extras ;; update) agents=--update ;; esac
   offer_agents "$agents" "$root/agents" "$claude_dir/agents" "${XDG_STATE_HOME:-$HOME/.local/state}/loopherd/agents.sha256"
-  local check_herdr=
+  local check_herdr= no_jq=
   [[ -n "$settings" || ("$herdr_plugin$herdr_keys" == nono && "$agents" != --update) ]] || check_herdr=1
-  # The other offers read what's installed through jq; without it they'd misreport.
-  if ! command -v jq >/dev/null; then
-    if [[ -n "$check_herdr" ]] && herdr_below_minimum "$loopherd" && [[ "$agents" != --update ]]; then
-      say_herdr_offers_skipped
-    fi
-    [[ "$skills$herdr_plugin$herdr_keys" == nonono ]] ||
-      echo "skipped the mattpocock-skills plugin and the herdr offers: they need jq; install it, then run this installer again"
-    offer_allows "$allows" "$loopherd" "$settings" || status=1
-    return "$status"
-  fi
+  # The skills and herdr offers read what's installed through jq; without it they'd misreport.
+  command -v jq >/dev/null || no_jq="jq isn't on PATH; install it, then run this installer again"
   # The plugin goes into the config dir beside --settings, like the hooks and agents (D27).
-  # A failed install is reported, but the herdr offers still run before it fails the run.
-  if [[ -n "$settings" ]]; then
+  # A failed install is reported, but the other offers still run before it fails the run.
+  if [[ -n "$no_jq" ]]; then
+    [[ "$skills" == no ]] || look_say skipped "skipped the mattpocock-skills plugin: $no_jq"
+  elif [[ -n "$settings" ]]; then
     CLAUDE_CONFIG_DIR=$claude_dir offer_skills "$skills" "$claude_dir" --name-dir || status=1
   else
     offer_skills "$skills" "$claude_dir" || status=1
   fi
+  offer_allows "$allows" "$loopherd" "$settings" || status=1
+
+  look_section 2 herdr
   if [[ -n "$check_herdr" ]] && herdr_below_minimum "$loopherd"; then
     [[ "$agents" == --update ]] || say_herdr_offers_skipped
-    offer_allows "$allows" "$loopherd" "$settings" || status=1
-    return "$status"
+  elif [[ -n "$no_jq" ]]; then
+    [[ "$herdr_plugin$herdr_keys" == nono ]] ||
+      look_say skipped "skipped loopherd's herdr plugin and key bindings: $no_jq"
+  else
+    offer_herdr_plugin "$herdr_plugin" "$root/$herdr_plugin_dir/herdr-plugin.toml" "$settings"
+    [[ -z "${herdr_plugin_installed:-}" || -z "${LOOPHERD_EXTRAS_PLUGIN_MARK:-}" ]] ||
+      : >"$LOOPHERD_EXTRAS_PLUGIN_MARK"
+    offer_herdr_keys "$herdr_keys" "$loopherd" "$settings"
   fi
-  offer_herdr_plugin "$herdr_plugin" "$root/$herdr_plugin_dir/herdr-plugin.toml" "$settings"
-  [[ -z "${herdr_plugin_installed:-}" || -z "${LOOPHERD_EXTRAS_PLUGIN_MARK:-}" ]] ||
-    : >"$LOOPHERD_EXTRAS_PLUGIN_MARK"
-  offer_herdr_keys "$herdr_keys" "$loopherd" "$settings"
-  offer_allows "$allows" "$loopherd" "$settings" || status=1
   return "$status"
 }
 
@@ -125,22 +130,33 @@ offer_allows() {
     update) "${run[@]}" --update; return ;;
     ask)
       if [[ ! -t 0 ]]; then
-        echo "skipped the allow rules for loopherd's commands (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-allows to add them}"
+        look_say skipped "skipped the allow rules for loopherd's commands (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-allows to add them}"
         return 0
       fi
       commands=$("$loopherd" install-allows --commands </dev/null 2>/dev/null) || commands=
       target=${settings:-"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"}
-      echo "Project commands such as scripts/trello are yours to allow; this adds loopherd's own only."
-      read -r -p "Let Claude run loopherd's routine commands${commands:+ ($commands)} without asking, by adding allow rules to $target? [y/N] " answer || answer=
-      [[ "$answer" == [yY]* ]] || { echo "skipped the allow rules for loopherd's commands"; record_extra allows no; return 0; }
+      look_question "Allow rules" optional \
+        "Lets Claude run loopherd's routine commands without asking." \
+        "Off by default: it adds allow rules to your Claude settings, in" "=$target."
+      if [[ -n "$commands" ]]; then
+        echo
+        look_note "The commands, loopherd's own only: $commands."
+      fi
+      look_ask "Add them? [y/N]" ""
+      [[ "$answer" == [yY]* ]] || { look_result skipped skipped; record_extra allows no; return 0; }
       ;;
   esac
-  "${run[@]}" || { record_extra allows failed; return 1; }
+  if ! look_run "${run[@]}"; then
+    record_extra allows failed
+    [[ "$want" != ask ]] || look_result failed failed
+    return 1
+  fi
   record_extra allows yes
+  [[ "$want" != ask ]] || look_result done added
 }
 
 # Usage: herdr_below_minimum <installed loopherd>
-# True, having warned, when the herdr on PATH is older than the oldest that
+# True, having said so, when the herdr on PATH is older than the oldest that
 # loopherd supports or its version can't be read. False when there's no herdr,
 # or the loopherd is too old to name its minimum.
 herdr_below_minimum() {
@@ -159,17 +175,26 @@ herdr_below_minimum() {
     IFS=. read -r h1 h2 h3 <<<"$have"
     IFS=. read -r m1 m2 m3 <<<"$min"
     ((10#$h1 != 10#$m1 ? 10#$h1 < 10#$m1 : 10#$h2 != 10#$m2 ? 10#$h2 < 10#$m2 : 10#$h3 < 10#$m3)) || return 1
-    echo "warning: herdr $have is older than $min, the oldest loopherd supports; fix: upgrade herdr to $min or later and restart its server"
+    why="herdr $have is older than $min, the oldest loopherd supports"
   else
-    echo "warning: can't read herdr's version from herdr --version$why; loopherd needs $min or later; fix: upgrade herdr to $min or later and restart its server"
+    why="can't read herdr's version from herdr --version$why; loopherd needs $min or later"
+  fi
+  if [[ -n "$look_sections" ]]; then
+    look_say skipped "skipped: $why"
+  else
+    look_wrap 0 "  " "warning: $why; fix: upgrade herdr to $min or later and restart its server"
   fi
 }
 
 say_herdr_offers_skipped() {
-  local again="run scripts/install --with-herdr-plugin --with-herdr-keys"
-  [[ -z "${LOOPHERD_EXTRAS_RELEASE:-}" ]] || again="run this installer again"
-  [[ -t 0 || -z "${LOOPHERD_EXTRAS_NO_TERMINAL:-}" ]] || again=$LOOPHERD_EXTRAS_NO_TERMINAL
-  echo "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then $again"
+  local again=(run "=scripts/install --with-herdr-plugin --with-herdr-keys")
+  [[ -z "${LOOPHERD_EXTRAS_RELEASE:-}" ]] || again=("run this installer again")
+  [[ -t 0 || -z "${LOOPHERD_EXTRAS_NO_TERMINAL:-}" ]] || again=("$LOOPHERD_EXTRAS_NO_TERMINAL")
+  if [[ -n "$look_sections" ]]; then
+    look_detail "Upgrade herdr and restart its server; then" "${again[@]}"
+  else
+    look_wrap 0 "  " "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then" "${again[@]}"
+  fi
 }
 
 case "${1:-}" in

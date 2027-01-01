@@ -3,9 +3,12 @@
 
 #![cfg(unix)]
 
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/terminal.rs"]
 mod terminal;
 
+use flat::flat;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -124,7 +127,7 @@ impl Sandbox {
 }
 
 fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    flat(&out.stdout)
 }
 
 fn all_rules() -> Vec<String> {
@@ -310,14 +313,14 @@ fn on_a_terminal_the_question_names_the_commands_and_defaults_to_no() {
 
     assert!(out.contains("feed, add, tell"), "{out}");
     assert!(
-        out.contains("broker-restart, lead, spawn, shepherd reply"),
+        flat(&out).contains("broker-restart, lead, spawn, shepherd reply"),
         "{out}"
     );
     assert!(out.contains("[y/N]"), "{out}");
-    assert!(
-        out.contains("Project commands such as scripts/trello are yours to allow"),
-        "{out}"
-    );
+    let commands = out.find("loopherd's own only:").unwrap();
+    let question = out.find("Add them? [y/N]").unwrap();
+    assert!(commands < question, "{out}");
+    assert!(out.lines().all(|l| l.chars().count() <= 80), "{out}");
     assert_eq!(sandbox.allow(), Vec::<String>::new());
     assert_eq!(sandbox.recorded(), None);
 }

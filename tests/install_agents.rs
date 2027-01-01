@@ -4,10 +4,13 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/terminal.rs"]
 mod terminal;
 
 use fakes::{copied, executable};
+use flat::flat;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,10 @@ impl Sandbox {
         copied(
             format!("{REPO}/scripts/install-extras"),
             root.join("scripts/install-extras"),
+        );
+        copied(
+            format!("{REPO}/scripts/install-look.bash"),
+            root.join("scripts/install-look.bash"),
         );
         copied(
             format!("{REPO}/scripts/install-agents.bash"),
@@ -138,6 +145,7 @@ impl Sandbox {
             .env("PATH", &self.path)
             .env("LOOPHERD_CONFIG_DIR", self.home.join(".config/loopherd"))
             .env("LOOPHERD_NO_SPLASH", "1")
+            .env("NO_COLOR", "1")
             .env("HERDR_SOCKET_PATH", self.home.join("no-herdr.sock"))
             .env_remove("CLAUDE_CONFIG_DIR");
     }
@@ -191,7 +199,7 @@ impl Sandbox {
 }
 
 fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    flat(&out.stdout)
 }
 
 fn all_installed() -> Vec<String> {
@@ -443,7 +451,7 @@ fn no_extras_on_a_terminal_asks_nothing_and_installs_no_agents() {
         return;
     };
 
-    assert!(!out.contains("Install loopherd's agent types"), "{out}");
+    assert!(!out.contains("Agent types (optional)"), "{out}");
     assert_eq!(sandbox.agent_files(), Vec::<String>::new());
 }
 
@@ -455,7 +463,7 @@ fn on_a_terminal_the_question_defaults_to_no() {
         return;
     };
 
-    assert!(out.contains("Install loopherd's agent types"), "{out}");
+    assert!(out.contains("Agent types (optional)"), "{out}");
     assert!(out.contains("[y/N]"), "{out}");
     assert_eq!(sandbox.agent_files(), Vec::<String>::new());
 }
@@ -475,7 +483,7 @@ fn on_a_terminal_yes_installs_them_after_listing_the_overlaps() {
             sandbox.installed("reviewer.md").display()
         ))
         .unwrap_or_else(|| panic!("{out}"));
-    let question = out.find("Install loopherd's agent types").unwrap();
+    let question = out.find("Install them? [y/N]").unwrap();
     assert!(overlap < question, "{out}");
     assert!(!out.contains("builder.md: "), "{out}");
     assert_eq!(sandbox.read("reviewer.md"), "my reviewer\n");
@@ -512,7 +520,7 @@ fn a_conflict_answered_overwrite_backs_up_the_humans_file_first() {
         .collect();
     assert_eq!(backups.len(), 1, "{:?}", sandbox.agent_files());
     assert_eq!(sandbox.read(&backups[0]), "my reviewer\n");
-    assert!(out.contains("backup "), "{out}");
+    assert!(flat(&out).contains("backup "), "{out}");
 }
 
 #[test]
@@ -675,7 +683,7 @@ fn remove_offers_no_agents() {
         return;
     };
 
-    assert!(!out.contains("Install loopherd's agent types"), "{out}");
+    assert!(!out.contains("Agent types (optional)"), "{out}");
     assert_eq!(sandbox.agent_files(), Vec::<String>::new());
 }
 

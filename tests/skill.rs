@@ -2,6 +2,10 @@
 
 #![cfg(unix)]
 
+#[path = "common/flat.rs"]
+mod flat;
+
+use flat::flat;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -1261,19 +1265,19 @@ fn install_hook_names_every_hook_it_installs_and_removes() {
     let settings = settings.to_str().unwrap();
     let every = "Stop, StopFailure, SessionStart, PreToolUse, UserPromptSubmit, SubagentStart, SubagentStop and PermissionRequest hooks";
 
-    let installed = stdout(&loopherd(
+    let installed = flat(stdout(&loopherd(
         home.path(),
         &["install-hook", "--settings", settings],
-    ));
+    )));
     assert!(
         installed.contains(&format!("installed loopherd's {every} in")),
         "{installed}"
     );
 
-    let removed = stdout(&loopherd(
+    let removed = flat(stdout(&loopherd(
         home.path(),
         &["install-hook", "--remove", "--settings", settings],
-    ));
+    )));
     assert!(
         removed.contains(&format!("removed loopherd's {every} from")),
         "{removed}"
@@ -1284,16 +1288,15 @@ fn install_hook_names_every_hook_it_installs_and_removes() {
 fn every_hand_written_hook_list_matches_the_hooks_install_hook_installs() {
     let home = tempfile::tempdir().unwrap();
     let settings = home.path().join("settings.json");
-    let installed = stdout(&loopherd(
+    let installed = flat(stdout(&loopherd(
         home.path(),
         &["install-hook", "--settings", settings.to_str().unwrap()],
-    ));
+    )));
     let (_, rest) = installed
         .split_once("installed loopherd's ")
         .expect("install message");
     let (list, _) = rest.split_once(" hooks in").expect("install message");
 
-    let flat = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let help = flat(stdout(&loopherd(home.path(), &["install-hook", "--help"])));
     let install = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install"))
         .arg("--help")

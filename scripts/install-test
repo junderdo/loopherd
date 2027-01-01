@@ -137,6 +137,8 @@ check() {
   fi
 }
 printed() { grep -qF -- "$1" <<<"$said"; }
+# The summary's row for $1 gives $2 as its state.
+summarised() { grep -qE "^  $1 +$2 " <<<"$said"; }
 not_printed() { ! printed "$1"; }
 called() { grep -qxF -- "$1" "$calls"; }
 hook_in_settings() {
@@ -155,13 +157,20 @@ check "the SessionStart hook is in $settings" hook_in_settings SessionStart sess
 check "loopherd setup exits 0 (it gave: $(cat "$setup_rc" 2>/dev/null || echo nothing))" \
   test "$(cat "$setup_rc" 2>/dev/null)" = 0
 check "the installer doesn't say setup failed" not_printed "install: setup failed;"
-check "the summary is printed" printed "install: summary"
-check "the summary ends naming loopherd start" printed "install: next: loopherd start"
+check "the summary is printed" printed "Summary"
+check "the last line names loopherd start" \
+  test "$(grep -v '^[[:space:]]*$' <<<"$said" | grep -v '^Script done' | tail -n 1)" = "Next: loopherd start"
 if [[ $mode == pty ]]; then
-  check "setup asked its questions" printed "Handoffs: past its handoff limit"
-  for line in "agent types: no;" "mattpocock-skills plugin: yes;" "herdr plugin: yes;" \
-    "herdr key bindings: no;" "allow rules: no;"; do
-    check "the summary says  $line" printed "  $line"
+  check "setup asked its questions" printed "Handoff limit (default: 250000 tokens)"
+  at=0
+  for section in "1 of 4.*Claude Code" "2 of 4.*herdr" "3 of 4.*Handoffs" "4 of 4.*After a restart"; do
+    line=$(grep -n -m 1 -e "$section" <<<"$said" | cut -d: -f1) || line=
+    check "section $section follows the one before" test "${line:-0}" -gt "$at"
+    at=${line:-$at}
+  done
+  for choice in "agent types:no" "mattpocock-skills plugin:yes" "herdr plugin:yes" \
+    "herdr key bindings:no" "allow rules:no"; do
+    check "the summary says  $choice" summarised "${choice%:*}" "${choice#*:}"
   done
   check "herdr installed the plugin at $tag" \
     called "herdr plugin install junderdo/loopherd/$plugin_dir --ref $tag"
@@ -170,7 +179,7 @@ if [[ $mode == pty ]]; then
 else
   check "setup asked nothing" printed "setup asked nothing (no terminal)"
   for label in "agent types" "mattpocock-skills plugin" "herdr plugin" "herdr key bindings" "allow rules"; do
-    check "the summary says  $label: skipped;" printed "  $label: skipped;"
+    check "the summary says  $label:skipped" summarised "$label" skipped
   done
   check "nothing was installed through herdr or claude" \
     test -z "$(grep -E '^(herdr|claude) plugin install [^-]' "$calls" || :)"
