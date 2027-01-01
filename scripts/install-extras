@@ -90,7 +90,7 @@ run_offers() {
   [[ "$agents" != ask || ! -t 0 ]] || look_start_sections
   look_section 1 "Claude Code"
   case "$agents" in yes) agents=--with-agents ;; no) agents=--no-extras ;; update) agents=--update ;; esac
-  offer_agents "$agents" "$root/agents" "$claude_dir/agents" "${XDG_STATE_HOME:-$HOME/.local/state}/loopherd/agents.sha256"
+  offer_agents "$agents" "$root/agents" "$claude_dir/agents" "${XDG_STATE_HOME:-$HOME/.local/state}/loopherd/agents.sha256" || status=1
   local check_herdr= no_jq=
   [[ -n "$settings" || ("$herdr_plugin$herdr_keys" == nono && "$agents" != --update) ]] || check_herdr=1
   # The skills and herdr offers read what's installed through jq; without it they'd misreport.
