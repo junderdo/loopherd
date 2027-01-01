@@ -835,6 +835,10 @@ Three more events follow a message once it is read
   rested for 30 seconds after the claim: it is idle, on a dialog or gone, and
   the event doesn't say which. Each is written once a message at most, and
   `stopped` is final, though a reply may still follow. A reply drops `work`.
+- **When nobody can vouch for it.** A host whose herdr hasn't answered for 60
+  seconds writes no `working`, and ends one it wrote with `stopped` 10 seconds
+  later. A machine that takes over publishing the herd writes `stopped` for each
+  message still `working` that was read on another machine.
 - **What a page may show.** `working` holds only while the device that
   publishes the herd is connected; while it is away, nobody knows. A `read`
   message without `work` tells only that it was read: its host is from before

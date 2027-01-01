@@ -51,7 +51,8 @@ pub struct HostLoop<'a> {
     pub label: Writer,
     /// This machine's stores, herdr and credentials: requests run with them, and the publisher reads them.
     pub desk: Desk<'a>,
-    /// herdr's pushes; the publisher asks herdr for pane states only after one.
+    /// herdr's pushes; the publisher asks herdr for pane states after one,
+    /// and now and again while a shepherd works on a message.
     pub watch: Watch,
     /// Where the runner keeps each herd's place between runs; `None` rereads every log from its start.
     pub places: Option<PathBuf>,
