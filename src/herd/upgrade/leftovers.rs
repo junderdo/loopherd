@@ -290,3 +290,31 @@ fn prompt(files: &[String]) -> Vec<String> {
     }
     lines
 }
+
+// The path shows from `~` only on Unix.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_block_names_a_file_in_the_home_from_its_tilde() {
+        let mut paths = Paths::under(Path::new("/home/me/.local/state/loopherd"));
+        paths.env = |name| (name == "LANG").then(|| "en_US.UTF-8".into());
+        let mut leftovers = Leftovers::new(&paths);
+        leftovers.herd("my-herd").saved = BTreeSet::from(["one", "two"]);
+
+        let mut out = vec![];
+        leftovers.tell(&mut out).unwrap();
+
+        let want = "
+── 2 changes need a hand ────────────────────────────
+  Paste this to your shepherd:
+
+  Spawn an agent to place the loopherd changes listed in
+  ~/.local/state/loopherd/upgrades/my-herd.md. Keep my own
+  wording. Put repo docs in a PR, and show me a diff before
+  changing any herd settings or prompts.
+";
+        assert_eq!(String::from_utf8(out).unwrap(), want);
+    }
+}

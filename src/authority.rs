@@ -3088,6 +3088,9 @@ fn c() {}
         // The clones this host's `.claude.json` was told to trust.
         ("trust.rs", "of"),
         ("herd.rs", "locks"),
+        // What an upgrade on this host left to place, in a file the human hands
+        // to an agent by its path (D518).
+        ("herd/upgrade/leftovers.rs", "file"),
         // Compared with the paths an answer names, whose folders are no secret.
         ("host_loop/requests.rs", "naming_nothing_private"),
     ];
