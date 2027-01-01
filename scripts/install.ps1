@@ -4,8 +4,9 @@
 # %LOCALAPPDATA%\Programs\loopherd\<tag>, points the bin junction beside it
 # at that folder, puts bin on the user Path, then, like install.sh, installs
 # the Claude hooks and skill, offers the extras through Git Bash, runs
-# `loopherd setup`, prints a summary of what it chose and, last, `loopherd doctor`. Each release has its own
-# folder, so a running loopherd.exe is never overwritten.
+# `loopherd setup`, prints a summary of what it chose, runs `loopherd doctor`
+# and, last, names the next step. Each release has its own folder, so a
+# running loopherd.exe is never overwritten.
 # LOOPHERD_NO_SPLASH=1 skips the splash. LOOPHERD_UPDATE=1, set by `loopherd
 # update`, asks none of the offers. LOOPHERD_VERSION=vX.Y.Z pins a release;
 # LOOPHERD_RELEASE_BASE replaces https://github.com/junderdo/loopherd/releases;
@@ -34,7 +35,19 @@ $releaseTag = ''
 $target = "x86_64-pc-windows-msvc"
 $zip = "loopherd-$target.zip"
 
-function Say([string]$Message) { Write-Host "install: $Message" }
+# Breaks at spaces to fit 80 columns; a longer word, such as a path, stays whole.
+function Say([string]$Message) {
+    $line = "install:"
+    foreach ($word in ($Message -split ' ')) {
+        if ($line.Length + 1 + $word.Length -gt 80) {
+            Write-Host $line
+            $line = "  $word"
+        } else {
+            $line = "$line $word"
+        }
+    }
+    Write-Host $line
+}
 
 # A throw, not exit, which under `iex` would close the caller's PowerShell.
 function Fail([string]$Message) { throw "install: $Message" }
@@ -295,14 +308,18 @@ function Find-GitBash {
 
 # $PluginInstalled turns true when loopherd's herdr plugin is installed once the offers end.
 # The offers write each extra's outcome to $Summary, for loopherd install-summary.
-function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd, [ref]$PluginInstalled, [string]$Summary) {
+# $Sections is set, for setup, to asked once the offers ran, or to the tool they lacked.
+function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$Loopherd, [ref]$PluginInstalled, [string]$Summary, [ref]$Sections) {
     $updating = $env:LOOPHERD_UPDATE -eq "1"
     if ($What -eq "splash" -and ($env:LOOPHERD_NO_SPLASH -eq "1" -or $updating)) { return }
     $extras = Join-Path $Release "scripts\install-extras"
     if (-not (Test-Path -LiteralPath $extras -PathType Leaf)) { return }
     $bash = Find-GitBash
     if (-not $bash) {
-        if ($What -ne "splash") { Say "skipped the extras: they need Git Bash (Git for Windows)" }
+        if ($What -ne "splash") {
+            Say "skipped the extras: they need Git Bash (Git for Windows)"
+            if (-not $updating) { $Sections.Value = "Git Bash (Git for Windows)" }
+        }
         return
     }
     $slashed = { param([string]$Path) $Path -replace '\\', '/' }
@@ -321,6 +338,7 @@ function Invoke-Extras([string]$Release, [string]$What, [string]$Tag, [string]$L
             $mark = Join-Path ([IO.Path]::GetTempPath()) "loopherd-plugin-$([Guid]::NewGuid().ToString('N'))"
             $env:LOOPHERD_EXTRAS_PLUGIN_MARK = & $slashed $mark
             $env:LOOPHERD_EXTRAS_SUMMARY = & $slashed $Summary
+            $Sections.Value = "asked"
             try {
                 & $bash (& $slashed $extras) offers ask ask ask ask ask (& $slashed $Loopherd)
                 if ($LASTEXITCODE -ne 0) { Say "an extra failed to install (said above); the rest of the install is unaffected" }
@@ -419,14 +437,22 @@ function Install-Loopherd {
             ForEach-Object { Remove-Unused $_.FullName })
         $pluginInstalled = $false
         $summary = Join-Path $work "extras-summary"
-        Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginInstalled) $summary
+        $sections = ""
+        Invoke-Extras $release "offers" $tag $loopherd ([ref]$pluginInstalled) $summary ([ref]$sections)
         if ($pathAdded -and $pluginInstalled) {
             Say "restart herdr's server from a terminal opened after the install: a server or terminal already running keeps its old Path, and loopherd's herdr plugin can't run loopherd until the server has the new one"
         }
         # Only once the hooks are in, so a failed install leaves the old record and update retries it.
         Save-InstallRecord $tag
-        if (Test-SkipLeadDefaults $loopherd) { & $loopherd setup --skip-lead-defaults } else { & $loopherd setup }
-        $setupCode = $LASTEXITCODE
+        $skipLeadDefaults = Test-SkipLeadDefaults $loopherd
+        # Setup uses it only on a terminal; a release from before the sections ignores it.
+        $env:LOOPHERD_INSTALL_SECTIONS = $sections
+        try {
+            if ($skipLeadDefaults) { & $loopherd setup --skip-lead-defaults } else { & $loopherd setup }
+            $setupCode = $LASTEXITCODE
+        } finally {
+            Remove-Item Env:LOOPHERD_INSTALL_SECTIONS -ErrorAction SilentlyContinue
+        }
         if ($env:LOOPHERD_SETUP_RC) { [IO.File]::WriteAllText($env:LOOPHERD_SETUP_RC, "$setupCode") }
         if ($setupCode -ne 0) { Say "setup failed; run loopherd setup once config.toml is fixed" }
 
@@ -440,9 +466,11 @@ function Install-Loopherd {
             & $loopherd install-summary --binary $loopherd --release $tag --extras $summary
             if ($LASTEXITCODE -ne 0) { Say "couldn't print the summary" }
         }
-        Say "next: loopherd start"
+        Write-Host ""
         # herdr may not be started yet, so a doctor failure is shown but doesn't fail the install.
         & $loopherd doctor
+        Write-Host ""
+        Write-Host "Next: loopherd start"
         $global:LASTEXITCODE = 0
         if ($stuck) { Fail "installed $tag, but $($stuck -join '; ')" }
     } finally {

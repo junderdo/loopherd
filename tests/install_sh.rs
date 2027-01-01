@@ -4,12 +4,15 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/programs.rs"]
 mod programs;
 #[path = "common/terminal.rs"]
 mod terminal;
 
 use fakes::executable;
+use flat::flat;
 use std::fs;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -50,6 +53,7 @@ fn stage_extras(stage: &Path) {
         "install-skills.bash",
         "install-herdr-plugin.bash",
         "install-herdr-keys.bash",
+        "install-look.bash",
     ] {
         executable(
             &stage.join("scripts").join(script),
@@ -151,7 +155,7 @@ impl Release {
             executable(
                 &stage.join("loopherd"),
                 format!(
-                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\nif [ \"$1\" = install-summary ]; then [ ! -f \"{exits}/$1\" ] || {{ echo \"error: unrecognized subcommand '$1'\" >&2; exit \"$(cat \"{exits}/$1\")\"; }}; exec '{real}' \"$@\"; fi\nif [ \"$3\" = --help ]; then [ ! -f \"{exits}/$1 $2\" ] || {{ echo \"error: unexpected argument '$2' found\" >&2; exit \"$(cat \"{exits}/$1 $2\")\"; }}; exit; fi\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ \"$1\" != setup ] || echo 'setup asked nothing (no terminal)'\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || {{ echo \"error: fake $1 exits early\" >&2; exit \"$(cat \"{exits}/$key\")\"; }}; done\n",
+                    "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'loopherd {version}'; exit; }}\n[ \"$1\" != min-herdr ] || {{ echo 0.9.5; exit; }}\nif [ \"$1\" = install-summary ]; then [ ! -f \"{exits}/$1\" ] || {{ echo \"error: unrecognized subcommand '$1'\" >&2; exit \"$(cat \"{exits}/$1\")\"; }}; exec '{real}' \"$@\"; fi\nif [ \"$3\" = --help ]; then [ ! -f \"{exits}/$1 $2\" ] || {{ echo \"error: unexpected argument '$2' found\" >&2; exit \"$(cat \"{exits}/$1 $2\")\"; }}; exit; fi\necho \"{tag} $*\" >> '{}'\n[ \"$1\" != doctor ] || echo '{DOCTOR_FAILS}'\n[ \"$1\" != setup ] || echo \"setup asked nothing (no terminal) sections=[$LOOPHERD_INSTALL_SECTIONS]\"\nfor key in \"$1 $2\" \"$1\"; do [ ! -f \"{exits}/$key\" ] || {{ echo \"error: fake $1 exits early\" >&2; exit \"$(cat \"{exits}/$key\")\"; }}; done\n",
                     self.log.display(),
                     exits = self.exits_dir().display(),
                     version = tag.trim_start_matches('v'),
@@ -270,7 +274,12 @@ fn run_ok(cmd: &mut Command) -> Vec<u8> {
     out.stdout
 }
 
+/// All an install printed, unwrapped.
 fn text(out: &Output) -> String {
+    flat(raw(out))
+}
+
+fn raw(out: &Output) -> String {
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -293,7 +302,7 @@ fn installs_the_latest_release_then_its_hooks_and_setup() {
         "v0.2.0 install-hook\nv0.2.0 setup --skip-lead-defaults\nv0.2.0 doctor\n"
     );
     assert!(
-        text(&out).contains("next: loopherd start"),
+        text(&out).contains("Next: loopherd start"),
         "{}",
         text(&out)
     );
@@ -439,12 +448,16 @@ fn a_record_it_cant_write_over_is_removed_so_update_refuses() {
 }
 
 #[test]
-fn prints_a_failing_doctor_last_and_still_succeeds() {
+fn ends_on_the_next_step_after_a_failing_doctor_and_still_succeeds() {
     let release = Release::new("Linux", "x86_64");
     let out = release.install(&[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.trim_end().ends_with(DOCTOR_FAILS), "{stdout}");
+    assert!(
+        stdout.ends_with(&format!("\n{DOCTOR_FAILS}\n\nNext: loopherd start\n")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("sections=[]"), "{stdout}");
 }
 
 #[test]
@@ -632,8 +645,8 @@ fn a_pinned_release_without_install_summary_skips_the_summary_quietly() {
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     assert!(!said.contains("unrecognized subcommand"), "{said}");
-    assert!(!said.contains("summary"), "{said}");
-    assert!(said.contains("install: next: loopherd start"), "{said}");
+    assert!(!said.to_lowercase().contains("summary"), "{said}");
+    assert!(said.contains("Next: loopherd start"), "{said}");
     assert!(said.contains(DOCTOR_FAILS), "{said}");
 }
 
@@ -700,7 +713,7 @@ fn a_release_without_a_binary_is_named_and_installs_nothing() {
     let said = text(&out);
     assert!(!out.status.success(), "{said}");
     assert!(
-        said.contains("install: loopherd-x86_64-unknown-linux-musl.tar.gz holds no loopherd\n"),
+        said.contains("install: loopherd-x86_64-unknown-linux-musl.tar.gz holds no loopherd"),
         "{said}"
     );
     assert!(!release.installed().exists());
@@ -720,7 +733,7 @@ fn a_binary_that_cannot_start_stops_the_install_with_the_shell_s_error() {
     let installed = release.installed().display().to_string();
     assert!(stderr.contains(&installed), "{said}");
     assert!(!said.contains("setup failed"), "{said}");
-    assert!(!said.contains("next: loopherd start"), "{said}");
+    assert!(!said.contains("Next: loopherd start"), "{said}");
 }
 
 #[test]
@@ -820,8 +833,7 @@ fn without_a_terminal_each_offer_is_skipped_saying_how_to_be_asked() {
 }
 
 impl Release {
-    /// The installer as `curl | sh` on a pty fed `typed` then a no to the
-    /// allow rules, the last offer, or None where util-linux `script` isn't
+    /// The installer as `curl | sh` on a pty fed `typed` then an Enter, or None where util-linux `script` isn't
     /// available.
     fn install_on_terminal(&self, envs: &[(&str, &str)], typed: &str) -> Option<String> {
         self.install_on_terminal_with_path(&self.path(), envs, typed)
@@ -847,6 +859,7 @@ impl Release {
             .env("HOME", &self.home)
             .env("PATH", path)
             .env("TERM", "xterm-256color")
+            .env("NO_COLOR", "1")
             .env(
                 "LOOPHERD_RELEASE_BASE",
                 format!("file://{}", self.base().display()),
@@ -872,17 +885,24 @@ fn on_a_terminal_the_offers_are_asked_there_and_yes_installs() {
     let release = Release::new("Linux", "x86_64");
     release.claude_without_skills();
     release.herdr_lists_plugin("0.1.1", "github");
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\nn\nn\nn\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\nn\nn\nn\nn\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
+    let mut at = 0;
     for offer in [
-        "Install loopherd's agent types",
-        "Install the mattpocock-skills plugin",
-        "Reinstall loopherd's herdr plugin at v0.2.0",
-        "Add herdr key bindings",
+        "1 of 4: Claude Code",
+        "Agent types (optional)",
+        "Skills plugin (recommended)",
+        "Allow rules (optional)",
+        "2 of 4: herdr",
+        "herdr plugin (recommended)",
+        "Installs it again at v0.2.0: you have 0.1.1",
+        "Key bindings (optional)",
+        "sections=[asked]",
     ] {
-        assert!(said.contains(offer), "{offer}\n---\n{said}");
+        let found = said[at..].find(offer);
+        at += found.unwrap_or_else(|| panic!("{offer}\n---\n{said}"));
     }
     for name in AGENTS {
         assert!(
@@ -890,6 +910,19 @@ fn on_a_terminal_the_offers_are_asked_there_and_yes_installs() {
             "{said}"
         );
     }
+}
+
+#[test]
+fn without_bash_setup_is_told_to_say_what_the_first_two_sections_lack() {
+    let release = Release::new("Linux", "x86_64");
+    let Some(said) =
+        release.install_on_terminal_with_path(&release.path_without("bash"), &[NO_SPLASH], "")
+    else {
+        eprintln!("skipped: needs util-linux script");
+        return;
+    };
+
+    assert!(said.contains("sections=[bash]"), "{said}");
 }
 
 #[test]
@@ -920,7 +953,7 @@ fn any_argument_is_refused_before_installing_anything() {
         assert!(!out.status.success(), "{arg}");
         assert_eq!(
             text(&out),
-            "install: takes no options; it asks about each extra as it installs\n",
+            "install: takes no options; it asks about each extra as it installs",
             "{arg}"
         );
         assert!(!release.installed().exists(), "{arg}");
@@ -979,7 +1012,8 @@ impl Release {
     }
 }
 
-const NEEDS_JQ: &str = "skipped the mattpocock-skills plugin and the herdr offers: they need jq; install it, then run this installer again";
+const NEEDS_JQ: &str = "skipped the mattpocock-skills plugin: jq isn't on PATH; install it, then run this installer again";
+const HERDR_NEEDS_JQ: &str = "skipped loopherd's herdr plugin and key bindings: jq isn't on PATH; install it, then run this installer again";
 
 #[test]
 fn without_jq_the_agent_types_are_still_offered_and_the_rest_skipped_naming_it() {
@@ -1218,7 +1252,7 @@ fn on_a_terminal_yes_moves_a_plugin_pinned_to_an_older_tag_to_the_release() {
         true,
     );
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
@@ -1226,7 +1260,7 @@ fn on_a_terminal_yes_moves_a_plugin_pinned_to_an_older_tag_to_the_release() {
     let ours = shipped_plugin_version();
     assert!(
         said.contains(&format!(
-            "Reinstall loopherd's herdr plugin at v0.2.0 (installed 0.1.1, this release {ours})? [Y/n]"
+            "Installs it again at v0.2.0: you have 0.1.1, this release has {ours}. Reinstall it? [Y/n]"
         )),
         "{said}"
     );
@@ -1248,7 +1282,7 @@ fn on_a_terminal_yes_moves_a_plugin_from_the_default_branch_to_the_release() {
         true,
     );
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
@@ -1267,19 +1301,17 @@ fn a_failed_move_to_the_release_leaves_the_old_plugin_and_says_how_to_move_it() 
     release.herdr_lists_plugin("0.1.1", "github");
     release.herdr_install_ends("failed");
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
 
     assert!(
-        said.contains(
-            "install: herdr plugin reinstall failed; the rest of the install is unaffected"
-        ),
+        said.contains("x herdr plugin reinstall failed; the rest of the install is unaffected"),
         "{said}"
     );
     assert!(
-        said.contains("install: loopherd's herdr plugin is left at 0.1.1; to move it to v0.2.0: herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0"),
+        said.contains("loopherd's herdr plugin is left at 0.1.1; to move it to v0.2.0: herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0"),
         "{said}"
     );
     assert_eq!(release.herdr_changes(), [INSTALL_AT_RELEASE], "{said}");
@@ -1296,7 +1328,7 @@ fn a_declined_herdr_preview_leaves_the_old_plugin_and_says_so() {
     release.herdr_lists_plugin("0.1.1", "github");
     release.herdr_install_ends("declined");
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
@@ -1322,7 +1354,7 @@ fn a_herdr_that_cant_install_at_a_ref_updates_an_older_plugin() {
         false,
     );
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
@@ -1330,7 +1362,7 @@ fn a_herdr_that_cant_install_at_a_ref_updates_an_older_plugin() {
     let ours = shipped_plugin_version();
     assert!(
         said.contains(&format!(
-            "Update loopherd's herdr plugin (installed 0.1.1, this release {ours})? [Y/n]"
+            "Updates it: you have 0.1.1, this release has {ours}. Update it? [Y/n]"
         )),
         "{said}"
     );
@@ -1347,12 +1379,12 @@ fn on_a_terminal_no_leaves_an_older_herdr_plugin() {
     release.agents_and_skills_installed();
     release.herdr_lists_plugin("0.1.1", "github");
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\nn\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
 
-    assert!(said.contains("skipped loopherd's herdr plugin"), "{said}");
+    assert!(said.contains("Reinstall it? [Y/n] - skipped"), "{said}");
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
 }
 
@@ -1382,13 +1414,13 @@ fn on_a_terminal_a_current_newer_or_linked_herdr_plugin_is_left_as_is() {
         release.agents_and_skills_installed();
         release.herdr_lists_plugin(version, kind);
 
-        let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+        let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\n") else {
             eprintln!("skipped: needs util-linux script");
             return;
         };
 
         assert!(said.contains(&line), "{line}\n---\n{said}");
-        assert!(!said.contains("Update loopherd's herdr plugin"), "{said}");
+        assert!(!said.contains("Update it?"), "{said}");
         assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
     }
 }
@@ -1403,7 +1435,7 @@ fn on_a_terminal_a_plugin_from_a_fork_is_not_moved_to_the_release() {
         true,
     );
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "y\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
@@ -1414,10 +1446,7 @@ fn on_a_terminal_a_plugin_from_a_fork_is_not_moved_to_the_release() {
         ),
         "{said}"
     );
-    assert!(
-        !said.contains("Reinstall loopherd's herdr plugin"),
-        "{said}"
-    );
+    assert!(!said.contains("Reinstall it?"), "{said}");
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
 }
 
@@ -1435,6 +1464,8 @@ fn on_a_terminal_an_update_offers_nothing_and_plays_no_splash() {
 
     assert!(!said.contains(ALT_SCREEN), "{said}");
     assert!(!said.contains("[y/N]"), "{said}");
+    assert!(!said.contains(" of 4"), "{said}");
+    assert!(said.contains("sections=[]"), "{said}");
     assert!(!said.contains("skipped"), "{said}");
     assert!(!release.agents_dir().exists(), "{said}");
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
@@ -1451,7 +1482,7 @@ fn an_update_says_once_that_it_offers_nothing() {
     let out = release.install(&[UPDATING]);
 
     assert!(out.status.success(), "{out:?}");
-    let said = String::from_utf8_lossy(&out.stdout);
+    let said = flat(&out.stdout);
     let line = "install: updating without offering the extras (LOOPHERD_UPDATE=1); for a fresh install's offers, run without it";
     assert_eq!(said.matches(line).count(), 1, "{said}");
 }
@@ -1507,7 +1538,7 @@ fn on_a_terminal_yes_installs_the_herdr_plugin_at_the_installed_release() {
     let release = Release::new("Linux", "x86_64");
     release.herdr_without_plugin(true);
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\nn\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\nn\ny\nn\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
@@ -1524,7 +1555,7 @@ fn a_herdr_that_cant_install_at_a_ref_installs_the_default_branch_and_says_so() 
     let release = Release::new("Linux", "x86_64");
     release.herdr_without_plugin(false);
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\ny\nn\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "n\nn\ny\nn\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
@@ -1552,14 +1583,16 @@ fn a_release_install_on_a_too_old_herdr_warns_skips_the_herdr_offers_and_install
         return;
     };
 
-    assert!(said.contains(HERDR_TOO_OLD), "{said}");
     assert!(
-        said.contains("skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again"),
+        said.contains(
+            "herdr ---- - skipped: herdr 0.8.2 is older than 0.9.5, the oldest loopherd supports \
+             Upgrade herdr and restart its server; then run this installer again"
+        ),
         "{said}"
     );
     assert!(!said.contains(HERDR_OFFERS_SKIPPED_NO_TERMINAL), "{said}");
-    assert!(!said.contains("herdr plugin at"), "{said}");
-    assert!(!said.contains("Add herdr key bindings"), "{said}");
+    assert!(!said.contains("herdr plugin ("), "{said}");
+    assert!(!said.contains("Key bindings ("), "{said}");
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
     for name in AGENTS {
         assert!(
@@ -1650,7 +1683,7 @@ fn with_a_terminal_for_stdin_the_too_old_herdr_skip_doesnt_ask_for_one() {
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     assert!(
-        said.lines().any(|line| line == "skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again"),
+        said.ends_with("skipped loopherd's herdr plugin and herdr key bindings until herdr is upgraded; then run this installer again"),
         "{said}"
     );
 }
@@ -1700,6 +1733,7 @@ fn without_jq_a_fresh_install_on_a_supported_herdr_says_nothing_of_upgrading_it(
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     assert!(said.contains(NEEDS_JQ), "{said}");
+    assert!(said.contains(HERDR_NEEDS_JQ), "{said}");
     assert!(!said.contains(UNTIL_HERDR_IS_UPGRADED), "{said}");
     assert_eq!(release.herdr_changes(), Vec::<String>::new(), "{said}");
 }
@@ -1745,14 +1779,22 @@ fn release_summary(
 ) -> String {
     let home = release.home.display();
     let extra = |label: &str, said: &str, add: &str, remove: &str| match said {
-        "yes" => format!("  {label}: yes; to remove: {remove}"),
-        _ => format!("  {label}: {said}; to add: {add}"),
+        "yes" => format!("{label} yes remove: {remove}"),
+        _ => format!("{label} {said} add: {add}"),
     };
     [
-        "install: summary".to_string(),
-        format!("  binary: {home}/.local/bin/loopherd; to update: loopherd update"),
-        format!("  hooks: no, in {home}/.claude/settings.json; to add: loopherd install-hook"),
-        extra("agent types", agents, "run the installer again on a terminal", "see loopherd docs install"),
+        "---- Summary ----".to_string(),
+        format!("binary installed update: loopherd update {home}/.local/bin/loopherd"),
+        format!("hooks no add: loopherd install-hook in {home}/.claude/settings.json"),
+        extra(
+            "agent types",
+            agents,
+            match agents {
+                "no" => "run the installer again",
+                _ => "run the installer again it asks on a terminal",
+            },
+            "see loopherd docs install",
+        ),
         extra(
             "mattpocock-skills plugin",
             agents,
@@ -1765,13 +1807,25 @@ fn release_summary(
             "herdr plugin install junderdo/loopherd/herdr-plugin --ref v0.2.0",
             "herdr plugin uninstall loopherd",
         ),
-        extra("herdr key bindings", keys, "loopherd install-herdr-keys", "loopherd install-herdr-keys --remove"),
-        extra("allow rules", allows, "loopherd install-allows", "loopherd install-allows --remove"),
-        "  handoff limits: limit default, shepherd default, window from each model; to change: loopherd setup --context".to_string(),
-        "  startup revive: off; to change: loopherd setup --revive-on-startup".to_string(),
-        "install: next: loopherd start\n".to_string(),
+        extra(
+            "herdr key bindings",
+            keys,
+            "loopherd install-herdr-keys",
+            "loopherd install-herdr-keys --remove",
+        ),
+        extra(
+            "allow rules",
+            allows,
+            "loopherd install-allows",
+            "loopherd install-allows --remove",
+        ),
+        "handoff limits limit default change: loopherd setup --context \
+         shepherd default window from each model"
+            .to_string(),
+        "startup revive off change: loopherd setup --revive-on-startup".to_string(),
+        DOCTOR_FAILS.to_string(),
     ]
-    .join("\n")
+    .join(" ")
 }
 
 #[test]
@@ -1783,10 +1837,7 @@ fn piped_install_prints_a_summary_of_each_choice_before_next_and_doctor() {
     let said = text(&out);
     assert!(out.status.success(), "{said}");
     let block = release_summary(&release, "skipped", "skipped", "skipped", "skipped");
-    assert!(
-        said.contains(&format!("{block}{DOCTOR_FAILS}")),
-        "{block}\n---\n{said}"
-    );
+    assert!(said.contains(&block), "{block}\n---\n{said}");
 }
 
 #[test]
@@ -1803,7 +1854,6 @@ fn enter_through_install_on_a_terminal_installs_the_herdr_plugin_and_summarises_
 
     assert_eq!(release.herdr_changes(), [INSTALL_AT_RELEASE], "{said}");
     let block = release_summary(&release, "yes", "yes", "no", "no");
-    let said = said.replace('\r', "");
     assert!(said.contains(&block), "{block}\n---\n{said}");
 }
 
@@ -1813,13 +1863,13 @@ fn enter_through_install_on_a_terminal_installs_the_skills_plugin() {
     release.claude_without_skills();
 
     // No herdr, so the agent types, the skills and the allow rules are asked.
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "\n\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "\n\n\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
 
     assert!(
-        said.contains("Install the mattpocock-skills plugin (mattpocock-skills@claude-plugins-official)? [Y/n]"),
+        said.contains("Adds the mattpocock-skills plugin to Claude Code. Install it? [Y/n]"),
         "{said}"
     );
     assert_eq!(
@@ -1831,9 +1881,9 @@ fn enter_through_install_on_a_terminal_installs_the_skills_plugin() {
         "{said}"
     );
     assert!(!release.agents_dir().exists(), "{said}");
-    assert!(said.contains("  agent types: no; to add: "), "{said}");
+    assert!(said.contains(" agent types no add: "), "{said}");
     assert!(
-        said.contains("  mattpocock-skills plugin: yes; to remove: "),
+        said.contains(" mattpocock-skills plugin yes remove: "),
         "{said}"
     );
 }
@@ -1847,7 +1897,7 @@ fn an_update_summarises_the_extras_as_not_offered() {
     let said = text(&out);
     assert!(
         said.contains(
-            "  agent types: not offered; to add: run the installer again on a terminal\n"
+            " agent types not offered add: run the installer again it asks on a terminal "
         ),
         "{said}"
     );
@@ -1861,13 +1911,13 @@ fn a_herdr_plugin_install_that_fails_is_summarised_as_failed() {
     fs::write(release.herdr_listing(), r#"{"result":{"plugins":[]}}"#).unwrap();
     release.herdr_install_ends("failed");
 
-    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "\n\n") else {
+    let Some(said) = release.install_on_terminal(&[NO_SPLASH], "\n\n\n") else {
         eprintln!("skipped: needs util-linux script");
         return;
     };
 
     assert!(
-        said.contains("  herdr plugin: failed; to add: herdr plugin install"),
+        said.contains(" herdr plugin failed add: herdr plugin install"),
         "{said}"
     );
 }
@@ -1920,7 +1970,8 @@ fn the_release_gate_fails_an_install_whose_setup_fails() {
 
     let said = text(&out);
     assert_eq!(out.status.code(), Some(1), "{said}");
-    let failures: Vec<&str> = said.lines().filter(|l| l.contains("FAILED:")).collect();
+    let gate = raw(&out);
+    let failures: Vec<&str> = gate.lines().filter(|l| l.contains("FAILED:")).collect();
     assert_eq!(
         failures,
         [
@@ -1970,7 +2021,8 @@ fn the_release_gate_fails_a_failed_setup_whose_failure_line_is_split_or_reworded
         let said = text(&out);
         assert!(!said.contains("install: setup failed;"), "{said}");
         assert_eq!(out.status.code(), Some(1), "{said}");
-        let failures: Vec<&str> = said.lines().filter(|l| l.contains("FAILED:")).collect();
+        let gate = raw(&out);
+        let failures: Vec<&str> = gate.lines().filter(|l| l.contains("FAILED:")).collect();
         assert_eq!(
             failures,
             ["install-test: FAILED: loopherd setup exits 0 (it gave: 1)"],

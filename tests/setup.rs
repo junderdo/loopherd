@@ -4,10 +4,13 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/terminal.rs"]
 mod terminal;
 
 use fakes::executable;
+use flat::flat;
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -150,14 +153,14 @@ fn a_first_setup_asks_the_lead_switches_then_the_limits_but_not_the_window() {
     };
 
     assert!(
-        out.contains("merge: merge a PR its reviewer verified? [y/N]"),
+        out.contains("Lets a lead merge a PR its reviewer verified.\n\n  Turn it on? [y/N]"),
         "{out}"
     );
-    assert!(!out.contains("context_window: "), "{out}");
+    assert!(!out.contains("Window?"), "{out}");
     assert!(out.contains("[250000]"), "{out}");
     assert!(out.contains("over the cap of 800000"), "{out}");
     assert!(
-        out.contains("shepherd.context_limit: ") && out.contains("[500000]"),
+        out.contains("Shepherd's handoff limit") && out.contains("[500000]"),
         "{out}"
     );
     let values = config.values();
@@ -168,9 +171,142 @@ fn a_first_setup_asks_the_lead_switches_then_the_limits_but_not_the_window() {
     assert_eq!(int(&values, "context_window"), None);
     assert_eq!(int(&values, "default_context_limit"), Some(500_000));
     assert_eq!(int(&values, "shepherd.context_limit"), None);
-    assert!(!out.contains("set shepherd.context_limit"), "{out}");
     let text = config.text().unwrap();
     assert!(text.starts_with("# mine\n"), "{text}");
+}
+
+/// Each section heading's title, as drawn or in plain ASCII.
+fn headings(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter_map(|l| l.strip_prefix("── ").or_else(|| l.strip_prefix("---- ")))
+        .map(|l| l.trim_end_matches(['─', '-', ' ']))
+        .collect()
+}
+
+/// A fresh install's setup, with `sections` as the installer says its offers
+/// went, in a UTF-8 locale but for what `env` changes.
+fn installers_setup(
+    config: &Config,
+    sections: &str,
+    answers: &str,
+    env: &[(&str, &str)],
+) -> Option<String> {
+    on_terminal(&setup_command(&["--skip-lead-defaults"]), answers, |cmd| {
+        config.env(cmd);
+        cmd.env("LC_ALL", "C.UTF-8")
+            .env("TERM", "xterm")
+            .env_remove("NO_COLOR")
+            .env("LOOPHERD_INSTALL_SECTIONS", sections)
+            .envs(env.iter().copied());
+    })
+}
+
+#[test]
+fn a_fresh_installs_setup_is_sections_three_and_four_with_each_answers_result() {
+    let config = Config::new(None);
+
+    let Some(out) = installers_setup(&config, "asked", "\n\n\n", &[("NO_COLOR", "1")]) else {
+        return;
+    };
+
+    // Typed ahead, each Enter echoes before the first line, not after its question.
+    assert_eq!(
+        out.trim_start(),
+        "\
+── 3 of 4 · Handoffs ────────────────────────────────
+
+  Handoff limit (default: 250000 tokens)
+  Past it, a member or lead writes a handoff and starts a fresh session,
+  unless its herd file sets its own. Saved as default_context_limit.
+  Give tokens (250000, 250k, 1.5M) or a percentage of each model's window.
+
+  Limit? [250000]   ✓ 250,000 tokens
+
+  Shepherd's handoff limit (default: 250000 tokens)
+  The same for the shepherd. Enter leaves it following the limit above;
+  a number is saved as shepherd.context_limit.
+
+  Limit? [250000]   ✓ 250,000 tokens
+
+── 4 of 4 · After a restart ─────────────────────────
+
+  Resume members (optional)
+  After herdr restarts, each lead's broker starts whatever you answer. On,
+  loopherd also resumes the members herdr didn't bring back and prompts the
+  leads to watch again. Saved as revive_on_startup.
+
+  Turn it on? [y/N]   ✓ off
+"
+    );
+}
+
+#[test]
+fn a_fresh_install_says_why_a_section_asks_nothing() {
+    let config = Config::new(Some(
+        "default_context_limit = 300000\n[herdr_plugin]\nrevive_on_startup = true\n",
+    ));
+
+    let Some(out) = installers_setup(&config, "bash", "", &[("LC_ALL", "C"), ("NO_COLOR", "1")])
+    else {
+        return;
+    };
+
+    assert_eq!(
+        out.trim_start(),
+        "\
+---- 1 of 4: Claude Code ----
+
+  - skipped: needs bash
+
+---- 2 of 4: herdr ----
+
+  - skipped: needs bash
+
+---- 3 of 4: Handoffs ----
+
+  + already set; to change it: loopherd setup --context
+
+---- 4 of 4: After a restart ----
+
+  + already set; to change it: loopherd setup --revive-on-startup
+"
+    );
+}
+
+#[test]
+fn setup_colours_its_marks_only_where_the_terminal_takes_colour() {
+    for (env, colour) in [
+        (&[][..], true),
+        (&[("NO_COLOR", "1")], false),
+        (&[("TERM", "dumb")], false),
+    ] {
+        let config = Config::new(None);
+        let Some(out) = installers_setup(&config, "asked", "\n\n\n", env) else {
+            return;
+        };
+        assert_eq!(out.contains('\x1b'), colour, "{env:?}: {out:?}");
+        assert!(
+            out.lines().all(|l| l.chars().count() <= 80) || colour,
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn setup_by_hand_has_the_same_sections_unnumbered() {
+    let config = Config::new(None);
+
+    let Some(out) = config.setup_on_terminal(&[], "") else {
+        return;
+    };
+
+    let plain = out.replace("\x1b[1m", "").replace("\x1b[0m", "");
+    assert_eq!(
+        headings(&plain),
+        ["Lead defaults", "Handoffs", "After a restart"],
+        "{out}"
+    );
+    assert!(plain.contains("  merge (optional)\n"), "{out}");
 }
 
 #[test]
@@ -184,13 +320,11 @@ fn enter_saves_an_unset_default_limit_but_leaves_the_shepherd_following_it() {
 
     assert!(!out.contains("merge a PR"), "{out}");
     assert!(
-        out.contains("default_context_limit: ")
+        out.contains("Handoff limit")
             && out.contains("[250000]")
-            && out.contains("= 250,000 tokens"),
+            && out.contains(" 250,000 tokens"),
         "{out}"
     );
-    assert!(out.contains("set default_context_limit = 250000"), "{out}");
-    assert!(!out.contains("set shepherd.context_limit"), "{out}");
     let values = config.values();
     assert_eq!(int(&values, "context_window"), None);
     assert_eq!(int(&values, "default_context_limit"), Some(250_000));
@@ -209,10 +343,9 @@ fn enter_keeps_a_limit_already_set_and_writes_no_shepherd_limit() {
     };
 
     assert!(
-        out.contains("shepherd.context_limit: ") && out.contains("[300000]"),
+        out.contains("Shepherd's handoff limit") && out.contains("[300000]"),
         "{out}"
     );
-    assert!(!out.contains("set "), "{out}");
     assert_eq!(config.text().unwrap(), text);
 }
 
@@ -225,7 +358,7 @@ fn an_unset_shepherd_limit_shows_the_percentage_it_follows() {
         return;
     };
 
-    let (_, shepherd) = out.split_once("shepherd.context_limit: ").unwrap();
+    let (_, shepherd) = out.split_once("Shepherd's handoff limit").unwrap();
     assert!(shepherd.contains("[65%]"), "{out}");
     assert_eq!(config.text().unwrap(), text);
 }
@@ -244,14 +377,10 @@ fn enter_on_an_unset_limit_shows_and_saves_tokens_at_a_set_window() {
         };
 
         assert!(
-            out.contains("default_context_limit: ") && out.contains(shown),
+            out.contains("Handoff limit") && out.contains(shown),
             "{out}"
         );
         assert!(!out.contains("%]"), "{out}");
-        assert!(
-            out.contains(&format!("set default_context_limit = {tokens}")),
-            "{out}"
-        );
         let values = config.values();
         assert_eq!(int(&values, "context_window"), Some(window));
         assert_eq!(int(&values, "default_context_limit"), Some(tokens));
@@ -262,9 +391,9 @@ fn enter_on_an_unset_limit_shows_and_saves_tokens_at_a_set_window() {
 #[test]
 fn enter_on_an_unset_limit_saves_a_percentage_only_where_the_cap_is_under_the_floor() {
     for (window, shown, echoed, saved) in [
-        (10_000, "[80%]", "= 8,000 tokens", "80%"),
-        (12_499, "[80%]", "= 9,996 tokens", "80%"),
-        (12_500, "[10000]", "= 10,000 tokens", "10000"),
+        (10_000, "[80%]", " 8,000 tokens", "80%"),
+        (12_499, "[80%]", " 9,996 tokens", "80%"),
+        (12_500, "[10000]", " 10,000 tokens", "10000"),
     ] {
         let config = Config::new(Some(&format!("context_window = {window}\n")));
 
@@ -272,18 +401,14 @@ fn enter_on_an_unset_limit_saves_a_percentage_only_where_the_cap_is_under_the_fl
             return;
         };
 
-        let (_, limits) = out.split_once("default_context_limit: ").unwrap();
-        let (limit, shepherd) = limits.split_once("shepherd.context_limit: ").unwrap();
+        let (_, limits) = out.split_once("Handoff limit").unwrap();
+        let (limit, shepherd) = limits.split_once("Shepherd's handoff limit").unwrap();
         for question in [limit, shepherd] {
             assert!(
                 question.contains(shown) && question.contains(echoed),
                 "{out}"
             );
         }
-        assert!(
-            out.contains(&format!("set default_context_limit = {saved}\n")),
-            "{out}"
-        );
         let values = config.values();
         let limit = &values["default_context_limit"];
         match saved.parse() {
@@ -300,7 +425,7 @@ fn after_a_first_setup_taking_every_default_doctor_finds_the_context_limits_set(
     let Some(out) = config.setup_on_terminal(&[], &"\n".repeat(20)) else {
         return;
     };
-    assert!(out.contains("set default_context_limit = 250000"), "{out}");
+    assert!(out.contains(" 250,000 tokens"), "{out}");
 
     let settings = config.dir.join("settings.json");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_loopherd"));
@@ -331,7 +456,9 @@ fn once_every_group_is_set_setup_asks_nothing_until_again() {
         return;
     };
     assert!(
-        out.contains("merge: merge a PR its reviewer verified? [Y/n]"),
+        out.contains(
+            "(recommended)\n  Lets a lead merge a PR its reviewer verified.\n\n  Turn it on? [Y/n]"
+        ),
         "{out}"
     );
     assert!(
@@ -355,10 +482,13 @@ fn context_answers_take_k_m_and_percentages_and_echo_what_they_read() {
         return;
     };
 
-    assert!(out.contains("= 1,000,000 tokens"), "{out}");
-    assert!(out.contains("250000, 250k, 1.5M or 1_000_000"), "{out}");
-    assert!(out.contains("= 650,000 tokens (65% of 1,000,000)"), "{out}");
-    assert!(out.contains("= 300,000 tokens"), "{out}");
+    assert!(out.contains(" 1,000,000 tokens"), "{out}");
+    assert!(
+        flat(&out).contains("250000, 250k, 1.5M or 1_000_000"),
+        "{out}"
+    );
+    assert!(out.contains(" 650,000 tokens (65% of 1,000,000)"), "{out}");
+    assert!(out.contains(" 300,000 tokens"), "{out}");
     let values = config.values();
     assert_eq!(int(&values, "context_window"), Some(1_000_000));
     assert_eq!(values["default_context_limit"].as_str(), Some("65%"));
@@ -393,7 +523,7 @@ fn a_window_too_big_to_save_is_asked_again() {
         out.contains("context_window: 9999999999999999999 is too big"),
         "{out}"
     );
-    assert!(out.contains("= 2,000,000 tokens"), "{out}");
+    assert!(out.contains(" 2,000,000 tokens"), "{out}");
     assert_eq!(int(&config.values(), "context_window"), Some(2_000_000));
 }
 
@@ -426,7 +556,7 @@ fn a_small_percentage_answer_echoes_the_minimum_it_is_floored_at() {
         return;
     };
 
-    assert!(out.contains("= 10,000 tokens (1% of 1,000,000)"), "{out}");
+    assert!(out.contains(" 10,000 tokens (1% of 1,000,000)"), "{out}");
 }
 
 #[test]
@@ -438,7 +568,7 @@ fn a_stored_percentage_over_the_cap_is_shown_as_the_cap() {
     };
 
     assert!(out.contains("[80%]") && !out.contains("[100%]"), "{out}");
-    assert!(out.contains("= 800,000 tokens"), "{out}");
+    assert!(out.contains(" 800,000 tokens"), "{out}");
 }
 
 #[test]
@@ -637,7 +767,7 @@ fn a_percentage_answer_floored_over_the_cap_echoes_the_cap() {
         return;
     };
 
-    assert!(out.contains("= 8,000 tokens (50% of 10,000)"), "{out}");
+    assert!(out.contains(" 8,000 tokens (50% of 10,000)"), "{out}");
     assert_eq!(
         config.values()["default_context_limit"].as_str(),
         Some("50%")
@@ -678,10 +808,10 @@ fn setup_asks_revive_on_startup_while_unset_saying_brokers_start_regardless() {
         };
 
         assert!(
-            out.contains("alive leads' brokers start whatever you answer"),
+            out.contains("each lead's broker starts whatever you answer"),
             "{out}"
         );
-        assert!(out.contains("revive_on_startup: "), "{out}");
+        assert!(out.contains("revive_on_startup"), "{out}");
         assert!(out.contains("[y/N]"), "{out}");
         assert_eq!(revive_on_startup(&config.values()), Some(want), "{out}");
 
@@ -708,7 +838,7 @@ fn the_revive_on_startup_flag_sets_it_without_asking_or_asks_alone() {
         return;
     };
     assert!(
-        out.contains("revive_on_startup: ") && out.contains("[Y/n]"),
+        out.contains("Resume members") && out.contains("[Y/n]"),
         "{out}"
     );
     assert!(!out.contains("merge a PR"), "{out}");
@@ -777,7 +907,7 @@ fn setup_names_the_package_when_claude_code_has_no_seccomp_filter_and_installs_n
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");
     assert!(
-        stdout.contains(
+        flat(stdout.as_bytes()).contains(
             "note: Claude Code's sandbox can't block Unix sockets here (Claude Code finds no \
              seccomp filter to block them with), so a sandboxed lead can reach herdr, your ssh \
              agent and WSL2's Windows interop; to close them: npm install -g \

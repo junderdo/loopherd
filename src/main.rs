@@ -42,6 +42,7 @@ mod lfs_lock;
 mod line_ending;
 mod lock;
 mod lock_wait;
+mod look;
 mod matching;
 mod merge_alert;
 mod merge_guard;
@@ -3460,7 +3461,8 @@ fn run_install_summary(args: InstallSummaryArgs) -> Result<i32> {
         extras: &extras,
         allows: install_allows::present(&hooks_file),
     };
-    install_summary::lines(&install, &config_path()?)
+    let look = look::Look::new(std::io::stdout().is_terminal(), dirs::env);
+    install_summary::lines(&install, &config_path()?, &look)
         .iter()
         .for_each(|line| println!("{line}"));
     Ok(0)
@@ -3470,6 +3472,10 @@ fn run_setup(args: SetupArgs) -> Result<i32> {
     let paths = Paths::from_env()?;
     let mut terminal =
         platform::terminal().map(|(input, output)| (std::io::BufReader::new(input), output));
+    // Bytes written to `CONOUT$` are read in the console's code page, so only
+    // through std, which writes a console UTF-16, do the drawn lines survive.
+    let mut stderr = std::io::stderr();
+    let through_std = cfg!(windows) && stderr.is_terminal();
     let lines = setup::setup(
         setup::Request {
             paths: &paths,
@@ -3478,20 +3484,35 @@ fn run_setup(args: SetupArgs) -> Result<i32> {
             lead_defaults: args.lead_defaults,
             context: args.context,
             revive_on_startup: args.revive_on_startup,
+            sections: std::env::var(setup::SECTIONS)
+                .ok()
+                .filter(|s| !s.is_empty()),
         },
-        terminal
-            .as_mut()
-            .map(|(input, output)| setup::Tty { input, output }),
+        terminal.as_mut().map(|(input, output)| setup::Tty {
+            input,
+            output: match through_std {
+                true => &mut stderr,
+                false => output,
+            },
+            look: look::Look::new(cfg!(unix) || through_std, dirs::env),
+        }),
     )?;
-    lines.iter().for_each(|line| println!("{line}"));
+    lines
+        .iter()
+        .for_each(|line| println!("{}", look::wrapped("", line)));
     if let Ok(sandbox::Sockets::Open(sandbox::Unavailable { why, fix })) =
         sandbox::probe(&dirs::lasting(dirs::env))
     {
-        println!(
+        // One that fits a line may be a command to paste.
+        let fix = match fix.chars().count() {
+            ..=80 => look::whole(&fix),
+            _ => fix,
+        };
+        let note = format!(
             "note: Claude Code's sandbox can't block Unix sockets here ({why}), so a sandboxed \
-             lead can reach herdr, your ssh agent and WSL2's Windows interop; to close them: \
-             {fix}"
+             lead can reach herdr, your ssh agent and WSL2's Windows interop; to close them: {fix}"
         );
+        println!("\n{}", look::wrapped("", &note));
     }
     Ok(0)
 }
@@ -7209,7 +7230,8 @@ fn run_install_hook(
     match outcome {
         install_hook::Outcome::Unchanged => println!("{} already up to date", settings.display()),
         install_hook::Outcome::Changed { backup } => {
-            println!("{done} {}", settings.display());
+            let done = format!("{done} {}", look::whole(&settings.display().to_string()));
+            println!("{}", look::wrapped("", &done));
             if let Some(backup) = backup {
                 println!("backup {}", backup.display());
             }

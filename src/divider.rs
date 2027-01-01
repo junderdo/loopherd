@@ -8,7 +8,12 @@ const WIDTH: usize = 53;
 /// `── <title> ──…`, or `---- <title> ----` where `var` names a locale that
 /// isn't UTF-8 or a dumb terminal.
 pub fn divider(title: &str, var: impl Fn(&str) -> Option<OsString>) -> String {
-    if !draws_lines(var) {
+    divider_in(title, draws_lines(var))
+}
+
+/// A divider for a caller that already knows whether `lines` can be drawn.
+pub fn divider_in(title: &str, lines: bool) -> String {
+    if !lines {
         return format!("---- {title} ----");
     }
     let start = format!("── {title} ");
@@ -16,7 +21,8 @@ pub fn divider(title: &str, var: impl Fn(&str) -> Option<OsString>) -> String {
     start + &"─".repeat(rest)
 }
 
-fn draws_lines(var: impl Fn(&str) -> Option<OsString>) -> bool {
+/// Whether the locale is UTF-8 and the terminal not a dumb one.
+pub fn draws_lines(var: impl Fn(&str) -> Option<OsString>) -> bool {
     let set = |name: &str| var(name).filter(|v| !v.is_empty());
     if set("TERM").is_some_and(|term| term == "dumb") {
         return false;

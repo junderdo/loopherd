@@ -5,11 +5,14 @@
 
 mod common;
 mod fakes;
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/terminal.rs"]
 mod terminal;
 
 use common::feed_stdin;
 use fakes::{copied, executable};
+use flat::flat;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -139,6 +142,8 @@ impl Sandbox {
             .env("PATH", &self.path)
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("XDG_STATE_HOME")
+            .env("NO_COLOR", "1")
+            .env("LC_ALL", "C")
             .env("LOOPHERD_CONFIG_DIR", self.config());
         let out = terminal::output_typing(&mut cmd, typed);
         assert!(out.status.success(), "{out:?}");
@@ -211,25 +216,15 @@ fn install_replaces_an_installed_binary_that_differs_from_the_build() {
 }
 
 #[test]
-fn install_prints_a_failing_doctor_last_and_still_succeeds() {
+fn install_ends_on_the_next_step_after_a_failing_doctor_and_still_succeeds() {
     let sandbox = Sandbox::new(false);
 
     let out = sandbox.install(&["--no-extras", "--settings", "/tmp/s.json"]);
 
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.trim_end().ends_with(DOCTOR_FAILS), "{stdout}");
-}
-
-#[test]
-fn install_names_loopherd_start_next_before_doctor() {
-    let sandbox = Sandbox::new(false);
-
-    let out = sandbox.install(&["--no-extras", "--settings", "/tmp/s.json"]);
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains(&format!("install: next: loopherd start\n{DOCTOR_FAILS}")),
+        stdout.ends_with(&format!("\n{DOCTOR_FAILS}\n\nNext: loopherd start\n")),
         "{stdout}"
     );
 }
@@ -246,23 +241,29 @@ fn source_summary(
 ) -> String {
     let s = settings.display();
     let dir = settings.parent().unwrap().display();
-    let bin = sandbox.installed();
     [
-        "install: summary".to_string(),
-        format!("  binary: {}; to update: loopherd update", bin.display()),
-        format!("  hooks: no, in {s}; to add: loopherd install-hook --settings {s}"),
-        format!("  agent types: {agents}; to add: scripts/install --with-agents --settings {s}"),
+        "---- Summary ----".to_string(),
         format!(
-            "  mattpocock-skills plugin: yes; to remove: CLAUDE_CONFIG_DIR={dir} claude plugin uninstall mattpocock-skills@claude-plugins-official"
+            "binary installed update: loopherd update {}",
+            sandbox.installed().display()
         ),
-        format!("  herdr plugin: {herdr}; to add: scripts/install --with-herdr-plugin"),
-        format!("  herdr key bindings: {herdr}; to add: loopherd install-herdr-keys"),
-        format!("  allow rules: {allows}; to add: loopherd install-allows --settings {s}"),
-        "  handoff limits: limit default, shepherd default, window from each model; to change: loopherd setup --context".to_string(),
-        "  startup revive: off; to change: loopherd setup --revive-on-startup".to_string(),
-        "install: next: loopherd start\n".to_string(),
+        format!("hooks no add: loopherd install-hook --settings {s} in {s}"),
+        format!("agent types {agents} add: scripts/install --with-agents --settings {s}"),
+        format!(
+            "mattpocock-skills plugin yes remove: CLAUDE_CONFIG_DIR={dir} claude plugin \
+             uninstall mattpocock-skills@claude-plugins-official"
+        ),
+        format!("herdr plugin {herdr} add: scripts/install --with-herdr-plugin"),
+        format!("herdr key bindings {herdr} add: loopherd install-herdr-keys"),
+        format!("allow rules {allows} add: loopherd install-allows --settings {s}"),
+        "handoff limits limit default change: loopherd setup --context \
+         shepherd default window from each model"
+            .to_string(),
+        "startup revive off change: loopherd setup --revive-on-startup".to_string(),
+        DOCTOR_FAILS.to_string(),
+        "Next: loopherd start".to_string(),
     ]
-    .join("\n")
+    .join(" ")
 }
 
 #[test]
@@ -273,12 +274,9 @@ fn piped_install_prints_a_summary_of_each_choice_before_next_and_doctor() {
     let out = sandbox.install(&["--settings", settings.to_str().unwrap()]);
 
     assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     let block = source_summary(&sandbox, &settings, "skipped", "skipped", "skipped");
-    assert!(
-        stdout.contains(&format!("{block}{DOCTOR_FAILS}")),
-        "{block}\n---\n{stdout}"
-    );
+    assert!(stdout.contains(&block), "{block}\n---\n{stdout}");
 }
 
 #[test]
@@ -293,7 +291,152 @@ fn enter_through_install_on_a_terminal_summarises_the_defaults() {
     };
 
     let block = source_summary(&sandbox, &settings, "no", "skipped", "no");
+    let stdout = flat(&stdout);
     assert!(stdout.contains(&block), "{block}\n---\n{stdout}");
+}
+
+/// A fresh install with the real binary on a pty in a UTF-8 locale, but for
+/// what `env` changes, pressing Enter at every question, or None where
+/// util-linux `script` isn't available.
+fn fresh_install(env: &[(&str, &str)]) -> Option<String> {
+    let sandbox = Sandbox::new(false);
+    let built = sandbox.dir.path().join("target/release/loopherd");
+    fs::remove_file(&built).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_loopherd"), &built).unwrap();
+    // An herdr that lists no plugin until it installs one, and has no server.
+    let plugin = sandbox.dir.path().join("plugin-installed");
+    executable(
+        &sandbox.fake_bin.join("herdr"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  --version) echo 'herdr 99.0.0' ;;\n  'plugin install '*) : >'{plugin}' ;;\n  'plugin list'*) if [ -e '{plugin}' ]; then echo '{{\"result\":{{\"plugins\":[{{\"plugin_id\":\"loopherd\"}}]}}}}'; else echo '{{\"result\":{{\"plugins\":[]}}}}'; fi ;;\n  *) exit 1 ;;\nesac\n",
+            plugin = plugin.display()
+        ),
+    );
+    let mut cmd = pty(&format!("exec {INSTALL} --no-splash"))?;
+    cmd.env("HOME", &sandbox.home)
+        .env("PATH", &sandbox.path)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("NO_COLOR")
+        .env("XDG_STATE_HOME", sandbox.dir.path().join("state"))
+        .env("LOOPHERD_CONFIG_DIR", sandbox.config())
+        .env("LOOPHERD_BROKER_LEASH_PID", std::process::id().to_string())
+        .env("TERM", "xterm")
+        .env("LC_ALL", "C.UTF-8")
+        .envs(env.iter().copied());
+    let out = terminal::output_typing(&mut cmd, &"\n".repeat(7));
+    assert!(out.status.success(), "{out:?}");
+    Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
+}
+
+/// Asserts that `out` holds `parts` in that order.
+fn assert_in_order(out: &str, parts: &[&str]) {
+    let mut at = 0;
+    for part in parts {
+        let found = out[at..].find(part);
+        at += found.unwrap_or_else(|| panic!("{part:?} isn't next in\n{out}")) + part.len();
+    }
+}
+
+#[test]
+fn a_fresh_install_on_a_terminal_is_four_sections_the_summary_doctor_and_the_next_step() {
+    let Some(out) = fresh_install(&[("NO_COLOR", "1")]) else {
+        return;
+    };
+
+    assert_in_order(
+        &out,
+        &[
+            "\n\n── 1 of 4 · Claude Code ─────",
+            "\n\n  Agent types (optional)\n",
+            "\n\n  Install them? [y/N] ",
+            "  - skipped\n",
+            "  ✓ the mattpocock-skills plugin is already installed",
+            "\n\n  Allow rules (optional)\n",
+            "\n\n  Add them? [y/N] ",
+            "  - skipped\n",
+            "\n── 2 of 4 · herdr ─────",
+            "\n\n  herdr plugin (recommended)\n",
+            "\n\n  Install it? [Y/n] ",
+            "  ✓ installed\n",
+            "\n  Key bindings (optional)\n",
+            "\n\n  Add them? [y/N] ",
+            "  - skipped\n",
+            "\n── 3 of 4 · Handoffs ─────",
+            "\n\n  Handoff limit (default: 250000 tokens)\n",
+            "  ✓ 250,000 tokens\n",
+            "\n── 4 of 4 · After a restart ─────",
+            "  ✓ off\n",
+            "\n── Summary ─────",
+            "\ndoctor: ",
+            "\n\nNext: loopherd start\n",
+        ],
+    );
+    assert!(out.ends_with("\n\nNext: loopherd start\n"), "{out}");
+    assert!(!out.contains('\x1b'), "{out:?}");
+    // Doctor's findings are its own, and a command in the summary stays whole.
+    let (sections, _) = out.split_once("── Summary").unwrap();
+    for line in sections.lines().filter(|l| !l.contains("/")) {
+        assert!(line.chars().count() <= 80, "{line}");
+    }
+}
+
+#[test]
+fn a_fresh_install_in_a_plain_locale_or_a_dumb_terminal_draws_in_ascii() {
+    for env in [("LC_ALL", "C"), ("TERM", "dumb")] {
+        let Some(out) = fresh_install(&[env, ("NO_COLOR", "1")]) else {
+            return;
+        };
+
+        assert!(out.is_ascii(), "{env:?}: {out}");
+        assert_in_order(
+            &out,
+            &[
+                "\n---- 1 of 4: Claude Code ----\n",
+                "  - skipped\n",
+                "\n---- 2 of 4: herdr ----\n",
+                "  + installed\n",
+                "\n---- 3 of 4: Handoffs ----\n",
+                "\n---- 4 of 4: After a restart ----\n",
+                "\n---- Summary ----\n",
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_fresh_install_is_coloured_only_where_the_terminal_takes_it() {
+    for (env, colour) in [(("TERM", "xterm"), true), (("TERM", "dumb"), false)] {
+        let Some(out) = fresh_install(&[env]) else {
+            return;
+        };
+        assert_eq!(out.contains("\x1b[1m"), colour, "{env:?}: {out:?}");
+        assert_eq!(out.contains("\x1b[2m-\x1b[0m skipped"), colour, "{out:?}");
+    }
+}
+
+#[test]
+fn without_a_terminal_a_fresh_install_prints_plain_lines_that_say_how_to_add_each_extra() {
+    let sandbox = Sandbox::new(false);
+
+    let out = sandbox.install(&[]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.is_ascii() && !stdout.contains('\x1b'), "{stdout:?}");
+    assert!(
+        !stdout.contains(" of 4") && !stdout.contains('?'),
+        "{stdout}"
+    );
+    for flag in [
+        "--with-agents",
+        "--with-herdr-plugin",
+        "--with-herdr-keys",
+        "--with-allows",
+    ] {
+        assert!(
+            flat(stdout.as_bytes()).contains(&format!("(no terminal); add {flag} to")),
+            "{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -303,7 +446,7 @@ fn install_with_one_extra_summarises_the_others_as_no() {
 
     let out = sandbox.install(&["--with-skills", "--settings", settings.to_str().unwrap()]);
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     let block = source_summary(&sandbox, &settings, "no", "no", "no");
     assert!(stdout.contains(&block), "{block}\n---\n{stdout}");
 }
@@ -314,12 +457,14 @@ fn update_summarises_the_extras_as_not_offered() {
 
     let out = sandbox.install(&["--update", "--settings", "/tmp/s.json"]);
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
-        stdout.contains("  agent types: not offered; to add: scripts/install --with-agents --settings /tmp/s.json\n"),
+        stdout.contains(
+            " agent types not offered add: scripts/install --with-agents --settings /tmp/s.json "
+        ),
         "{stdout}"
     );
-    assert!(stdout.contains("install: next: loopherd start"), "{stdout}");
+    assert!(stdout.contains("Next: loopherd start"), "{stdout}");
 }
 
 #[test]
@@ -332,9 +477,9 @@ fn the_summary_says_agent_types_partly_when_a_file_of_yours_is_kept() {
 
     let out = sandbox.install(&["--with-agents", "--settings", settings.to_str().unwrap()]);
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
-        stdout.contains("  agent types: partly; to add: scripts/install --with-agents"),
+        stdout.contains(" agent types partly add: scripts/install --with-agents"),
         "{stdout}"
     );
 }
@@ -353,9 +498,9 @@ fn the_summary_says_yes_to_allow_rules_the_settings_already_hold() {
 
     let out = sandbox.install(&["--no-extras", "--settings", settings.to_str().unwrap()]);
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
-        stdout.contains("  allow rules: yes; to remove: loopherd install-allows --remove"),
+        stdout.contains(" allow rules yes remove: loopherd install-allows --remove"),
         "{stdout}"
     );
 }
@@ -372,10 +517,10 @@ fn a_config_it_cant_read_leaves_the_rest_of_the_summary() {
 
     let out = sandbox.install(&["--no-extras", "--settings", "/tmp/s.json"]);
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("  agent types: no; to add:"), "{stdout}");
+    let stdout = flat(&out.stdout);
+    assert!(stdout.contains(" agent types no add:"), "{stdout}");
     assert!(
-        stdout.contains("  handoff limits: unreadable ("),
+        stdout.contains(" handoff limits unreadable change: "),
         "{stdout}"
     );
 }
@@ -387,7 +532,7 @@ fn install_remove_prints_no_summary() {
     let out = sandbox.install(&["--remove", "--settings", "/tmp/s.json"]);
 
     assert!(
-        !String::from_utf8_lossy(&out.stdout).contains("install: summary"),
+        !String::from_utf8_lossy(&out.stdout).contains("Summary"),
         "{out:?}"
     );
 }
@@ -399,7 +544,7 @@ fn install_remove_names_no_next_step() {
     let out = sandbox.install(&["--remove", "--settings", "/tmp/s.json"]);
 
     assert!(
-        !String::from_utf8_lossy(&out.stdout).contains("next:"),
+        !String::from_utf8_lossy(&out.stdout).contains("Next:"),
         "{out:?}"
     );
 }
@@ -655,7 +800,7 @@ fn a_linked_worktree_install_records_the_main_checkout_and_the_worktrees_head() 
         )
     );
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains(&format!(
+        flat(&out.stdout).contains(&format!(
             "install: recorded {} for loopherd update, not this tree",
             main.display()
         )),
@@ -703,7 +848,7 @@ fn a_clone_with_a_valid_marker_records_the_checkout_it_names() {
         sandbox.record()
     );
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains(&format!(
+        flat(&out.stdout).contains(&format!(
             "install: recorded {} for loopherd update, not this tree",
             main.display()
         )),
@@ -727,7 +872,7 @@ fn a_marker_less_clone_in_the_trust_ledger_warns_and_records_itself() {
         sandbox.record()
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(&format!(
+        flat(&out.stderr).contains(&format!(
             "{} looks like a loopherd clone with no loopherd.checkout marker",
             clone.display()
         )),
@@ -751,10 +896,7 @@ fn a_second_clone_at_a_worktree_layout_path_records_itself_without_a_note() {
         "{:?}",
         sandbox.record()
     );
-    assert!(
-        !String::from_utf8_lossy(&out.stderr).contains("loopherd clone"),
-        "{out:?}"
-    );
+    assert!(!flat(&out.stderr).contains("loopherd clone"), "{out:?}");
 }
 
 #[test]
@@ -780,7 +922,7 @@ fn a_marker_less_clone_with_a_trust_grant_warns_and_records_itself() {
         sandbox.record()
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("with no loopherd.checkout marker"),
+        flat(&out.stderr).contains("with no loopherd.checkout marker"),
         "{out:?}"
     );
 }
@@ -798,7 +940,7 @@ fn a_marker_less_clone_the_trust_ledger_spells_otherwise_warns() {
 
     assert!(out.status.success(), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("with no loopherd.checkout marker"),
+        flat(&out.stderr).contains("with no loopherd.checkout marker"),
         "{out:?}"
     );
 }
@@ -828,7 +970,7 @@ fn under_git_bash_the_trust_ledger_is_read_from_localappdata() {
 
     assert!(out.status.success(), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("with no loopherd.checkout marker"),
+        flat(&out.stderr).contains("with no loopherd.checkout marker"),
         "{out:?}"
     );
 }
@@ -847,10 +989,7 @@ fn a_marker_less_clone_the_human_made_records_itself_without_a_note() {
         "{:?}",
         sandbox.record()
     );
-    assert!(
-        !String::from_utf8_lossy(&out.stderr).contains("loopherd clone"),
-        "{out:?}"
-    );
+    assert!(!flat(&out.stderr).contains("loopherd clone"), "{out:?}");
 }
 
 #[test]
@@ -954,7 +1093,7 @@ fn a_clone_whose_marker_names_no_checkout_records_itself_with_a_warning() {
         sandbox.record()
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(&format!(
+        flat(&out.stderr).contains(&format!(
             "{} is a loopherd clone of {}, which is not a checkout",
             clone.display(),
             gone.display()
@@ -990,7 +1129,7 @@ fn a_clone_whose_marked_checkout_has_another_origin_records_itself_with_a_warnin
         sandbox.record()
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("whose origin differs"),
+        flat(&out.stderr).contains("whose origin differs"),
         "{out:?}"
     );
 }
@@ -1017,7 +1156,7 @@ fn a_clone_whose_checkout_has_a_relative_local_origin_records_the_checkout() {
         sandbox.record()
     );
     assert!(
-        !String::from_utf8_lossy(&out.stderr).contains("whose origin differs"),
+        !flat(&out.stderr).contains("whose origin differs"),
         "{out:?}"
     );
 }
@@ -1083,7 +1222,7 @@ fn a_bare_repos_worktree_install_records_its_own_tree_with_a_warning() {
         sandbox.record()
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(&format!(
+        flat(&out.stderr).contains(&format!(
             "{} is a worktree of the bare repo",
             worktree.display()
         )),
@@ -1124,7 +1263,7 @@ fn a_separate_git_dir_checkouts_worktree_records_its_own_tree_with_a_warning() {
         sandbox.record()
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(&format!(
+        flat(&out.stderr).contains(&format!(
             "{} is a worktree whose main checkout",
             worktree.display()
         )),
@@ -1177,7 +1316,7 @@ fn a_submodules_worktree_install_records_the_submodules_tree() {
         sandbox.record()
     );
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains(&format!(
+        flat(&out.stdout).contains(&format!(
             "install: recorded {} for loopherd update, not this tree",
             submodule.display()
         )),
@@ -1319,7 +1458,7 @@ fn a_record_it_cant_write_is_warned_about_and_the_install_finishes() {
 
     assert!(out.status.success(), "{out:?}");
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(&format!(
+        flat(&out.stderr).contains(&format!(
             "couldn't record the install in {}/install.toml; loopherd update will refuse",
             sandbox.config().display()
         )),
@@ -1349,7 +1488,7 @@ fn a_read_only_config_dir_keeps_its_old_record_and_the_warning_says_update_would
     fs::set_permissions(sandbox.config(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(sandbox.record().unwrap(), old);
-    let said = String::from_utf8_lossy(&out.stderr);
+    let said = flat(&out.stderr);
     assert!(
         said.contains(&format!(
             "couldn't record the install in {}/install.toml, which still names an earlier install \
@@ -1377,7 +1516,7 @@ fn a_record_it_cant_write_over_is_removed_so_update_refuses() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(sandbox.record(), None);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("loopherd update will refuse"),
+        flat(&out.stderr).contains("loopherd update will refuse"),
         "{out:?}"
     );
 }
@@ -1446,7 +1585,7 @@ fn install_without_jq_stops_before_building() {
         .unwrap();
 
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("needs jq"));
+    assert!(flat(&out.stderr).contains("needs jq"));
     assert!(!sandbox.installed().exists());
 }
 
@@ -1940,6 +2079,10 @@ fn install_without_the_splash_file_still_installs() {
             "/scripts/install-herdr-keys.bash"
         ),
         scripts.join("install-herdr-keys.bash"),
+    );
+    copied(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/install-look.bash"),
+        scripts.join("install-look.bash"),
     );
     let sandbox = Sandbox::new(false);
 
@@ -2636,7 +2779,7 @@ fn update_off_a_terminal_keeps_an_edited_agent_type_with_a_warning() {
         fs::read_to_string(agents.join("builder.md")).unwrap(),
         edited
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(stdout.contains("kept"), "{stdout}");
     assert!(
         stdout.contains("edited since loopherd installed it"),
@@ -2662,10 +2805,7 @@ fn update_with_an_extra_or_a_setup_flag_is_an_error_that_builds_nothing() {
         let out = sandbox.install(&["--update", flag]);
 
         assert_eq!(out.status.code(), Some(2), "{flag}: {out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("--update"),
-            "{flag}: {out:?}"
-        );
+        assert!(flat(&out.stderr).contains("--update"), "{flag}: {out:?}");
         assert!(!sandbox.log.exists(), "{flag}");
         assert!(!sandbox.installed().exists(), "{flag}");
     }

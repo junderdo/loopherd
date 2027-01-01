@@ -186,7 +186,7 @@ fn lead_defaults_alone_asks_again_with_the_current_values_as_defaults() {
     };
 
     assert!(
-        out.contains("merge: merge a PR its reviewer verified? [Y/n]"),
+        out.contains("Lets a lead merge a PR its reviewer verified.\n\n  Turn it on? [Y/n]"),
         "{out}"
     );
     assert!(!out.contains("agent types"), "{out}");

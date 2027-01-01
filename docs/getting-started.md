@@ -22,9 +22,9 @@ cd loopherd
 scripts/install
 ```
 
-Each adds loopherd's Claude hooks and skill; on Linux and macOS the binary
-is `~/.local/bin/loopherd`. [Installing loopherd](install.md) has the
-requirements, the extras each installer offers, and updating.
+Each adds loopherd's Claude hooks and skill, asks what else to add, section by
+section, and ends on `Next: loopherd start`. [Installing loopherd](install.md)
+has the requirements, what each question adds, and where the binary goes.
 
 ## Four terms
 

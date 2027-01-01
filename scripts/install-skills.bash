@@ -38,7 +38,7 @@ skills_plugin_names() {
 skills_list_overlaps() {
   local skills_dir=$1 names name overlaps=()
   if ! names=$(skills_plugin_names); then
-    echo "could not read the $skills_plugin plugin's skill names, so overlaps with $skills_dir are not listed"
+    look_note "could not read the $skills_plugin plugin's skill names, so overlaps with" "=$skills_dir" "are not listed"
     return 0
   fi
   while IFS= read -r name; do
@@ -47,8 +47,8 @@ skills_list_overlaps() {
     fi
   done <<<"$names"
   ((${#overlaps[@]})) || return 0
-  echo "the $skills_plugin plugin has skills named like these of yours; both will load, the plugin's as $skills_plugin:<name>:"
-  printf '%s\n' "${overlaps[@]}"
+  look_note "the $skills_plugin plugin has skills named like these of yours; both will load, the plugin's as $skills_plugin:<name>:"
+  for name in "${overlaps[@]}"; do look_note "=$name"; done
 }
 
 skills_installed() {
@@ -56,48 +56,61 @@ skills_installed() {
     'any(.[]; .id == $id and (.scope == "user" or .scope == "managed"))' >/dev/null 2>&1
 }
 
+# Usage: skills_failed <text>...
+skills_failed() {
+  look_result failed "$([[ -n "$look_sections" ]] && echo failed: || echo install:)" "$@" >&2
+}
+
 # Usage: offer_skills <ask|yes|no|update> <claude config dir> [--name-dir]
 # --name-dir names the config dir in what it prints, for a dir that isn't the human's default.
 # update installs nothing: Claude updates its own plugins, so it only prints how.
 offer_skills() {
-  local want=$1 skills_dir=$2/skills answer where= env=
-  [[ "${3:-}" != --name-dir ]] || where=" in $2" env="CLAUDE_CONFIG_DIR=$2 "
+  local want=$1 skills_dir=$2/skills answer where= env= overlaps
+  [[ "${3:-}" != --name-dir ]] || where="in $2" env="CLAUDE_CONFIG_DIR=$2 "
   [[ "$want" != no ]] || return 0
   if [[ "$want" == update ]]; then
     skills_installed || return 0
-    echo "the $skills_plugin plugin$where updates through Claude: ${env}claude plugin update $skills_id"
+    look_say done "the $skills_plugin plugin" ${where:+"=$where"} "updates through Claude:" "=${env}claude plugin update $skills_id"
     return 0
   fi
   if skills_installed; then
-    echo "the $skills_plugin plugin is already installed$where; left as is"
+    look_say done "the $skills_plugin plugin is already" "=installed${where:+ $where};" "left as is"
     record_extra skills yes
     return 0
   fi
   if [[ "$want" == ask && ! -t 0 ]]; then
-    echo "skipped the $skills_plugin plugin (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-skills to install it}"
+    look_say skipped "skipped the $skills_plugin plugin (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-skills to install it}"
     return 0
   fi
   if ! command -v claude >/dev/null; then
-    echo "skipped the $skills_plugin plugin: no claude CLI on PATH"
+    look_say skipped "skipped the $skills_plugin plugin: no claude CLI on PATH"
     return 0
   fi
-  skills_list_overlaps "$skills_dir"
+  [[ "$want" != ask ]] || look_question "Skills plugin" recommended \
+    "loopherd's herd templates use these skills." \
+    "Adds the $skills_plugin plugin to Claude Code${where:+ $where}."
+  overlaps=$(skills_list_overlaps "$skills_dir")
+  [[ -z "$overlaps" ]] || printf '%s%s\n' "${look_sections:+$'\n'}" "$overlaps"
   if [[ "$want" == ask ]]; then
-    read -r -p "Install the $skills_plugin plugin ($skills_id)$where? [Y/n] " answer || answer=n # Ctrl-D is no
-    [[ "$answer" != [nN]* ]] || { echo "skipped the $skills_plugin plugin"; record_extra skills no; return 0; }
+    look_ask "Install it? [Y/n]" n # Ctrl-D is no
+    [[ "$answer" != [nN]* ]] || { look_result skipped skipped; record_extra skills no; return 0; }
   fi
   # Bun on macOS fails on a terminal stdin (kqueue EINVAL). Neither call asks: the plugin's marketplace entry
   # is not a command source and has no headersHelper. With stdin from /dev/null, either is refused with exit 1.
   if [[ -z "$(skills_marketplace_dir)" ]]; then
     claude plugin marketplace add "$skills_marketplace_repo" </dev/null || {
-      echo "install: could not add the $skills_marketplace_repo marketplace" >&2
+      skills_failed "could not add the $skills_marketplace_repo marketplace"
       return 1
     }
   fi
   claude plugin install "$skills_id" </dev/null || {
-    echo "install: claude plugin install $skills_id failed" >&2
+    skills_failed "=claude plugin install $skills_id" failed
     return 1
   }
-  echo "installed the $skills_plugin plugin$where"
+  if [[ -n "$look_sections" ]]; then
+    look_result done installed
+  else
+    look_result done "installed the $skills_plugin plugin" ${where:+"=$where"}
+  fi
   record_extra skills yes
 }

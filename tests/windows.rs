@@ -4,9 +4,12 @@
 #![cfg(windows)]
 
 mod fakes;
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/pseudoconsole.rs"]
 mod pseudoconsole;
 
+use flat::flat;
 use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -186,8 +189,7 @@ fn the_installers_setup_asks_its_questions_in_a_normal_console() {
 
     assert_eq!(ran.exit_code, Some(0), "{}", ran.shown);
     assert!(
-        ran.shown.contains("Handoffs: past its handoff limit")
-            && !ran.shown.contains("setup asked nothing"),
+        ran.shown.contains("Handoff limit") && !ran.shown.contains("setup asked nothing"),
         "{}",
         ran.shown
     );
@@ -600,7 +602,7 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         ],
     );
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
         succeeded(&out),
         "{stdout}\n{}",
@@ -631,7 +633,7 @@ fn install_ps1_unpacks_the_release_into_its_own_folder_and_puts_bin_on_the_user_
         "{settings}"
     );
     assert!(
-        stdout.contains("install: next: loopherd start") && !stdout.contains("setup failed"),
+        stdout.contains("Next: loopherd start") && !stdout.contains("setup failed"),
         "{stdout}"
     );
     assert_eq!(std::fs::read_to_string(&setup_rc).unwrap(), "0");
@@ -703,20 +705,16 @@ fn install_ps1_runs_plain_setup_once_and_skips_the_summary_for_a_release_without
         ],
     );
 
-    let said = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let said = format!("{} {}", flat(&out.stdout), flat(&out.stderr));
     assert!(succeeded(&out), "{said}");
     let ran = std::fs::read_to_string(&log).unwrap();
     assert_eq!(setups(&ran), ["setup"], "{ran}");
     assert!(
-        said.contains("install: next: loopherd start")
+        said.contains("Next: loopherd start")
             && !said.contains("unexpected argument")
             && !said.contains("setup failed")
             && !said.contains("unrecognized subcommand")
-            && !said.contains("summary"),
+            && !said.contains("Summary"),
         "{said}"
     );
 }
@@ -751,11 +749,7 @@ fn install_ps1_shows_a_setup_that_takes_the_flag_and_exits_2_and_runs_it_once() 
         ],
     );
 
-    let said = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let said = format!("{} {}", flat(&out.stdout), flat(&out.stderr));
     assert!(succeeded(&out), "{said}");
     let ran = std::fs::read_to_string(&log).unwrap();
     assert_eq!(setups(&ran), ["setup --skip-lead-defaults"], "{ran}");
@@ -767,7 +761,7 @@ fn install_ps1_shows_a_setup_that_takes_the_flag_and_exits_2_and_runs_it_once() 
     );
     assert!(
         said.contains("install: setup failed; run loopherd setup")
-            && said.contains("install: next: loopherd start"),
+            && said.contains("Next: loopherd start"),
         "{said}"
     );
 }
@@ -990,7 +984,7 @@ fn install_ps1_runs_the_bash_offers_under_git_bash() {
         &[("LOOPHERD_VERSION", "v0.0.7")],
     );
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
         succeeded(&out),
         "{stdout}\n{}",
@@ -1010,14 +1004,14 @@ fn install_ps1_runs_the_bash_offers_under_git_bash() {
     );
     assert!(installed.join("agents/builder.md").is_file());
     let summary = stdout
-        .find("install: summary")
+        .find("---- Summary ----")
         .unwrap_or_else(|| panic!("{stdout}"));
-    let next = stdout.find("install: next: loopherd start").unwrap();
+    let next = stdout.find("Next: loopherd start").unwrap();
     assert!(summary < next, "{stdout}");
     for line in [
-        "  agent types: skipped; to add: run the installer again on a terminal",
-        "  herdr plugin: skipped; to add: herdr plugin install junderdo/loopherd/herdr-plugin-windows --ref v0.0.7",
-        "  allow rules: skipped; to add: loopherd install-allows",
+        " agent types skipped add: run the installer again it asks on a terminal",
+        " herdr plugin skipped add: herdr plugin install junderdo/loopherd/herdr-plugin-windows --ref v0.0.7",
+        " allow rules skipped add: loopherd install-allows",
     ] {
         assert!(stdout.contains(line), "{line}\n---\n{stdout}");
     }
@@ -1061,7 +1055,7 @@ fn install_ps1_says_to_restart_herdr_s_server_once_the_plugin_is_installed() {
         &[("LOOPHERD_VERSION", "v0.0.7"), ("PATH", &path)],
     );
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
         succeeded(&out),
         "{stdout}\n{}",
@@ -1089,7 +1083,7 @@ fn install_ps1_says_nothing_of_herdr_s_server_when_the_plugin_was_skipped() {
         &[("LOOPHERD_VERSION", "v0.0.7"), ("PATH", &path)],
     );
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
         succeeded(&out),
         "{stdout}\n{}",
@@ -1117,7 +1111,7 @@ fn install_ps1_says_nothing_of_herdr_s_server_when_bin_was_already_on_the_path()
 
     let out = install_ps1(profile.path(), &releases, &key, &envs);
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
         succeeded(&out),
         "{stdout}\n{}",
@@ -1140,7 +1134,7 @@ fn install_ps1_under_update_refreshes_the_extras_without_asking() {
         &[("LOOPHERD_VERSION", "v0.0.7"), ("LOOPHERD_UPDATE", "1")],
     );
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
         succeeded(&out),
         "{stdout}\n{}",
@@ -1153,8 +1147,9 @@ fn install_ps1_under_update_refreshes_the_extras_without_asking() {
     assert!(!stdout.contains("skipped"), "{stdout}");
     assert!(!stdout.contains(RESTART_HERDR), "{stdout}");
     assert!(
-        stdout
-            .contains("  agent types: not offered; to add: run the installer again on a terminal"),
+        stdout.contains(
+            " agent types not offered add: run the installer again it asks on a terminal"
+        ),
         "{stdout}"
     );
 }
@@ -1304,7 +1299,7 @@ fn install_ps1_reinstalls_a_release_whose_loopherd_exe_is_only_read_only() {
         &[("LOOPHERD_VERSION", "v0.0.7")],
     );
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     assert!(
         succeeded(&out),
         "{stdout}\n{}",
@@ -1389,7 +1384,7 @@ fn install_ps1_finishes_then_fails_naming_an_older_release_it_cant_move() {
 
     drop(shell.stdin.take());
     shell.wait().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!succeeded(&out), "{stdout}\n{stderr}");
     assert!(
@@ -1397,7 +1392,7 @@ fn install_ps1_finishes_then_fails_naming_an_older_release_it_cant_move() {
         "{stderr}"
     );
     assert!(!stdout.contains("is running"), "{stdout}");
-    assert!(stdout.contains("next: loopherd start"), "{stdout}");
+    assert!(stdout.contains("Next: loopherd start"), "{stdout}");
     assert_eq!(
         std::fs::canonicalize(root.join("bin")).unwrap(),
         std::fs::canonicalize(root.join("v0.0.8")).unwrap()
@@ -1471,7 +1466,7 @@ fn counts_a_release_held_from_outside_as_stuck(shell: &str) {
     holder.wait().unwrap();
     drop(running.stdin.take());
     running.wait().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = flat(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let said = format!("{shell}: {stdout}\n{stderr}");
     let failure = stdout
@@ -1538,7 +1533,7 @@ fn install_ps1_keeps_a_release_it_cant_scan_for_and_still_installs() {
                     &[("LOOPHERD_VERSION", tag)],
                 );
 
-                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stdout = flat(&out.stdout);
                 let said = format!(
                     "{shell}, {why}, {tag}: {stdout}\n{}",
                     String::from_utf8_lossy(&out.stderr)
@@ -1550,7 +1545,7 @@ fn install_ps1_keeps_a_release_it_cant_scan_for_and_still_installs() {
                     .find(|line| line.contains("couldn't tell whether"))
                     .unwrap_or_else(|| panic!("{said}"));
                 assert!(kept.contains("v0.0.7") && kept.contains(why), "{said}");
-                assert!(stdout.contains("next: loopherd start"), "{said}");
+                assert!(stdout.contains("Next: loopherd start"), "{said}");
                 assert!(root.join("v0.0.7/stray").exists(), "{said}");
                 assert_eq!(
                     std::fs::canonicalize(root.join("bin")).unwrap(),
@@ -1663,7 +1658,7 @@ fn install_ps1_piped_into_iex_installs_under_each_powershell() {
             &[("LOOPHERD_VERSION", "v0.0.7")],
         );
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = flat(&out.stdout);
         assert!(
             succeeded(&out),
             "{shell}: {stdout}\n{}",
@@ -1704,7 +1699,7 @@ fn install_ps1_piped_into_iex_throws_its_failure_to_the_caller_under_each_powers
             &[("LOOPHERD_VERSION", "v0.0.7")],
         );
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = flat(&out.stdout);
         assert!(
             stdout.contains("caught: install: checksum mismatch"),
             "{shell}: {stdout}\n{}",
@@ -1739,7 +1734,7 @@ fn install_ps1_reads_no_property_of_a_null_command_under_a_strict_caller() {
             &[("LOOPHERD_VERSION", "v0.0.7")],
         );
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = flat(&out.stdout);
         assert!(
             stdout.contains("install: checksum mismatch"),
             "{shell}: {stdout}\n{}",

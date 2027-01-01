@@ -22,7 +22,12 @@ offer_herdr_plugin() {
   herdr_plugin_reinstall="herdr plugin install $herdr_plugin_source${release:+ --ref $release}"
   if [[ -n "$settings" ]]; then
     # herdr plugins are global to the user, so a test or manual run must not install one.
-    echo "skipped loopherd's herdr plugin: a --settings run never installs it"
+    herdr_offers_stopped=1
+    if [[ -n "$look_sections" ]]; then
+      look_say skipped "skipped: a --settings run never changes herdr"
+    else
+      look_say skipped "skipped loopherd's herdr plugin: a --settings run never installs it"
+    fi
     return 0
   fi
   # Without a terminal, whatever stops the offer early, the skip says how to add it.
@@ -34,22 +39,24 @@ offer_herdr_plugin() {
     return 0
   fi
   if ! command -v herdr >/dev/null; then
+    herdr_offers_stopped=1
     herdr_plugin_skip "no herdr on PATH"
     return 0
   fi
   if ! listed=$(list_herdr_plugin); then
-    herdr_plugin_skip "herdr couldn't list its plugins (herdr plugin list --plugin loopherd)"
+    herdr_offers_stopped=1
+    herdr_plugin_skip "herdr couldn't list its plugins" "=(herdr plugin list --plugin loopherd)"
     return 0
   fi
   # Not tab: read collapses runs of whitespace separators, shifting an empty field.
   IFS=$'\x1f' read -r version kind root github <<<"$listed"
   [[ -z "$listed" ]] || { herdr_plugin_installed=1; record_extra herdr-plugin yes; }
   if [[ "$version" == "$ours" ]]; then
-    echo "loopherd's herdr plugin $version is already installed; left as is"
+    look_say done "loopherd's herdr plugin $version is already installed; left as is"
     return 0
   fi
   if [[ "$kind" == local ]]; then
-    echo "loopherd's herdr plugin is linked from $root; left as is"
+    look_say done "loopherd's herdr plugin is linked from" "=$root;" "left as is"
     return 0
   fi
   # GitHub owner and repo names are case-insensitive, and herdr keeps them as typed;
@@ -58,11 +65,11 @@ offer_herdr_plugin() {
   owner_repo=$(printf '%s' "${github%/*}" | tr '[:upper:]' '[:lower:]')
   if [[ "$kind" == github && ("$owner_repo" != "${herdr_plugin_source%/*}" ||
     "${github##*/}" != "${herdr_plugin_source##*/}") ]]; then
-    echo "loopherd's herdr plugin is installed from $github; left as is"
+    look_say done "loopherd's herdr plugin is installed from $github; left as is"
     return 0
   fi
   if [[ -n "$version" && "$(printf '%s\n' "$version" "$ours" | sort -V | tail -n 1)" == "$version" ]]; then
-    echo "loopherd's herdr plugin $version is newer than $from's $ours; left as is"
+    look_say done "loopherd's herdr plugin $version is newer than $from's $ours; left as is"
     return 0
   fi
   local at_ref=
@@ -75,27 +82,30 @@ offer_herdr_plugin() {
     local herdr_says
     herdr_says=$(herdr --version </dev/null 2>/dev/null) || herdr_says=
     herdr_says=${herdr_says%%$'\n'*} # not head: see herdr_below_minimum
-    echo "loopherd's herdr plugin $version is older than $from's $ours, and ${herdr_says:-this herdr} has no plugin update (0.9.4 or later); reinstall it by hand: $herdr_plugin_reinstall"
+    look_say skipped "loopherd's herdr plugin $version is older than $from's $ours, and ${herdr_says:-this herdr} has no plugin update (0.9.4 or later); reinstall it by hand:" "=$herdr_plugin_reinstall"
     return 0
   fi
   if [[ -n "$herdr_plugin_no_terminal" ]]; then
     if [[ -n "$version" ]]; then
-      echo "skipped loopherd's herdr plugin $version (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-herdr-plugin to update it}"
+      look_say skipped "skipped loopherd's herdr plugin $version (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-herdr-plugin to update it}"
     else
       herdr_plugin_skip
     fi
     return 0
   fi
-  local verb=install question="Install loopherd's herdr plugin ($herdr_plugin_source)?"
+  local verb=install question="Install it?" note=
+  local does="Installs it from $herdr_plugin_source on GitHub."
   local run=(herdr plugin install "$herdr_plugin_source")
   if [[ -n "$version" && -n "$at_ref" ]]; then
     # update refetches the ref herdr installed from, never the new tag; an
     # install over a GitHub plugin replaces it, and a failed one leaves it.
-    verb=reinstall question="Reinstall loopherd's herdr plugin at $release (installed $version, $from $ours)?"
+    verb=reinstall question="Reinstall it?"
+    does="Installs it again at $release: you have $version, $from has $ours."
     run+=(--ref "$release")
   elif [[ -n "$version" ]]; then
     # herdr updates from the ref it installed, which may not be this checkout's version.
-    verb=update question="Update loopherd's herdr plugin (installed $version, $from $ours)?"
+    verb=update question="Update it?"
+    does="Updates it: you have $version, $from has $ours."
     run=(herdr plugin update loopherd)
   elif [[ -n "$at_ref" ]]; then
     run+=(--ref "$release")
@@ -103,12 +113,17 @@ offer_herdr_plugin() {
     local herdr_says
     herdr_says=$(herdr --version </dev/null 2>/dev/null) || herdr_says=
     herdr_says=${herdr_says%%$'\n'*} # not head: see herdr_below_minimum
-    echo "${herdr_says:-this herdr} can't install a plugin at a ref, so loopherd's herdr plugin comes from GitHub's default branch, not $release"
+    note="${herdr_says:-this herdr} can't install a plugin at a ref, so loopherd's herdr plugin comes from GitHub's default branch, not $release"
+    [[ "$want" == ask ]] || look_note "$note"
   fi
   if [[ "$want" == ask ]]; then
-    read -r -p "$question [Y/n] " answer || answer=n # Ctrl-D is no
+    look_question "herdr plugin" recommended \
+      "Opens the herd view in herdr and tells loopherd when a pane changes or" \
+      "herdr restarts. Your herdr config stays as it is." "$does"
+    [[ -z "$note" ]] || { echo; look_note "$note"; }
+    look_ask "$question [Y/n]" n # Ctrl-D is no
     [[ "$answer" != [nN]* ]] || {
-      echo "skipped loopherd's herdr plugin"
+      look_result skipped skipped
       [[ -n "${herdr_plugin_installed:-}" ]] || record_extra herdr-plugin no
       return 0
     }
@@ -132,9 +147,9 @@ offer_herdr_plugin() {
   fi
   ((status == 0)) || [[ -n "${herdr_plugin_installed:-}" ]] || record_extra herdr-plugin failed
   if [[ -n "$timed" ]] && ((status == 124)); then
-    echo "install: herdr plugin $verb timed out after ${herdr_plugin_timeout}s; the rest of the install is unaffected" >&2
+    herdr_failed "herdr plugin $verb timed out after ${herdr_plugin_timeout}s; the rest of the install is unaffected"
   elif ((status != 0)); then
-    echo "install: herdr plugin $verb failed; the rest of the install is unaffected" >&2
+    herdr_failed "herdr plugin $verb failed; the rest of the install is unaffected"
   else
     case $verb in
       # herdr exits 0 when its own install preview is declined, so only a listing proves it.
@@ -142,8 +157,10 @@ offer_herdr_plugin() {
         if [[ -n "$(list_herdr_plugin)" ]]; then
           herdr_plugin_installed=1
           record_extra herdr-plugin yes
+          [[ "$want" != ask ]] || look_result done installed
         else
           record_extra herdr-plugin no
+          [[ "$want" != ask ]] || look_result skipped "skipped: herdr lists no loopherd plugin after its install"
         fi
         ;;
       update) say_updated_herdr_plugin "$version" "$ours" "$from" ;;
@@ -152,34 +169,43 @@ offer_herdr_plugin() {
     return 0
   fi
   [[ "$verb" != reinstall ]] ||
-    echo "install: loopherd's herdr plugin is left at $version; to move it to $release: herdr plugin install $herdr_plugin_source --ref $release" >&2
+    look_detail "$([[ -n "$look_sections" ]] || echo install:)" "loopherd's herdr plugin is left at $version; to move it to $release:" "=herdr plugin install $herdr_plugin_source --ref $release" >&2
+}
+
+# Usage: herdr_failed <text>
+herdr_failed() {
+  if [[ -n "$look_sections" ]]; then look_result failed "$1"; else look_wrap 0 "  " "install: $1"; fi >&2
 }
 
 # Usage: say_reinstalled_herdr_plugin <the version before> <the release tag>
 say_reinstalled_herdr_plugin() {
   local listed now before=$1 release=$2
-  listed=$(list_herdr_plugin) || return 0
+  listed=$(list_herdr_plugin) || { [[ -z "$look_sections" ]] || look_result done reinstalled; return 0; }
   IFS=$'\x1f' read -r now _ <<<"$listed"
   # herdr exits 0 when its own install preview is declined.
   if [[ "$now" == "$before" ]]; then
-    echo "loopherd's herdr plugin is still $before; to move it to $release: herdr plugin install $herdr_plugin_source --ref $release"
+    look_result skipped "loopherd's herdr plugin is still $before; to move it to $release:" "=herdr plugin install $herdr_plugin_source --ref $release"
   elif [[ -n "$now" ]]; then
-    echo "loopherd's herdr plugin is now $now"
+    look_result done "loopherd's herdr plugin is now $now"
+  elif [[ -n "$look_sections" ]]; then
+    look_result skipped "herdr no longer lists loopherd's plugin"
   fi
 }
 
 # Usage: say_updated_herdr_plugin <the version before the update> <ours> <whose ours is>
 say_updated_herdr_plugin() {
   local listed now before=$1 ours=$2 from=$3 why="herdr updates from the ref it installed"
-  listed=$(list_herdr_plugin) || return 0
+  listed=$(list_herdr_plugin) || { [[ -z "$look_sections" ]] || look_result done updated; return 0; }
   IFS=$'\x1f' read -r now _ <<<"$listed"
   # A release's tag is on GitHub; a checkout may be a branch or unpushed.
   [[ -n "${LOOPHERD_EXTRAS_RELEASE:-}" ]] ||
     why="$why, or GitHub main doesn't have $ours yet (a branch, or an unpushed main), which no reinstall fixes until it's on main"
   if [[ "$now" == "$before" ]]; then
-    echo "loopherd's herdr plugin is still $before after the update, not $from's $ours: $why. For a pinned ref, reinstall it by hand: $herdr_plugin_reinstall"
+    look_result skipped "loopherd's herdr plugin is still $before after the update, not $from's $ours: $why. For a pinned ref, reinstall it by hand:" "=$herdr_plugin_reinstall"
   elif [[ -n "$now" ]]; then
-    echo "loopherd's herdr plugin is now $now"
+    look_result done "loopherd's herdr plugin is now $now"
+  elif [[ -n "$look_sections" ]]; then
+    look_result skipped "herdr no longer lists loopherd's plugin"
   fi
 }
 
@@ -202,12 +228,14 @@ herdr_has_plugin_update() {
   [[ -n "$have" && "$(printf '%s\n' 0.9.4 "$have" | sort -V | head -n 1)" == 0.9.4 ]]
 }
 
-# Usage: herdr_plugin_skip [<why>]
+# Usage: herdr_plugin_skip [<why>...]
 herdr_plugin_skip() {
   if [[ -n "$herdr_plugin_no_terminal" ]]; then
-    echo "skipped loopherd's herdr plugin (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-herdr-plugin to install it}"
+    look_say skipped "skipped loopherd's herdr plugin (no terminal); ${LOOPHERD_EXTRAS_NO_TERMINAL:-add --with-herdr-plugin to install it}"
   else
-    echo "skipped loopherd's herdr plugin: $1"
+    local what="skipped loopherd's herdr plugin:"
+    [[ -z "$look_sections" || -z "${herdr_offers_stopped:-}" ]] || what="skipped:"
+    look_say skipped "$what" "$@"
   fi
 }
 

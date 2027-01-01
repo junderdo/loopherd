@@ -4,10 +4,13 @@
 #![cfg(unix)]
 
 mod fakes;
+#[path = "common/flat.rs"]
+mod flat;
 #[path = "common/terminal.rs"]
 mod terminal;
 
 use fakes::{copied, executable};
+use flat::flat;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -36,6 +39,10 @@ impl Sandbox {
         copied(
             format!("{REPO}/scripts/install-extras"),
             root.join("scripts/install-extras"),
+        );
+        copied(
+            format!("{REPO}/scripts/install-look.bash"),
+            root.join("scripts/install-look.bash"),
         );
         copied(
             format!("{REPO}/scripts/install-agents.bash"),
@@ -138,6 +145,7 @@ impl Sandbox {
             .env("PATH", &self.path)
             .env("LOOPHERD_CONFIG_DIR", self.home.join(".config/loopherd"))
             .env("LOOPHERD_NO_SPLASH", "1")
+            .env("NO_COLOR", "1")
             .env("HERDR_SOCKET_PATH", self.home.join("no-herdr.sock"))
             .env_remove("CLAUDE_CONFIG_DIR");
     }
@@ -168,6 +176,13 @@ impl Sandbox {
     /// Runs the installer on a pty, typing `answers`, and returns what it
     /// printed; None where util-linux `script` isn't available.
     fn install_on_terminal(&self, args: &[&str], answers: &str) -> Option<String> {
+        let out = self.output_on_terminal(args, answers)?;
+        assert!(out.status.success(), "{out:?}");
+        Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
+    }
+
+    /// The same, whether or not it succeeds.
+    fn output_on_terminal(&self, args: &[&str], answers: &str) -> Option<Output> {
         let util_linux = Command::new("script")
             .arg("--version")
             .output()
@@ -184,14 +199,12 @@ impl Sandbox {
         let mut cmd = Command::new("script");
         cmd.args(["-qec", &shell, "/dev/null"]);
         self.env(&mut cmd);
-        let out = terminal::output_typing(&mut cmd, answers);
-        assert!(out.status.success(), "{out:?}");
-        Some(String::from_utf8_lossy(&out.stdout).replace('\r', ""))
+        Some(terminal::output_typing(&mut cmd, answers))
     }
 }
 
 fn stdout(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    flat(&out.stdout)
 }
 
 fn all_installed() -> Vec<String> {
@@ -443,7 +456,7 @@ fn no_extras_on_a_terminal_asks_nothing_and_installs_no_agents() {
         return;
     };
 
-    assert!(!out.contains("Install loopherd's agent types"), "{out}");
+    assert!(!out.contains("Agent types (optional)"), "{out}");
     assert_eq!(sandbox.agent_files(), Vec::<String>::new());
 }
 
@@ -455,7 +468,7 @@ fn on_a_terminal_the_question_defaults_to_no() {
         return;
     };
 
-    assert!(out.contains("Install loopherd's agent types"), "{out}");
+    assert!(out.contains("Agent types (optional)"), "{out}");
     assert!(out.contains("[y/N]"), "{out}");
     assert_eq!(sandbox.agent_files(), Vec::<String>::new());
 }
@@ -475,7 +488,7 @@ fn on_a_terminal_yes_installs_them_after_listing_the_overlaps() {
             sandbox.installed("reviewer.md").display()
         ))
         .unwrap_or_else(|| panic!("{out}"));
-    let question = out.find("Install loopherd's agent types").unwrap();
+    let question = out.find("Install them? [y/N]").unwrap();
     assert!(overlap < question, "{out}");
     assert!(!out.contains("builder.md: "), "{out}");
     assert_eq!(sandbox.read("reviewer.md"), "my reviewer\n");
@@ -512,7 +525,7 @@ fn a_conflict_answered_overwrite_backs_up_the_humans_file_first() {
         .collect();
     assert_eq!(backups.len(), 1, "{:?}", sandbox.agent_files());
     assert_eq!(sandbox.read(&backups[0]), "my reviewer\n");
-    assert!(out.contains("backup "), "{out}");
+    assert!(flat(&out).contains("backup "), "{out}");
 }
 
 #[test]
@@ -675,7 +688,7 @@ fn remove_offers_no_agents() {
         return;
     };
 
-    assert!(!out.contains("Install loopherd's agent types"), "{out}");
+    assert!(!out.contains("Agent types (optional)"), "{out}");
     assert_eq!(sandbox.agent_files(), Vec::<String>::new());
 }
 
@@ -819,5 +832,250 @@ fn the_reviewer_bounds_its_waits_and_stops_its_shells() {
     assert!(
         flat.contains("Every wait you run has a timeout, and you stop every background shell you started before you return"),
         "{flat}"
+    );
+}
+
+/// Runs every offer on a terminal with the agents dir spoilt by `spoil`, and
+/// checks the failure is said as a result and the other offers still come.
+fn a_failed_install_is_said_and_the_next_offers_come(spoil: impl Fn(&Sandbox)) {
+    let sandbox = Sandbox::new();
+    spoil(&sandbox);
+
+    let Some(out) = sandbox.output_on_terminal(&[], "y\nn\n") else {
+        return;
+    };
+    assert!(!out.status.success(), "{out:?}");
+    let out = stdout(&out).replace('\r', "");
+
+    let (_, after) = out.split_once("Install them? [y/N]").expect("the question");
+    let (_, after) = after
+        .split_once(" failed ")
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(after.contains("Allow rules (optional)"), "{out}");
+    assert!(after.contains("2 of 4"), "{out}");
+    assert!(!out.contains("installed, apart from"), "{out}");
+}
+
+#[test]
+fn agent_types_that_cant_be_copied_fail_with_a_result_and_the_next_offers_come() {
+    // Root writes past file modes.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    a_failed_install_is_said_and_the_next_offers_come(|sandbox| {
+        fs::create_dir_all(sandbox.agents_dir()).unwrap();
+        fs::set_permissions(sandbox.agents_dir(), fs::Permissions::from_mode(0o555)).unwrap();
+    });
+}
+
+#[test]
+fn an_agents_dir_that_cant_be_made_fails_with_a_result_and_the_next_offers_come() {
+    a_failed_install_is_said_and_the_next_offers_come(|sandbox| {
+        fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
+        fs::write(sandbox.agents_dir(), "a file").unwrap();
+    });
+}
+
+#[test]
+fn agent_types_that_cant_be_recorded_fail_with_a_result_and_the_next_offers_come() {
+    a_failed_install_is_said_and_the_next_offers_come(|sandbox| {
+        fs::create_dir_all(&sandbox.state).unwrap();
+        fs::write(sandbox.state.join("loopherd"), "a file").unwrap();
+    });
+}
+
+/// The offers alone, so the outcome they record and their exit code show.
+#[test]
+fn a_failed_agent_types_install_is_recorded_as_failed_and_fails_the_offers() {
+    // Root writes past file modes.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    // An update offers no extras, so it records no outcome.
+    for (agents, failed) in [("yes", true), ("update", false)] {
+        let sandbox = Sandbox::new();
+        sandbox.install(&["--with-agents"]);
+        sandbox.set_ours("scout", "---\nname: scout\n---\nnewer\n");
+        fs::set_permissions(sandbox.agents_dir(), fs::Permissions::from_mode(0o555)).unwrap();
+        let summary = sandbox.home.join("summary");
+        let mut cmd = Command::new("bash");
+        cmd.arg(sandbox.root.join("scripts/install-extras"))
+            .args(["offers", agents, "no", "no", "no", "no", "/bin/true"])
+            .stdin(Stdio::null());
+        sandbox.env(&mut cmd);
+        cmd.env("LOOPHERD_EXTRAS_SUMMARY", &summary);
+
+        let out = cmd.output().unwrap();
+
+        assert_eq!(out.status.code(), Some(1), "{agents}: {out:?}");
+        let said = fs::read_to_string(&summary).unwrap();
+        assert_eq!(said.contains("agents=failed"), failed, "{agents}: {said}");
+        assert!(!said.contains("agents=yes"), "{agents}: {said}");
+    }
+}
+
+/// Runs the offers alone, without a terminal, with every extra but the agent types off.
+fn agents_offer(sandbox: &Sandbox, agents: &str) -> Output {
+    let mut cmd = Command::new("bash");
+    cmd.arg(sandbox.root.join("scripts/install-extras"))
+        .args(["offers", agents, "no", "no", "no", "no", "/bin/true"])
+        .stdin(Stdio::null());
+    sandbox.env(&mut cmd);
+    cmd.output().unwrap()
+}
+
+/// Makes hashing any text that holds `text` fail, as a read error would.
+fn fail_to_hash(sandbox: &Sandbox, text: &str) {
+    let (fake_bin, path) = sandbox.path.split_once(':').unwrap();
+    executable(
+        &Path::new(fake_bin).join("sha256sum"),
+        format!(
+            "#!/bin/sh\nPATH='{path}'\nin=$(cat; echo x)\n\
+             case \"$in\" in *'{text}'*) echo 'read error' >&2; exit 1 ;; esac\n\
+             if command -v sha256sum >/dev/null; then set -- sha256sum; else set -- shasum -a 256; fi\n\
+             printf %s \"${{in%x}}\" | \"$@\"\n"
+        ),
+    );
+}
+
+#[test]
+fn a_file_that_cant_be_hashed_is_kept_by_with_agents_and_update() {
+    for (agents, recorded) in [("yes", false), ("yes", true), ("update", true)] {
+        let sandbox = Sandbox::new();
+        if recorded {
+            sandbox.install(&["--with-agents"]);
+        }
+        sandbox.put("builder.md", "my builder\n");
+        fail_to_hash(&sandbox, "my builder");
+        sandbox.set_ours("scout", "---\nname: scout\n---\nnewer\n");
+
+        let out = agents_offer(&sandbox, agents);
+
+        assert!(out.status.success(), "{agents}: {out:?}");
+        assert_eq!(sandbox.read("builder.md"), "my builder\n", "{agents}");
+        let said = flat(stdout(&out));
+        assert!(said.contains("kept "), "{agents}: {said}");
+        assert!(said.contains("(yours and unreadable)"), "{agents}: {said}");
+        assert_eq!(sandbox.read("scout.md"), sandbox.ours("scout"), "{agents}");
+    }
+}
+
+#[test]
+fn on_a_terminal_a_file_that_cant_be_hashed_is_asked_about_and_not_offered_overwrite() {
+    let sandbox = Sandbox::new();
+    sandbox.put("builder.md", "my builder\n");
+    fail_to_hash(&sandbox, "my builder");
+
+    let Some(out) = sandbox.install_on_terminal(&[], "y\no\nn\n") else {
+        return;
+    };
+
+    assert!(out.contains("Keep yours? [K/l]"), "{out}");
+    assert_eq!(sandbox.read("builder.md"), "my builder\n");
+}
+
+#[test]
+fn a_file_that_cant_be_hashed_is_not_loopherds_when_another_declares_its_name() {
+    let sandbox = Sandbox::new();
+    sandbox.put("builder.md", "my builder\n");
+    sandbox.put("mine.md", "---\nname: builder\n---\nmine\n");
+    fail_to_hash(&sandbox, "my builder");
+
+    let said = stdout(&agents_offer(&sandbox, "yes"));
+
+    assert!(!said.contains("left loopherd's"), "{said}");
+    assert!(said.contains("kept "), "{said}");
+}
+
+#[test]
+fn an_agents_dir_that_cant_be_entered_fails_the_offer_and_the_next_offers_come() {
+    // Root enters any directory.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    sandbox.install(&["--with-agents"]);
+    let mode = |mode| {
+        fs::set_permissions(sandbox.agents_dir(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let update = agents_offer(&sandbox, "update");
+    let yes = agents_offer(&sandbox, "yes");
+    let asked = sandbox.output_on_terminal(&[], "n\n");
+    mode(0o755);
+
+    assert_eq!(update.status.code(), Some(1), "{update:?}");
+    assert_eq!(yes.status.code(), Some(1), "{yes:?}");
+    let Some(asked) = asked else { return };
+    assert!(!asked.status.success(), "{asked:?}");
+    let asked = stdout(&asked).replace('\r', "");
+    assert!(!asked.contains("Install them?"), "{asked}");
+    let (_, after) = asked
+        .split_once("failed to install loopherd's agent types")
+        .unwrap_or_else(|| panic!("{asked}"));
+    assert!(after.contains("Allow rules (optional)"), "{asked}");
+    assert!(after.contains("2 of 4"), "{asked}");
+}
+
+/// The lines between a question's title and the blank line before its prompt.
+fn explanation<'a>(out: &'a str, title: &str) -> Vec<&'a str> {
+    let (_, rest) = out
+        .split_once(title)
+        .unwrap_or_else(|| panic!("{title}\n---\n{out}"));
+    rest.lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .collect()
+}
+
+#[test]
+fn a_conflict_question_is_titled_for_its_default_and_explained_in_three_lines() {
+    for (file, text, options) in [
+        (
+            "researcher.md",
+            "mine\n",
+            "[k]eep it, [o]verwrite it after a backup, or add [l]oopherd-researcher.md.",
+        ),
+        (
+            "mine.md",
+            "---\nname: researcher\n---\nmine\n",
+            "[k]eep it, or add [l]oopherd-researcher.md.",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.put(file, text);
+
+        let Some(out) = sandbox.install_on_terminal(&["--with-agents"], "\n") else {
+            return;
+        };
+
+        let lines = explanation(&out, "Keep your researcher (recommended)");
+        assert!((1..=3).contains(&lines.len()), "{lines:?}");
+        assert_eq!(lines.last().unwrap().trim(), options);
+        assert!(lines.concat().contains(file), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| l.len() <= 80 || l.contains('/')),
+            "{lines:?}"
+        );
+        assert!(out.contains("Keep yours? [K/"), "{out}");
+    }
+}
+
+#[test]
+fn a_conflict_with_several_files_is_still_explained_in_three_lines() {
+    let sandbox = Sandbox::new();
+    for file in ["a.md", "b.md", "c.md"] {
+        sandbox.put(file, "---\nname: scout\n---\nmine\n");
+    }
+
+    let Some(out) = sandbox.install_on_terminal(&["--with-agents"], "\n") else {
+        return;
+    };
+
+    let lines = explanation(&out, "Keep your scout (recommended)");
+    assert!((1..=3).contains(&lines.len()), "{lines:?}");
+    assert!(
+        flat(lines.join(" ")).contains("and 2 more already declare name: scout."),
+        "{lines:?}"
     );
 }
