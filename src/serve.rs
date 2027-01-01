@@ -46,6 +46,7 @@ pub use phone::{lan_ip, phone_url, qr};
 use trust::Refused;
 #[cfg(test)]
 pub(crate) use trust::token_sha256;
+pub(crate) use trust::write_private;
 pub use trust::{Holder, Person, Role, Trust, default_person_name, person_by_name_or_id};
 
 /// How long a connection may take to send its whole request, TLS handshake included.

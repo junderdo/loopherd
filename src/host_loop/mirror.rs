@@ -23,7 +23,8 @@ use crate::tui::watcher::{Signal, Watch};
 use crate::watch::loop_checks::Loop;
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
-/// shows a change, which is the only time herdr is asked for pane states.
+/// shows a change. herdr is asked for pane states only then, and now and again
+/// while a shepherd works on a message ([`ShepherdWork::wants_agents`]).
 /// Each pass goes to `passed`, once its failures are printed.
 pub fn run(
     mirror: &Mirror,
@@ -53,11 +54,14 @@ pub fn run(
 
 /// One pass, given herdr's answer when `pushed` wants one, and the panes to
 /// subscribe to after it.
-fn pass_with_pushes(
+pub(super) fn pass_with_pushes(
     mirror: &Mirror,
     herdr: &dyn Herdr,
     pushed: &mut PushedAgents,
 ) -> (Pass, Vec<String>) {
+    if (mirror.shepherds.as_ref()).is_some_and(ShepherdWork::wants_agents) {
+        pushed.changed();
+    }
     let agents = pushed.read(herdr);
     let mut pass = mirror.pass(agents.as_deref());
     let watched = pushed.passed(std::mem::take(&mut pass.panes), pass.failed.is_empty());

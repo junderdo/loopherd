@@ -41,7 +41,7 @@ impl Look {
             Some(n) => format!("{n} of {SECTIONS}: {title}"),
             None => title.to_string(),
         };
-        self.bold(&divider::divider(&title, self.lines))
+        self.bold(&divider::divider_in(&title, self.lines))
     }
 
     /// One result line, `text` after its mark.

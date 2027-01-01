@@ -88,6 +88,13 @@ installs, or finds nothing new, it runs the installed binary's
 `herd upgrade`, so for a `--version` older than v0.2.1 it skips the
 upgrade and says herds weren't offered new features.
 
+**Changes it can't place.** When `herd upgrade` can't make a change without
+guessing, it shows the text and saves it to `upgrades/<herd>.md` in the state
+dir (`~/.local/state/loopherd`). The update then ends with a prompt naming
+that file. Paste it to your shepherd: it asks for an agent that places each
+change in your own wording, puts repo docs in a PR, and shows you a diff
+before it changes any herd settings or prompts.
+
 After an update, restart `loopherd authority serve`, `loopherd host`, any
 open `loopherd view` and the shepherd's `loopherd watch` on each machine that
 runs them, or the old binary keeps running. On Windows, also run

@@ -5,8 +5,14 @@ use std::ffi::OsString;
 /// How wide a divider is, in characters, when its title leaves room.
 const WIDTH: usize = 53;
 
-/// `── <title> ──…`, or `---- <title> ----` unless `lines` can be drawn.
-pub fn divider(title: &str, lines: bool) -> String {
+/// `── <title> ──…`, or `---- <title> ----` where `var` names a locale that
+/// isn't UTF-8 or a dumb terminal.
+pub fn divider(title: &str, var: impl Fn(&str) -> Option<OsString>) -> String {
+    divider_in(title, draws_lines(var))
+}
+
+/// A divider for a caller that already knows whether `lines` can be drawn.
+pub fn divider_in(title: &str, lines: bool) -> String {
     if !lines {
         return format!("---- {title} ----");
     }
@@ -37,11 +43,10 @@ mod tests {
     use super::*;
 
     fn in_env(vars: &[(&str, &str)]) -> String {
-        let lines = draws_lines(|name| {
+        divider("2 changes need a hand", |name| {
             let found = vars.iter().find(|(n, _)| *n == name);
             found.map(|(_, value)| value.into())
-        });
-        divider("2 changes need a hand", lines)
+        })
     }
 
     #[test]

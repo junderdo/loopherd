@@ -12613,6 +12613,98 @@ fn herd_upgrade_names_what_grill_batch_needs_beyond_the_herd_file() {
     );
 }
 
+/// What `herd upgrade` saved for the widgets herd to have placed by hand.
+fn saved_leftovers(fixture: &Fixture) -> String {
+    let state = fixture
+        .root
+        .path()
+        .join("state/loopherd/upgrades/widgets.md");
+    fs::read_to_string(&state).unwrap_or_else(|e| panic!("{}: {e}", state.display()))
+}
+
+#[test]
+fn a_yes_to_grill_batch_saves_what_it_needs_beyond_the_herd_file() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "wayfinding"]));
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("1 change needs a hand"), "{shown}");
+    let saved = saved_leftovers(&fixture);
+    let lead = fixture.herds().join("widgets-lead.md");
+    let doc = fixture.repo().join("docs/agents/loopherd.md");
+    for part in [
+        "## Change: grill-batch\n".to_string(),
+        "restart or revive it once this is placed".to_string(),
+        format!("- Where: {}, in place of ", lead.display()),
+        "Grilling is the human's, but for a batch grill".to_string(),
+        format!("- Where: {}, and ", doc.display()),
+        "\n## Batch grills\n".to_string(),
+        "gh label create grill:batch --repo acme/widgets".to_string(),
+    ] {
+        assert!(saved.contains(&part), "{part}\n---\n{saved}");
+    }
+
+    let out = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n");
+    let shown = text(&out.unwrap().stdout).to_string();
+    assert!(!shown.contains("a hand"), "{shown}");
+    assert_eq!(saved_leftovers(&fixture), saved);
+}
+
+#[test]
+fn what_a_yes_to_wayfinding_leaves_is_saved_once_however_often_it_is_offered() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom", "--with", "grill-batch"]));
+    let doc = fixture.repo().join("docs/agents/loopherd.md");
+    fs::write(&doc, "# Ours\n").unwrap();
+
+    for _ in 0..2 {
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+            return;
+        };
+        assert_ok(&out);
+        let shown = text(&out.stdout);
+        assert!(shown.contains("1 change needs a hand"), "{shown}");
+        let saved = saved_leftovers(&fixture);
+        assert_eq!(saved.matches("## Change: ").count(), 1, "{saved}");
+        assert_eq!(
+            saved.matches("\n## Wayfinding tasks\n").count(),
+            1,
+            "{saved}"
+        );
+        let place = format!("- Where: {}\n", doc.display());
+        assert!(saved.contains(&place), "{saved}");
+    }
+    assert!(herd_toml(&fixture)["template"].get("wayfinding").is_some());
+}
+
+#[test]
+fn labels_gh_cant_create_are_saved_with_their_commands_until_it_can() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&EVERY_TEMPLATE));
+    fixture.fail_gh();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+        return;
+    };
+
+    assert_ok(&out);
+    let saved = saved_leftovers(&fixture);
+    assert!(saved.contains("## Change: wayfinding-setup\n"), "{saved}");
+    assert!(
+        saved.contains("- Where: the labels of GitHub repo acme/widgets;"),
+        "{saved}"
+    );
+    assert!(
+        saved.contains("gh label create wayfinding:research --repo acme/widgets"),
+        "{saved}"
+    );
+}
+
 #[test]
 fn herd_upgrade_offers_no_grill_batch_to_a_herd_whose_checkout_cant_be_read() {
     let fixture = Fixture::new(&["acme"]);

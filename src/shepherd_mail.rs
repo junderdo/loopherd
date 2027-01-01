@@ -114,13 +114,26 @@ pub fn granted_claim(state: &Value, message: u64) -> Option<u64> {
     kept.iter().find(|m| m["seq"] == message)?["claim"].as_u64()
 }
 
-/// The messages read on `host` and neither replied to nor said to be stopped
-/// on, by `seq`, each with whether the shepherd is said to work on it.
-pub fn unanswered(state: &Value, host: Option<&str>) -> Vec<(u64, bool)> {
+/// A message read and neither replied to nor said to be stopped on.
+pub struct Unanswered {
+    pub seq: u64,
+    /// Whether the shepherd is said to work on it.
+    pub works: bool,
+    /// Whether it was read on the machine asked about.
+    pub here: bool,
+}
+
+/// Each message of `state` still [`Unanswered`], read on `host` or elsewhere.
+pub fn unanswered(state: &Value, host: Option<&str>) -> Vec<Unanswered> {
     let kept = state[MESSAGES].as_array().into_iter().flatten();
-    let here = kept.filter(|m| m["state"] == "read" && m["host"].as_str() == host);
-    here.filter(|m| m["work"]["state"] != "stopped")
-        .filter_map(|m| Some((m["seq"].as_u64()?, m["work"]["state"] == "working")))
+    kept.filter(|m| m["state"] == "read" && m["work"]["state"] != "stopped")
+        .filter_map(|m| {
+            Some(Unanswered {
+                seq: m["seq"].as_u64()?,
+                works: m["work"]["state"] == "working",
+                here: m["host"].as_str() == host,
+            })
+        })
         .collect()
 }
 
@@ -885,7 +898,7 @@ mod tests {
         let stops = ("desk-shepherd-stopped-2", doing(STOPPED, "T2"));
         let again = ("authority:shepherd-working-2", doing(WORKING, "T3"));
         let reply = ("desk-shepherd-replied-7", replied());
-        let mut told = vec![claim.clone(), works];
+        let mut told = vec![claim.clone(), works.clone()];
         assert_eq!(
             work(&on_a_cloud(&told)),
             json!({"state": "working", "at": "T1"})
@@ -896,8 +909,13 @@ mod tests {
         assert_eq!(work(&stopped), json!({"state": "stopped", "at": "T2"}));
         let host = "laptop".to_string();
         assert_eq!(states(&stopped), [State::Read { host }]);
-        told.push(reply);
+        told.push(reply.clone());
         assert_eq!(work(&on_a_cloud(&told)), Value::Null);
+
+        // One the host sent before it saw the reply.
+        let replied = [claim.clone(), works, reply];
+        let late = [&replied[..], std::slice::from_ref(&stops)].concat();
+        assert_eq!(on_a_cloud(&late), on_a_cloud(&replied));
 
         let never_began = on_a_cloud(&[claim, stops]);
         assert_eq!(work(&never_began), json!({"state": "stopped", "at": "T2"}));
