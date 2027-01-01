@@ -2175,7 +2175,7 @@ fn routed(paths: &Paths, herd: &mut Herd, template: Template) -> Result<herd::Ne
             (
                 rendered.grill_batch,
                 prompt,
-                grill_batch_elsewhere(herd),
+                grill_batch_elsewhere(paths, herd),
                 None,
             )
         }
@@ -2280,7 +2280,7 @@ fn wayfinding_setup_by_hand(
     let mut by_hand: Vec<_> = [tracker::TRACKER_DOC, agents::LOOPHERD_DOC]
         .into_iter()
         .filter(|doc| !has_section(doc))
-        .map(|doc| section_not_added(doc, &format!("as {error:#}"), &section))
+        .map(|doc| section_not_added(&repo, doc, &format!("as {error:#}"), &section))
         .collect();
     let again_once = match error.downcast_ref::<LabelsDocError>() {
         Some(_) => Some(format!("{} is fixed", tracker::LABELS_DOC)),
@@ -2290,7 +2290,7 @@ fn wayfinding_setup_by_hand(
     if let Some(slug) = slug {
         let account = recorded_account(paths, herd);
         let creates = label_creates_as(account.as_deref(), &slug, &wayfinding_labels());
-        by_hand.push(labels_not_created(&slug, creates, error));
+        by_hand.push(labels_not_created(&repo, &slug, creates, error));
     }
     Ok(herd::RepoSetup {
         edits: vec![],
@@ -2381,22 +2381,33 @@ impl WayfindingSetup {
     }
 
     fn on_apply(self) -> herd::OnApply {
-        let mut undone = vec![(
-            format!(
+        let why = "[template.wayfinding], which it goes with, wasn't added";
+        let mut undone = vec![herd::ByHand {
+            heading: format!(
                 "Not changed: {}, or {} where init wrote it. Init writes this section in each:",
                 agents::LOOPHERD_DOC,
                 tracker::TRACKER_DOC
             ),
-            self.section.trim().to_string(),
-        )];
+            left: herd::Leftover {
+                place: both_docs(&self.repo),
+                why: why.to_string(),
+                text: self.section.trim().to_string(),
+                for_lead: false,
+            },
+        }];
         if let Some(github) = &self.github {
-            undone.push((
-                format!(
+            undone.push(herd::ByHand {
+                heading: format!(
                     "Not created: labels on {}. Init creates each where missing with:",
                     github.slug
                 ),
-                label_creates(github, &wayfinding_labels()),
-            ));
+                left: herd::Leftover {
+                    place: labels_place(&self.repo, &github.slug),
+                    why: why.to_string(),
+                    text: label_creates(github, &wayfinding_labels()),
+                    for_lead: false,
+                },
+            });
         }
         let setup = Rc::new(self);
         herd::OnApply {
@@ -2406,6 +2417,7 @@ impl WayfindingSetup {
                 Box::new(move || setup.changes())
             },
             run: Box::new(move || setup.run()),
+            offered_by: herd::WAYFINDING_SETUP,
         }
     }
 
@@ -2474,7 +2486,7 @@ impl WayfindingSetup {
                 Err(e) => {
                     again_once = once_gh_works(docs_by_hand, &e);
                     let creates = label_creates(github, &wanted);
-                    by_hand.push(labels_not_created(&github.slug, creates, &e));
+                    by_hand.push(labels_not_created(&self.repo, &github.slug, creates, &e));
                 }
             }
         }
@@ -2496,19 +2508,21 @@ impl WayfindingSetup {
     }
 
     /// Makes the changes, saying what it did and what it left for the human.
-    fn run(&self) -> Vec<(String, String)> {
+    fn run(&self) -> Vec<herd::Outcome> {
+        use herd::Outcome::{Done, Left};
         let mut done = vec![];
         for (doc, placement) in self.placements() {
             match placement {
                 Placement::Has => {}
-                Placement::ByHand(why) => done.push(self.not_changed(doc, &why)),
+                Placement::ByHand(why) => done.push(Left(self.not_changed(doc, &why))),
                 Placement::Add { now, .. } => {
                     done.push(match fs::write(self.repo.join(doc), now) {
-                        Ok(()) => (
-                            format!("added the Wayfinding tasks section to {doc} (uncommitted)"),
-                            String::new(),
-                        ),
-                        Err(e) => self.not_changed(doc, &format!("as writing it failed: {e}")),
+                        Ok(()) => Done(format!(
+                            "added the Wayfinding tasks section to {doc} (uncommitted)"
+                        )),
+                        Err(e) => {
+                            Left(self.not_changed(doc, &format!("as writing it failed: {e}")))
+                        }
                     })
                 }
             }
@@ -2519,9 +2533,7 @@ impl WayfindingSetup {
             let mut error = None;
             for label in wayfinding_labels() {
                 match create_labels(&github.token, &github.slug, &[label]) {
-                    Ok(created) => {
-                        done.extend(created.into_iter().map(|line| (line, String::new())))
-                    }
+                    Ok(created) => done.extend(created.into_iter().map(Done)),
                     Err(e) => {
                         error.get_or_insert(e);
                         failed.push(label);
@@ -2530,14 +2542,19 @@ impl WayfindingSetup {
             }
             if let Some(e) = error {
                 let creates = label_creates(github, &failed);
-                done.push(labels_not_created(&github.slug, creates, &e));
+                done.push(Left(labels_not_created(
+                    &self.repo,
+                    &github.slug,
+                    creates,
+                    &e,
+                )));
             }
         }
         done
     }
 
-    fn not_changed(&self, doc: &str, why: &str) -> (String, String) {
-        section_not_added(doc, why, &self.section)
+    fn not_changed(&self, doc: &str, why: &str) -> herd::ByHand {
+        section_not_added(&self.repo, doc, why, &self.section)
     }
 
     /// The section goes where init writes it: before init's batch section
@@ -2591,19 +2608,50 @@ impl WayfindingSetup {
     }
 }
 
-fn section_not_added(doc: &str, why: &str, section: &str) -> (String, String) {
-    (
-        format!("Not changed: {doc}, {why}. Add this section to it:"),
-        section.trim().to_string(),
+fn section_not_added(repo: &Path, doc: &str, why: &str, section: &str) -> herd::ByHand {
+    herd::ByHand {
+        heading: format!("Not changed: {doc}, {why}. Add this section to it:"),
+        left: herd::Leftover {
+            place: repo.join(doc).display().to_string(),
+            why: format!("{doc}, {why}"),
+            text: section.trim().to_string(),
+            for_lead: false,
+        },
+    }
+}
+
+fn labels_not_created(
+    repo: &Path,
+    slug: &str,
+    creates: String,
+    error: &anyhow::Error,
+) -> herd::ByHand {
+    herd::ByHand {
+        heading: format!(
+            "Not created: labels on {slug}, as {error:#}. Init creates each where missing with:"
+        ),
+        left: herd::Leftover {
+            place: labels_place(repo, slug),
+            why: format!("{error:#}"),
+            text: creates,
+            for_lead: false,
+        },
+    }
+}
+
+/// Where a section init writes in both docs goes, as [`herd::Leftover`] names places.
+fn both_docs(repo: &Path) -> String {
+    format!(
+        "{}, and {} if init wrote it",
+        repo.join(agents::LOOPHERD_DOC).display(),
+        repo.join(tracker::TRACKER_DOC).display()
     )
 }
 
-fn labels_not_created(slug: &str, creates: String, error: &anyhow::Error) -> (String, String) {
-    (
-        format!(
-            "Not created: labels on {slug}, as {error:#}. Init creates each where missing with:"
-        ),
-        creates,
+fn labels_place(repo: &Path, slug: &str) -> String {
+    format!(
+        "the labels of GitHub repo {slug}; run what is missing in {}",
+        repo.display()
     )
 }
 
@@ -2632,34 +2680,48 @@ fn label_creates_as(account: Option<&str>, slug: &str, labels: &[Label]) -> Stri
 /// What init writes for a batch grill outside the herd file and its prompt,
 /// each headed by where: the lead's word on it, `docs/agents/loopherd.md`'s
 /// section, and the labels.
-fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
+fn grill_batch_elsewhere(paths: &Paths, herd: &Herd) -> Vec<herd::ByHand> {
     let needs_info = herd.tracker.labels.needs_info.as_str();
+    let why = "init writes it only for a new herd";
     let mut elsewhere = vec![];
     if herd.lead {
-        elsewhere.push((
-            format!(
+        elsewhere.push(herd::ByHand {
+            heading: format!(
                 "Not changed: the lead's prompt ([lead]'s prompt or prompt_file). \
                  Init writes this in place of {LEAD_GRILLING:?}:"
             ),
-            lead_grill_batch(herd),
-        ));
+            left: herd::Leftover {
+                place: format!(
+                    "{}, in place of {LEAD_GRILLING:?}",
+                    herd::lead_prompt_place(paths, &herd.name)
+                ),
+                why: why.to_string(),
+                text: lead_grill_batch(herd),
+                for_lead: true,
+            },
+        });
     }
-    elsewhere.push((
-        format!(
+    elsewhere.push(herd::ByHand {
+        heading: format!(
             "Not changed: docs/agents/loopherd.md, or {} where init wrote it. \
              Init writes this section in each:",
             tracker::TRACKER_DOC
         ),
-        sections(
-            herd.tracker.kind,
-            false,
-            true,
-            needs_info,
-            &relay(push_account(herd), "<branch>", ""),
-        )
-        .trim()
-        .to_string(),
-    ));
+        left: herd::Leftover {
+            place: both_docs(&herd.repo),
+            why: why.to_string(),
+            text: sections(
+                herd.tracker.kind,
+                false,
+                true,
+                needs_info,
+                &relay(push_account(herd), "<branch>", ""),
+            )
+            .trim()
+            .to_string(),
+            for_lead: false,
+        },
+    });
     if let Some(github) = &herd.github
         && herd.tracker.kind == tracker::Kind::GitHub
     {
@@ -2667,13 +2729,18 @@ fn grill_batch_elsewhere(herd: &Herd) -> Vec<(String, String)> {
             .into_iter()
             .filter(|(name, ..)| ["grilling", "grill:batch"].contains(name))
             .collect();
-        elsewhere.push((
-            format!(
+        elsewhere.push(herd::ByHand {
+            heading: format!(
                 "Not created: labels on {}. Init creates each where missing with:",
                 github.slug
             ),
-            label_creates(github, &batch),
-        ));
+            left: herd::Leftover {
+                place: labels_place(&herd.repo, &github.slug),
+                why: why.to_string(),
+                text: label_creates(github, &batch),
+                for_lead: false,
+            },
+        });
     }
     elsewhere
 }
