@@ -16,7 +16,7 @@ use crate::herd_log::{HerdLog, LogError};
 use crate::herdr::{Agent, AgentStatus, Herdr};
 use crate::host_loop::requests::Writer;
 use crate::process::Procs;
-use crate::shepherd_mail::{self, STOPPED, WORKING};
+use crate::shepherd_mail::{self, STOPPED, Unanswered, WORKING};
 use crate::shepherd_pane::{Live, Sighting, sight};
 
 /// What a herd's shepherd does, as far as this machine can tell.
@@ -92,6 +92,14 @@ const WAITS: Waits = Waits {
     after: Duration::from_secs(10),
 };
 
+/// How old herdr's answer grows before it is asked again, while what is said
+/// of a message hangs on it: a herdr that hangs or is gone pushes nothing.
+const ASK_AGAIN: Duration = Duration::from_secs(20);
+
+/// How old herdr's answer may be and still vouch for a shepherd. Long enough
+/// for one that hung once to be asked again.
+const VOUCHES: Duration = Duration::from_secs(60);
+
 /// How long until an authority that refused an event is tried again, as it may be updated.
 const RETRY: Duration = Duration::from_secs(10 * 60);
 
@@ -99,11 +107,15 @@ const RETRY: Duration = Duration::from_secs(10 * 60);
 pub struct ShepherdWork<'a> {
     look: Box<Look<'a>>,
     waits: Waits,
-    /// herdr's latest answer.
-    agents: RefCell<Option<Vec<Agent>>>,
+    /// herdr's latest answer, and when it came.
+    agents: RefCell<Option<(Instant, Vec<Agent>)>>,
+    /// Whether the last pass had a message whose work hangs on herdr's answer.
+    hangs: Cell<bool>,
     herds: RefCell<BTreeMap<String, Watched>>,
     /// When the authority last refused one.
     refused: Cell<Option<Instant>>,
+    clock: Box<dyn Fn() -> Instant + 'a>,
+    warn: Box<dyn Fn(&str) + 'a>,
 }
 
 /// One herd's, since this host started.
@@ -124,8 +136,11 @@ impl<'a> ShepherdWork<'a> {
             look,
             waits: WAITS,
             agents: RefCell::default(),
+            hangs: Cell::default(),
             herds: RefCell::default(),
             refused: Cell::default(),
+            clock: Box::new(Instant::now),
+            warn: Box::new(|warning| eprintln!("loopherd: warning: {warning}")),
         }
     }
 
@@ -154,11 +169,12 @@ impl<'a> ShepherdWork<'a> {
         agents: Option<&[Agent]>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<String>> {
+        let now = (self.clock)();
         if let Some(agents) = agents {
-            *self.agents.borrow_mut() = Some(agents.to_vec());
+            *self.agents.borrow_mut() = Some((now, agents.to_vec()));
         }
-        let (pane, due) = self.due(here, herd, folded, agents.is_some(), Instant::now());
-        if (self.refused.get()).is_some_and(|at| at.elapsed() < RETRY) {
+        let (pane, due) = self.due(here, herd, folded, agents.is_some(), now);
+        if self.refuses(now) {
             return Ok(pane);
         }
         for (message, kind) in due {
@@ -174,11 +190,11 @@ impl<'a> ShepherdWork<'a> {
                     }
                 }
                 Err(e) if e.forbidden() => {
-                    if self.refused.replace(Some(Instant::now())).is_none() {
-                        eprintln!(
-                            "loopherd: warning: the authority doesn't take whether a shepherd is \
+                    if self.refused.replace(Some(now)).is_none() {
+                        (self.warn)(&format!(
+                            "the authority doesn't take whether a shepherd is \
                              working on a message yet, so its pages don't show it; update it ({e})"
-                        );
+                        ));
                     }
                     break;
                 }
@@ -186,6 +202,18 @@ impl<'a> ShepherdWork<'a> {
             }
         }
         Ok(pane)
+    }
+
+    /// Whether herdr should be asked again though it pushed nothing. Asked once a pass.
+    pub fn wants_agents(&self) -> bool {
+        let now = (self.clock)();
+        let old = |(at, _): &(Instant, _)| now.duration_since(*at) >= ASK_AGAIN;
+        self.hangs.take() && !self.refuses(now) && self.agents.borrow().as_ref().is_some_and(old)
+    }
+
+    /// Whether the authority refused one lately, so that it isn't sent more.
+    fn refuses(&self, now: Instant) -> bool {
+        (self.refused.get()).is_some_and(|at| now.duration_since(at) < RETRY)
     }
 
     /// The shepherd's pane, and each message something is now due of, with its
@@ -207,21 +235,39 @@ impl<'a> ShepherdWork<'a> {
         let watched = herds.entry(herd.to_string()).or_insert_with(|| Watched {
             seen: Seen::UNTOLD,
             old: { open.iter() }
-                .filter_map(|&(message, works)| (!works).then_some(message))
+                .filter_map(|m| (m.here && !m.works).then_some(m.seq))
                 .collect(),
             resting: BTreeMap::new(),
             sent: BTreeSet::new(),
         });
         // Its Claude may have ended since, which herdr needn't push.
         if (fresh || !open.is_empty())
-            && let Some(agents) = &*self.agents.borrow()
+            && let Some((at, agents)) = &*self.agents.borrow()
         {
             watched.seen = (self.look)(herd, agents);
+            // One that is gone is told without herdr.
+            if watched.seen.pane.is_some() && now.duration_since(*at) >= VOUCHES {
+                watched.seen.does = Does::Untold;
+            }
         }
         let mut due = vec![];
-        for &(message, works) in &open {
+        for &Unanswered {
+            seq: message,
+            works,
+            here,
+        } in &open
+        {
+            if !here {
+                // Said by the machine that published the herd before this one,
+                // whose word no longer counts.
+                due.extend(works.then_some((message, STOPPED)));
+                continue;
+            }
             if watched.old.contains(&message) {
                 continue;
+            }
+            if !watched.sent.contains(&(message, STOPPED)) {
+                self.hangs.set(true);
             }
             let kind = match (watched.seen.does, works) {
                 (Does::Works, _) => {
@@ -241,7 +287,7 @@ impl<'a> ShepherdWork<'a> {
             due.extend(kind.map(|kind| (message, kind)));
         }
         due.retain(|said| !watched.sent.contains(said));
-        let is_open = |message: &u64| open.iter().any(|(open, _)| open == message);
+        let is_open = |message: &u64| open.iter().any(|open| open.seq == *message);
         watched.resting.retain(|message, _| is_open(message));
         watched.sent.retain(|(message, _)| is_open(message));
         (watched.seen.pane.clone(), due)
@@ -250,6 +296,8 @@ impl<'a> ShepherdWork<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -259,9 +307,10 @@ mod tests {
     use crate::herd_state;
     use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
     use crate::host_loop::HostLoop;
-    use crate::host_loop::mirror::Mirror;
+    use crate::host_loop::mirror::{Mirror, PushedAgents, pass_with_pushes};
     use crate::host_loop::requests::People;
     use crate::process::ProcFs;
+    use crate::share::Sharing;
 
     /// Herd alpha, which the device `desk` publishes to a cloud, whose log
     /// holds olive's message, claimed by the shepherd on `desk`.
@@ -334,9 +383,18 @@ mod tests {
         }
 
         fn mirror<'a>(&'a self, log: &'a dyn HerdLog) -> Mirror<'a> {
+            self.mirror_with(log, self.work().at_once())
+        }
+
+        fn mirror_with<'a>(&'a self, log: &'a dyn HerdLog, work: ShepherdWork<'a>) -> Mirror<'a> {
             let desk = Writer::Device("desk".into());
-            Mirror::new(&self.authority, log, self.dir.path(), desk)
-                .with_shepherds(self.work().at_once())
+            Mirror::new(&self.authority, log, self.dir.path(), desk).with_shepherds(work)
+        }
+
+        /// The write IDs logged after `seq`.
+        fn logged_after(&self, seq: u64) -> Vec<String> {
+            let events = self.log.read_after("alpha", seq).unwrap();
+            events.into_iter().map(|e| e.write_id).collect()
         }
 
         /// What passes of `mirror` say of the shepherd's work, after herdr shows it as `status`.
@@ -358,8 +416,7 @@ mod tests {
                     "herdr is asked to push its changes"
                 );
             }
-            let events = self.log.read_after("alpha", before).unwrap();
-            events.into_iter().map(|e| e.write_id).collect()
+            self.logged_after(before)
         }
 
         fn said(&self, what: &str) -> Vec<String> {
@@ -373,6 +430,270 @@ mod tests {
     }
 
     const NOTHING: Vec<String> = vec![];
+
+    /// A host of [`Ground`]'s herd whose clock a test sets, in seconds.
+    struct Clocked<'a> {
+        ground: &'a Ground,
+        mirror: Mirror<'a>,
+        pushed: PushedAgents,
+        start: Instant,
+        now: Rc<Cell<Instant>>,
+    }
+
+    impl<'a> Clocked<'a> {
+        fn new(ground: &'a Ground) -> Self {
+            let start = Instant::now();
+            let now = Rc::new(Cell::new(start));
+            let clock = now.clone();
+            let work = ShepherdWork {
+                clock: Box::new(move || clock.get()),
+                ..ground.work()
+            };
+            Clocked {
+                ground,
+                mirror: ground.mirror_with(&ground.log, work),
+                pushed: PushedAgents::default(),
+                start,
+                now,
+            }
+        }
+
+        /// What a pass `secs` after the start says of the shepherd's work.
+        fn at(&mut self, secs: u64) -> Vec<String> {
+            self.now.set(self.start + Duration::from_secs(secs));
+            let before = self.ground.log.snapshot("alpha").unwrap().cursor;
+            let (pass, _) = pass_with_pushes(&self.mirror, &self.ground.herdr, &mut self.pushed);
+            assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+            self.ground.logged_after(before)
+        }
+
+        /// As [`Clocked::at`], after herdr pushes that the shepherd is `status`.
+        fn pushed_at(&mut self, secs: u64, status: AgentStatus) -> Vec<String> {
+            self.ground.herdr.set_status(SHEPHERD, status);
+            self.pushed.changed();
+            self.at(secs)
+        }
+    }
+
+    #[test]
+    fn work_ends_once_herdr_has_not_answered_for_a_minute() {
+        let ground = ground();
+        let mut host = Clocked::new(&ground);
+        assert_eq!(host.at(0), NOTHING);
+        ground.claimed_on("desk");
+        let said = host.pushed_at(1, AgentStatus::Working);
+        assert_eq!(said, ground.said("working"));
+
+        // A herdr that is gone or hangs pushes nothing.
+        ground.herdr.set_unreachable(true);
+        for secs in [30, 60, 61, 70] {
+            assert_eq!(host.at(secs), NOTHING, "{secs}");
+        }
+        assert_eq!(host.at(71), ground.said("stopped"));
+    }
+
+    #[test]
+    fn no_work_begins_on_an_answer_of_herdrs_over_a_minute_old() {
+        let ground = ground();
+        let mut host = Clocked::new(&ground);
+        assert_eq!(host.pushed_at(0, AgentStatus::Working), NOTHING);
+        ground.herdr.set_unreachable(true);
+        ground.claimed_on("desk");
+        for secs in [60, 61, 200] {
+            assert_eq!(host.at(secs), NOTHING, "{secs}");
+        }
+        ground.herdr.set_unreachable(false);
+        assert_eq!(host.at(201), ground.said("working"));
+    }
+
+    #[test]
+    fn a_long_turn_stays_work_while_herdr_answers_and_through_a_short_silence() {
+        let ground = ground();
+        let mut host = Clocked::new(&ground);
+        assert_eq!(host.at(0), NOTHING);
+        ground.claimed_on("desk");
+        let said = host.pushed_at(1, AgentStatus::Working);
+        assert_eq!(said, ground.said("working"));
+        let calls = ground.herdr.calls();
+        for secs in 2..=300 {
+            assert_eq!(host.at(secs), NOTHING, "{secs}");
+        }
+        let asked = ground.herdr.calls() - calls;
+        assert!((10..=20).contains(&asked), "herdr was asked {asked} times");
+
+        for secs in 301..=400 {
+            ground.herdr.set_unreachable((310..350).contains(&secs));
+            assert_eq!(host.at(secs), NOTHING, "{secs}");
+        }
+        // Nothing hangs on herdr's answer any more, so it is left alone.
+        ground.replied();
+        assert_eq!(host.at(401), NOTHING);
+        let calls = ground.herdr.calls();
+        for secs in 402..=500 {
+            assert_eq!(host.at(secs), NOTHING, "{secs}");
+        }
+        assert_eq!(ground.herdr.calls(), calls);
+    }
+
+    #[test]
+    fn work_another_machine_said_before_this_one_published_the_herd_ends() {
+        let ground = ground();
+        let log = InProcessLog::new(herd_state::fold);
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        let sent = json!({"kind": shepherd_mail::SENT, "from": "olive", "at": "T0", "about": null, "text": "hi"});
+        let claimed =
+            json!({"kind": shepherd_mail::CLAIMED, "message": 2, "host": "laptop", "at": "T1"});
+        let working = json!({"kind": WORKING, "message": 2, "at": "T2"});
+        for (id, body) in [
+            ("laptop-adopt-1", defined),
+            ("authority:shepherd-message-1", sent),
+            ("laptop-shepherd-claimed-2", claimed),
+            ("laptop-shepherd-working-2", working),
+        ] {
+            log.append("alpha", id, body).unwrap();
+        }
+        let ground = Ground { log, ..ground };
+        ground.herdr.set_status(SHEPHERD, AgentStatus::Working);
+        let mirror = ground.mirror(&ground.log);
+        assert!(mirror.pass(None).failed.is_empty());
+
+        assert!(mirror.pass(None).failed.is_empty());
+
+        let logged = ground.logged_after(4);
+        let stopped = "desk-shepherd-stopped-2".to_string();
+        assert_eq!(
+            logged.iter().filter(|id| **id == stopped).count(),
+            1,
+            "{logged:?}"
+        );
+        assert_eq!(ground.folded(), "stopped");
+    }
+
+    #[test]
+    fn work_ends_once_the_shepherd_cant_be_told() {
+        let ground = ground();
+        let mirror = ground.mirror(&ground.log);
+        assert_eq!(ground.passes(&mirror), NOTHING);
+        ground.claimed_on("desk");
+        let said = ground.shows(&mirror, AgentStatus::Working);
+        assert_eq!(said, ground.said("working"));
+
+        let untold = ShepherdWork::new(Box::new(|_, _| Seen::UNTOLD)).at_once();
+        let mirror = ground.mirror_with(&ground.log, untold);
+        let before = ground.log.snapshot("alpha").unwrap().cursor;
+        for _ in 0..2 {
+            assert!(mirror.pass(Some(&[])).failed.is_empty());
+        }
+        assert_eq!(ground.logged_after(before), ground.said("stopped"));
+    }
+
+    /// A log whose herd `config.toml` stops sharing right after each read of it.
+    struct Unsharing<'a> {
+        log: &'a InProcessLog,
+        config: PathBuf,
+    }
+
+    impl HerdLog for Unsharing<'_> {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            self.log.append(herd, write_id, body)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+            let read = self.log.snapshot(herd);
+            std::fs::write(&self.config, sharing_config("")).unwrap();
+            read
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    const URL: &str = "https://cloud.example:443";
+
+    fn sharing_config(shared: &str) -> String {
+        format!("authority = \"{URL}\"\nhost = \"desk\"\n[shared]\n{shared}\n")
+    }
+
+    #[test]
+    fn a_herd_unshared_between_the_read_and_the_append_gets_nothing_written() {
+        for unshared in [true, false] {
+            let ground = ground();
+            let config = ground.dir.path().join("config.toml");
+            let sharing = Sharing {
+                config_dir: ground.dir.path().into(),
+                state: ground.dir.path().into(),
+                url: URL.into(),
+                key: [0; 32],
+                device: "desk".into(),
+                hosted: None,
+            };
+            std::fs::write(&config, sharing_config("alpha = true")).unwrap();
+            let unsharing = Unsharing {
+                log: &ground.log,
+                config,
+            };
+            let log: &dyn HerdLog = match unshared {
+                true => &unsharing,
+                false => &ground.log,
+            };
+            ground.claimed_on("desk");
+            let working = json!({"kind": WORKING, "message": ground.message, "at": "T2"});
+            let last = ground.append(&ground.said("working")[0], working);
+            let mirror = ground.mirror(log).sharing(Some(sharing));
+
+            let pass = mirror.pass(Some(&ground.herdr.agents().unwrap()));
+
+            let (failed, written) = match unshared {
+                true => (1, NOTHING),
+                false => (0, ground.said("stopped")),
+            };
+            assert_eq!(pass.failed.len(), failed, "{:?}", pass.failed);
+            assert_eq!(ground.logged_after(last), written);
+        }
+    }
+
+    #[test]
+    fn an_authority_that_refused_is_tried_again_after_10_minutes_and_warned_of_once() {
+        let ground = ground();
+        let older = Older {
+            log: &ground.log,
+            refuses: true.into(),
+            asked: AtomicUsize::new(0),
+        };
+        let (start, secs) = (Instant::now(), Cell::new(0));
+        let warnings = RefCell::new(vec![]);
+        let work = ShepherdWork {
+            clock: Box::new(|| start + Duration::from_secs(secs.get())),
+            warn: Box::new(|warning| warnings.borrow_mut().push(warning.to_string())),
+            ..ground.work()
+        };
+        let mirror = ground.mirror_with(&older, work);
+        assert_eq!(ground.passes(&mirror), NOTHING);
+        ground.claimed_on("desk");
+        ground.herdr.set_status(SHEPHERD, AgentStatus::Working);
+        for (at, asked) in [(1, 1), (600, 1), (601, 2), (1200, 2), (1201, 3)] {
+            secs.set(at);
+            assert_eq!(ground.passes(&mirror), NOTHING);
+            assert_eq!(older.asked.load(Ordering::SeqCst), asked, "at {at}");
+        }
+        let warned = warnings.borrow();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("update it"), "{warned:?}");
+
+        older.refuses.store(false, Ordering::SeqCst);
+        secs.set(1801);
+        assert_eq!(ground.passes(&mirror), NOTHING);
+        assert_eq!(older.asked.load(Ordering::SeqCst), 4);
+    }
 
     #[test]
     fn a_shepherd_that_works_then_goes_idle_without_replying_is_said_once_each() {
@@ -456,10 +777,10 @@ mod tests {
         let work = ground.work();
         let start = Instant::now();
         let due = |status: AgentStatus, secs: u64| {
-            ground.herdr.set_status(SHEPHERD, status);
-            *work.agents.borrow_mut() = Some(ground.herdr.agents().unwrap());
-            let state = ground.log.snapshot("alpha").unwrap().state;
             let now = start + Duration::from_secs(secs);
+            ground.herdr.set_status(SHEPHERD, status);
+            *work.agents.borrow_mut() = Some((now, ground.herdr.agents().unwrap()));
+            let state = ground.log.snapshot("alpha").unwrap().state;
             let (pane, due) = work.due(Some("desk"), "alpha", &state, true, now);
             assert_eq!(pane.as_deref(), Some(SHEPHERDS_PANE));
             let kinds = due.into_iter().map(|(message, kind)| {
@@ -492,7 +813,7 @@ mod tests {
     /// A log on an authority from before these kinds, which refuses them or takes them and folds nothing.
     struct Older<'a> {
         log: &'a InProcessLog,
-        refuses: bool,
+        refuses: AtomicBool,
         asked: AtomicUsize,
     }
 
@@ -502,7 +823,7 @@ mod tests {
                 return self.log.append(herd, write_id, body);
             }
             self.asked.fetch_add(1, Ordering::SeqCst);
-            match self.refuses {
+            match self.refuses.load(Ordering::SeqCst) {
                 true => Err(LogError::Transport("forbidden: only the authority".into())),
                 false => Err(LogError::WriteIdReused(write_id.into())),
             }
@@ -531,7 +852,7 @@ mod tests {
             let ground = ground();
             let older = Older {
                 log: &ground.log,
-                refuses,
+                refuses: refuses.into(),
                 asked: AtomicUsize::new(0),
             };
             let mirror = ground.mirror(&older);
