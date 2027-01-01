@@ -954,7 +954,9 @@ changes hands while you type, the page says so and doesn't send. Type a message,
 there is one, and tap **Send**. It isn't typed into the shepherd's
 terminal: it waits in the herd's log until that shepherd's `loopherd watch`,
 on the host or on a joined machine of the herd's keeper, claims it and prints
-it once.
+it once. That works with every herd paused too: the shepherd's watch says
+`all drained` once, and run again it stays up for messages
+([D519](decisions/D519.md)).
 
 - **Waiting** shows how long ago you sent it. While it waits, **Withdraw**
   takes it back. After 5 minutes the page adds `no shepherd has picked this

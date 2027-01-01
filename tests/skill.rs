@@ -1340,7 +1340,7 @@ fn the_merged_and_all_drained_rows_promise_a_close_out_prompt_only_from_a_grill_
         (
             drained,
             [
-                "prints no watch line until a watch runs again",
+                "prints no watch line while no watch runs, or for a led herd before a watch's second round",
                 "it arrives as its grill's close-out prompt when that grill's prompt sends one, and nothing announces it otherwise (a grill `loopherd init` wrote sends none)",
                 "so check that grill's PR yourself",
             ],
@@ -1385,13 +1385,16 @@ fn a_drained_herds_lead_and_shepherd_each_hand_off_for_the_resume() {
              handoffs`), then tell the human to run \
              `/clear` and paste step 4's `continue as the loopherd shepherd from <path>` line, with \
              the path spelled out: a `go` alone resumes nothing here, since only a `shepherd \
-             handoff` line records the resume. Arm no `restart --self`; don't re-arm."
+             handoff` line records the resume. Arm no `restart --self`. Then, if any herd your \
+             watch reads is on an authority (`loopherd herds` tags it `shared` or `followed from \
+             …`, or this machine runs `loopherd authority serve`), re-arm your watch before you \
+             end your turn"
         ),
         "{shepherd}"
     );
     assert!(
         shepherd.contains(
-            "after `loopherd resume`, re-arm yours by hand, and run `loopherd restart lead-<herd>` \
+            "after `loopherd resume`, re-arm yours by hand if none runs, and run `loopherd restart lead-<herd>` \
              for a lead that handed off on `<herd> drained`"
         ),
         "{shepherd}"

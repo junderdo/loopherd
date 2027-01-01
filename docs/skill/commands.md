@@ -318,8 +318,9 @@ refuses.
   to re-arm (or `loopherd revive --name lead-<herd>` if its Claude is gone,
   which prompts it to re-arm). If it can't read the lead's mailbox it
   prints both with a warning (D235). Neither prompts anyone.
-  A watch that exited `drained` stays down: after `loopherd resume`, re-arm
-  yours by hand, and run `loopherd restart lead-<herd>` for a lead that
+  A watch that exited `drained` stays down, unless you re-armed yours for a
+  shared herd (D519): after `loopherd resume`, re-arm
+  yours by hand if none runs, and run `loopherd restart lead-<herd>` for a lead that
   handed off on `<herd> drained`, which starts it fresh on its handoff and
   re-arms its watch (D188). A revive between the drain and the resume
   (the startup revive with `revive_on_startup` on included) resumes the

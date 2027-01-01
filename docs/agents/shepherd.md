@@ -438,8 +438,9 @@ writes its handoff, reports `--kind handoff` and then `done`, and stops
 without restarting itself; leave it stopped while the herd is paused. On
 `all drained`, write your own handoff before telling the human, and give
 them the `/clear`-then-paste line to resume from it (a bare `go` resumes
-nothing here). After
-`loopherd resume loopherd-core`, re-arm your watch and run the one step
+nothing here). Then re-arm your watch if any herd it reads is shared or
+followed, so a message from the web page still wakes you (D519). After
+`loopherd resume loopherd-core`, re-arm your watch if none runs and run the one step
 `resume` prints for the lead: with its handoff waiting, `loopherd restart
 lead-loopherd-core` onto its handoff (`loopherd revive --name
 lead-loopherd-core` first if its Claude is gone; revive won't prompt it),

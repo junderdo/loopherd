@@ -287,6 +287,19 @@ impl OwnHerds {
         self.told_so_far(&url, herd).unwrap_or(false)
     }
 
+    /// As [`OwnHerds::shares_so_far`], but `None` until it is told. Of an
+    /// authority that can't say, it is what that last said, else false.
+    pub fn told_shared(self: &Arc<Self>, herd: &str) -> Option<bool> {
+        let file = crate::config::read(&self.config.join("config.toml"));
+        let Ok(Some(AuthoritySetting::Hosts(url))) = file.map(|file| file.authority) else {
+            return Some(self.shares(herd).unwrap_or(false));
+        };
+        self.told_so_far(&url, herd).or_else(|| {
+            let untold = self.asked.lock().unwrap().untold.contains(herd);
+            untold.then(|| self.last_told(&url).get(herd).copied().unwrap_or(false))
+        })
+    }
+
     /// Whether the authority at `url` said this process that `herd` is
     /// published from here, `None` until it says. Never waits for it.
     fn told_so_far(self: &Arc<Self>, url: &str, herd: &str) -> Option<bool> {
@@ -1007,6 +1020,7 @@ mod tests {
 
         let start = Instant::now();
         assert!(!own.shares_so_far("alpha"));
+        assert_eq!(own.told_shared("alpha"), None);
         // Asked meanwhile, and never answered.
         let _asking = listener.accept().unwrap();
         assert!(!own.shares_so_far("alpha") && !own.shares_so_far("beta"));
@@ -1035,6 +1049,9 @@ mod tests {
         assert_eq!(own.keeps_private("mine"), Some(true));
         assert_eq!(own.keeps_private("alpha"), Some(false));
         assert_eq!(own.keeps_private("new"), None);
+        // Asked of all three by now, and told of none.
+        let told = ["alpha", "mine", "new"].map(|herd| own.told_shared(herd));
+        assert_eq!(told, [Some(true), Some(false), Some(false)]);
     }
 
     #[test]
@@ -1074,6 +1091,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!own.shares_so_far("beta"));
+        assert_eq!(own.told_shared("alpha"), Some(true));
     }
 
     #[test]

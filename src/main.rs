@@ -778,6 +778,9 @@ enum Command {
     /// limit grew with a newly known model's window.
     /// It exits with `<herd> drained` (a lead's) or `all drained` (the
     /// shepherd's) once the herds it reads are paused with nothing in flight.
+    /// When one of them is shared or followed, `all drained` is said once a
+    /// drain: re-arm the shepherd's watch after it, and it stays up for
+    /// messages from the phone or web page.
     Watch {
         /// Only members of these herds, each one this shepherd's; a led herd
         /// narrows the shepherd to its lead.
@@ -2671,6 +2674,23 @@ fn notify_followed(
 struct Alongside<'a> {
     shepherd: &'a str,
     open: &'a std::sync::atomic::AtomicBool,
+    heard: &'a Heard,
+}
+
+/// Whether the followed herds' messages are heard, as their thread tells the watch.
+struct Heard(std::sync::Mutex<shepherd_inbox::Listening>);
+
+impl Heard {
+    fn get(&self) -> shepherd_inbox::Listening {
+        *self.0.lock().unwrap()
+    }
+
+    /// Keeps what was told before while an authority is asked anew.
+    fn tell(&self, listening: shepherd_inbox::Listening) {
+        if listening != shepherd_inbox::Listening::Starting {
+            *self.0.lock().unwrap() = listening;
+        }
+    }
 }
 
 /// Watches the followed `herds`, every one when empty, that are the calling
@@ -2817,6 +2837,7 @@ fn watch_followed(
         }),
         dir: authority.place().message_claims.clone(),
         asks: std::sync::Arc::new(|_: &str| true),
+        shares: std::sync::Arc::new(|_: &str| Some(true)),
         followed: true,
         left: None,
     };
@@ -2829,11 +2850,21 @@ fn watch_followed(
         watch::warn_once(&mut unclaimed, failure, &mut |why| {
             eprintln!("loopherd watch: warning: claim the phone's messages: {why}")
         });
-        claimed.ok().flatten()
+        let claimed = claimed.ok().flatten();
+        // One claimed is heard of by the wake it makes.
+        if let (Some(beside), None) = (beside, &claimed) {
+            beside.heard.tell(inbox.listening());
+        }
+        claimed
     };
     let claims: Option<&mut joined::ClaimMessages> = match shepherd.is_some() {
         true => Some(&mut claim),
-        false => None,
+        false => {
+            if let Some(beside) = beside {
+                beside.heard.tell(shepherd_inbox::Listening::No);
+            }
+            None
+        }
     };
     let remote = pairing.log;
     let follows: std::sync::Arc<joined::Follows> =
@@ -2887,6 +2918,7 @@ struct FollowedWatch {
     /// Has the thread, which ends its watch once woken, watch again.
     again: std::sync::mpsc::Sender<()>,
     open: Arc<std::sync::atomic::AtomicBool>,
+    heard: Arc<Heard>,
     /// Why they aren't read now, as last warned.
     unread: Option<String>,
 }
@@ -2903,6 +2935,7 @@ impl FollowedWatch {
 
     /// Watches `herds`, every followed one when empty, as `shepherd`'s.
     fn start(place: &joined::Place, herds: Vec<String>, shepherd: &str) -> Result<FollowedWatch> {
+        use shepherd_inbox::Listening;
         use std::sync::atomic::AtomicBool;
 
         let over = place.shepherds();
@@ -2911,15 +2944,25 @@ impl FollowedWatch {
         let ours = over
             .iter()
             .filter(|(herd, name)| (herds.is_empty() || herds.contains(herd)) && *name == shepherd);
-        let mut ours = ours.filter_map(|(herd, _)| place.state(herd));
-        let open = Arc::new(AtomicBool::new(ours.any(|state| joined::has_work(&state))));
+        let ours: Vec<&String> = ours.map(|(herd, _)| herd).collect();
+        let mut states = ours.iter().filter_map(|herd| place.state(herd));
+        let open = Arc::new(AtomicBool::new(
+            states.any(|state| joined::has_work(&state)),
+        ));
+        let heard = Arc::new(Heard(Listening::Starting.into()));
+        let unreached = match ours.is_empty() {
+            true => Listening::No,
+            false => Listening::Yes,
+        };
         let (send, news) = std::sync::mpsc::channel();
         let (again, dropped) = std::sync::mpsc::channel();
         let (shepherd, still_open) = (shepherd.to_string(), open.clone());
+        let still_heard = heard.clone();
         let watch = move || {
             let beside = Alongside {
                 shepherd: &shepherd,
                 open: &still_open,
+                heard: &still_heard,
             };
             let reached = || drop(send.send(FollowedNews::Reached));
             loop {
@@ -2934,7 +2977,12 @@ impl FollowedWatch {
                         continue;
                     }
                     Ok(FollowedEnd::TimedOut | FollowedEnd::Rescoped) => continue,
-                    Err(e) => FollowedNews::Unread(format!("{e:#}")),
+                    Err(e) => {
+                        if still_heard.get() == Listening::Starting {
+                            still_heard.tell(unreached);
+                        }
+                        FollowedNews::Unread(format!("{e:#}"))
+                    }
                 };
                 if send.send(news).is_err() {
                     return;
@@ -2951,6 +2999,7 @@ impl FollowedWatch {
             news,
             again,
             open,
+            heard,
             unread: None,
         })
     }
@@ -2988,6 +3037,10 @@ impl watch::Beside for FollowedWatch {
 
     fn has_work(&self) -> bool {
         self.open.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn listening(&self) -> shepherd_inbox::Listening {
+        self.heard.get()
     }
 }
 
@@ -5336,15 +5389,18 @@ fn own_route(
         return Ok(None);
     };
     type Connect = std::sync::Arc<shepherd_inbox::Connect>;
-    let (connect, dir, left, asks): (Connect, _, _, _) = match publishes_to {
+    type Shares = std::sync::Arc<shepherd_inbox::Shares>;
+    let (connect, dir, left, asks, shares): (Connect, _, _, _, Shares) = match publishes_to {
         None => {
-            let config = config.to_path_buf();
+            let (config, serves) = (config.to_path_buf(), config.to_path_buf());
             let asks: std::sync::Arc<shepherd_inbox::Asks> = std::sync::Arc::new(|_: &str| true);
             (
                 std::sync::Arc::new(move || serve::local(&config).map(connection)),
                 state.join("authority").join("message-claims").join("own"),
                 None,
                 asks,
+                // `serve` leaves its pairing behind as it stops, and may be back.
+                std::sync::Arc::new(move |_: &str| Some(serve::has_served(&serves))),
             )
         }
         Some(_) => {
@@ -5353,7 +5409,7 @@ fn own_route(
             let follows = config::joined_authority(&config.join("config.toml"))?.is_some()
                 && place.follows_any();
             let shared = place.message_claims.join("shared");
-            let (config, own) = (config.to_path_buf(), own.clone());
+            let (config, own, told) = (config.to_path_buf(), own.clone(), own.clone());
             // The followed herds' watch holds the claims there as long as one goes unanswered.
             let (dir, left) = match follows {
                 true => (shared, None),
@@ -5365,6 +5421,7 @@ fn own_route(
                 left,
                 // Asked in the watch's own thread, which reports members too.
                 std::sync::Arc::new(move |herd: &str| own.shares_so_far(herd)),
+                std::sync::Arc::new(move |herd: &str| told.told_shared(herd)),
             )
         }
     };
@@ -5372,6 +5429,7 @@ fn own_route(
         connect,
         dir,
         asks,
+        shares,
         followed: false,
         left,
     }))
@@ -8012,6 +8070,13 @@ mod tests {
         let shares = config("[shared]\nalpha = true\n");
         assert_ne!(shares.dir, private.dir);
         assert!((shares.asks)("alpha") && !(shares.asks)("beta"));
+        let told = ["alpha", "beta"].map(|herd| (shares.shares)(herd));
+        assert_eq!(told, [Some(true), Some(false)]);
+        assert_eq!((private.shares)("alpha"), Some(false));
+        let local = dir.path().join("authority/local.json");
+        std::fs::write(&local, "{}").unwrap();
+        assert_eq!((private.shares)("alpha"), Some(true), "`serve` ran here");
+        std::fs::remove_file(local).unwrap();
         assert_eq!((shares.connect)().unwrap().device, "desk");
         assert!(shares.dir.ends_with("shared"));
 
