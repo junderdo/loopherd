@@ -12,10 +12,13 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 use super::edit::edit;
 use super::{NEW_CARDS, Paths, SwitchValues, expand_home, lead_defaults, load, rename_new_cards};
 use crate::authority::{Backed, Backups, Held};
+pub use leftovers::Leftover;
+use leftovers::Leftovers;
 use prompt::{Anchored, Place, Placed, PromptEdit, Reworded};
 
 mod gh_account;
 mod groom_quotes;
+mod leftovers;
 mod prompt;
 mod squash;
 
@@ -54,13 +57,27 @@ pub struct RepoSetup {
     pub edits: Vec<RepoEdit>,
     /// What else a yes does, each a heading over the commands it stands for.
     pub creates: Vec<(String, String)>,
-    /// What the human must place, each a heading saying why over the text.
-    pub by_hand: Vec<(String, String)>,
+    /// What the human must place.
+    pub by_hand: Vec<ByHand>,
     /// What must happen before a later run can offer what is shown by hand,
     /// as "gh works", when an answer now must not decline it for good.
     pub again_once: Option<String>,
     /// Makes the change as the repo reads now, and says what it did or left.
-    pub run: Box<dyn Fn() -> Vec<(String, String)>>,
+    pub run: Box<dyn Fn() -> Vec<Outcome>>,
+}
+
+/// A change shown for the human to place.
+pub struct ByHand {
+    /// Shown over the text, saying what isn't done and where it goes.
+    pub heading: String,
+    pub left: Leftover,
+}
+
+/// One part of a change a yes ran.
+pub enum Outcome {
+    /// A line saying what it did.
+    Done(String),
+    Left(ByHand),
 }
 
 pub struct RepoEdit {
@@ -77,9 +94,9 @@ pub struct NewTemplate {
     pub prompt: Option<(String, String)>,
     /// For a template the queue routes tasks to, the routing it needs.
     pub queue: Option<RoutedQueue>,
-    /// What init also writes for it beyond the herd file and its prompt, each
-    /// a heading naming where, and the text; shown, never written.
-    pub elsewhere: Vec<(String, String)>,
+    /// What init also writes for it beyond the herd file and its prompt;
+    /// shown, never written.
+    pub elsewhere: Vec<ByHand>,
     /// What init also does for it beyond the herd file and its prompt.
     pub on_apply: Option<OnApply>,
 }
@@ -88,11 +105,12 @@ pub struct OnApply {
     /// What `run` would change as things stand, a line each; asked only when
     /// the template is offered.
     pub offer: Box<dyn Fn() -> Vec<String>>,
-    /// Run once the template is added; each heading says what it did or left
-    /// undone, over any text the human needs.
-    pub run: Box<dyn Fn() -> Vec<(String, String)>>,
+    /// Run once the template is added; says what it did or left undone.
+    pub run: Box<dyn Fn() -> Vec<Outcome>>,
     /// Shown, as `elsewhere` is, when the template isn't added.
-    pub undone: Vec<(String, String)>,
+    pub undone: Vec<ByHand>,
+    /// The migration that offers a herd with the template what `run` leaves.
+    pub offered_by: &'static str,
 }
 
 /// The `[queue]` init writes without and with a routed template. The template
@@ -138,7 +156,9 @@ enum State {
 
 struct HandEdit {
     reason: String,
-    place: String,
+    /// Each a prompt file's path, or a key or table of the herd file, which
+    /// starts with `[`.
+    places: Vec<String>,
     snippet: String,
 }
 
@@ -147,12 +167,30 @@ impl HandEdit {
         writeln!(
             out,
             "{outcome}: {}. It belongs in {}:",
-            self.reason, self.place
+            self.reason,
+            self.places.join(", ")
         )?;
         for line in self.snippet.lines() {
             writeln!(out, "  {line}")?;
         }
         Ok(())
+    }
+
+    /// As saved, `herd_file` named beside what belongs in it.
+    fn left(&self, herd_file: &Path) -> Leftover {
+        let places = self
+            .places
+            .iter()
+            .map(|place| match place.starts_with('[') {
+                true => format!("{}: {place}", herd_file.display()),
+                false => place.clone(),
+            });
+        Leftover {
+            place: places.collect::<Vec<_>>().join("; "),
+            why: self.reason.clone(),
+            text: self.snippet.clone(),
+            for_lead: false,
+        }
     }
 }
 
@@ -231,7 +269,7 @@ static MIGRATIONS: [Migration; 19] = [
         state: |herd| local_rename(herd, &WAYFINDING_RENAME),
     },
     Migration {
-        id: "wayfinding-setup",
+        id: WAYFINDING_SETUP,
         explanation: "Adds what init writes in the repo for [template.wayfinding]: the docs' Wayfinding\n\
                       tasks section and, for a GitHub tracker, the wayfinding: labels.",
         lead_reads_at_start: false,
@@ -383,7 +421,7 @@ fn gh_account_prompts(herd: &Herd) -> State {
              or its quoting can't hold the change{other_form}",
             edit.account
         ),
-        place: unplaced.join(", "),
+        places: unplaced,
         snippet: format!(
             "{{gh_account}}, in place of {} where a command runs gh as it{record}",
             edit.account
@@ -578,7 +616,7 @@ fn wayfinding_order(herd: &Herd) -> State {
     let Some(ordered) = ordered_wayfinding(source) else {
         return State::Tailored(HandEdit {
             reason: "its quoting can't hold the change".into(),
-            place: "[queue]'s source".into(),
+            places: vec!["[queue]'s source".into()],
             snippet: format!(
                 "{} in place of {API_ORDER_WAYFINDING_SKILL}",
                 crate::init::GITHUB_WAYFINDING_SKILL
@@ -616,6 +654,8 @@ fn ordered_wayfinding(source: &Value) -> Option<Value> {
     Some(new)
 }
 
+/// Also offers what a yes to wayfinding leaves undone.
+pub const WAYFINDING_SETUP: &str = "wayfinding-setup";
 const GRILL_BATCH_STEP: &str = "grill-batch";
 const GRILL_LEAVES_BATCH_STEP: &str = "grill-leaves-batch";
 
@@ -990,9 +1030,26 @@ fn table_prompt(herd: &Herd, at: &'static [&'static str], edit: &'static dyn Pro
     };
     State::Tailored(HandEdit {
         reason,
-        place: format!("{source}, {}", edit.place_name()),
+        places: vec![format!("{source}, {}", edit.place_name())],
         snippet: edit.snippet(&prompt),
     })
+}
+
+/// Where `herd`'s lead prompt is: its prompt file, or the herd file's `[lead]`.
+pub fn lead_prompt_place(paths: &Paths, herd: &str) -> String {
+    let doc: Option<DocumentMut> = (paths.definitions.read(herd).ok()).and_then(|t| t.parse().ok());
+    let file = (doc.as_ref())
+        .and_then(|doc| table_at(doc, &["lead"])?.get("prompt_file")?.as_str())
+        .map(|file| expand_home(file, &paths.home));
+    match (file, paths.definitions.location(herd)) {
+        (Some(file), _) => paths
+            .definitions
+            .prompt_location(&file)
+            .display()
+            .to_string(),
+        (None, Ok(herd_file)) => format!("{}: [lead]'s prompt", herd_file.display()),
+        (None, Err(_)) => "[lead]'s prompt".to_string(),
+    }
 }
 
 /// The table at the path of keys `at`, such as `["template", "grill"]`.
@@ -1109,7 +1166,7 @@ fn merged_repo(herd: &Herd) -> State {
     );
     State::Tailored(HandEdit {
         reason: "this herd's own value is kept".into(),
-        place: "[template.issue]".into(),
+        places: vec!["[template.issue]".into()],
         snippet: format!("merged = {}", Value::from(command)),
     })
 }
@@ -1126,8 +1183,30 @@ pub fn upgrade(
         Some(herd) => vec![herd.to_string()],
         None => paths.definitions.names()?,
     };
+    let mut leftovers = Leftovers::new(paths);
+    let outcome = upgrade_herds(
+        paths,
+        &herds,
+        herd_named,
+        &mut how,
+        &mut leftovers,
+        &mut *out,
+    );
+    // A run stopped partway still says where what it left is.
+    let told = leftovers.tell(out);
+    outcome.and(told)
+}
+
+fn upgrade_herds(
+    paths: &Paths,
+    herds: &[String],
+    herd_named: bool,
+    how: &mut Upgrade,
+    leftovers: &mut Leftovers,
+    out: &mut dyn Write,
+) -> Result<()> {
     let mut backups = Backups::new(how.now);
-    for herd in &herds {
+    for herd in herds {
         // A name that can't be a herd's fails the run rather than being skipped.
         paths.definitions.location(herd)?;
         if let Err(invalid) = super::checked_alone(herd, paths) {
@@ -1137,7 +1216,7 @@ pub fn upgrade(
             writeln!(out, "{herd}: skipped, {invalid}")?;
             continue;
         }
-        upgrade_herd(paths, herd, &mut how, &mut backups, out)
+        upgrade_herd(paths, herd, how, &mut backups, leftovers, out)
             .with_context(|| format!("upgrade {herd}"))?;
     }
     Ok(())
@@ -1214,6 +1293,7 @@ fn upgrade_herd(
     herd: &str,
     how: &mut Upgrade,
     backups: &mut Backups,
+    leftovers: &mut Leftovers,
     out: &mut dyn Write,
 ) -> Result<()> {
     let file = paths.definitions.location(herd)?;
@@ -1265,14 +1345,15 @@ fn upgrade_herd(
             .parse()
             .with_context(|| file.display().to_string())?;
         let header = format!("{} — {}", migration.id, migration.explanation);
-        let decline = |declined: bool, backups: &mut Backups| -> Result<()> {
+        let decline = |declined: bool, backups: &mut Backups, leftovers: &mut Leftovers| {
             if declined {
                 edit(paths, herd, Some(backups), |doc| {
                     add_declined(doc, migration.id);
                     Ok(true)
                 })?;
+                leftovers.settle(herd, migration.id);
             }
-            Ok(())
+            anyhow::Ok(())
         };
         let declined = match state(migration, &doc) {
             State::Current => continue,
@@ -1310,7 +1391,8 @@ fn upgrade_herd(
                     write!(out, "{}", diff.unified_diff().header(&shown, &shown))?;
                     offered.push(change);
                 }
-                if let Some(by_hand) = by_hand {
+                if let Some(by_hand) = &by_hand {
+                    leftovers.save(herd, migration, [&by_hand.left(&file)], "");
                     by_hand.show(out, "Left for a hand edit")?;
                 }
                 if offered.is_empty() {
@@ -1343,6 +1425,9 @@ fn upgrade_herd(
                         let pending = |doc: &DocumentMut| state(migration, doc);
                         apply(paths, herd, &pending, change, backups, out)?;
                     }
+                    if by_hand.is_none() {
+                        leftovers.settle(herd, migration.id);
+                    }
                     false
                 } else {
                     true
@@ -1372,7 +1457,8 @@ fn upgrade_herd(
                             )?;
                             continue;
                         }
-                        decline(ask(input, out, "Stop offering this?", false)?, backups)?;
+                        let stop = ask(input, out, "Stop offering this?", false)?;
+                        decline(stop, backups, leftovers)?;
                         continue;
                     }
                 };
@@ -1385,11 +1471,6 @@ fn upgrade_herd(
                     .as_ref()
                     .and_then(|queue| Some((queue, unroutable(&doc, name, queue)?)));
                 if let Some((queue, reason)) = unrouted {
-                    writeln!(
-                        out,
-                        "Not applied: {reason}. Together they belong in {}:",
-                        file.display()
-                    )?;
                     let mut snippet = DocumentMut::new();
                     let changed = changed_keys(queue);
                     let mut keys = Table::new();
@@ -1400,17 +1481,40 @@ fn upgrade_herd(
                         }
                     }
                     snippet.insert("queue", Item::Table(keys));
-                    for line in snippet
-                        .to_string()
-                        .lines()
-                        .chain([""])
-                        .chain(new.table.lines())
-                    {
-                        match line {
-                            "" => writeln!(out)?,
-                            line => writeln!(out, "  {line}")?,
+                    let snippet = format!("{snippet}\n{}", new.table);
+                    let mut left = vec![Leftover {
+                        place: format!("{}: [queue] and [template.{name}]", file.display()),
+                        why: reason.clone(),
+                        text: snippet.clone(),
+                        for_lead: false,
+                    }];
+                    let missing = (prompt.as_ref())
+                        .filter(|(prompt, _)| !paths.definitions.has_prompt(prompt));
+                    left.extend(missing.map(|(prompt, text)| {
+                        Leftover {
+                            place: paths
+                                .definitions
+                                .prompt_location(prompt)
+                                .display()
+                                .to_string(),
+                            why: format!("[template.{name}], which names it, wasn't added"),
+                            text: text.to_string(),
+                            for_lead: false,
                         }
-                    }
+                    }));
+                    left.extend(beyond_herd_file(&new).cloned());
+                    leftovers.save(
+                        herd,
+                        migration,
+                        &left,
+                        "These go together: place all of them or none.",
+                    );
+                    writeln!(
+                        out,
+                        "Not applied: {reason}. Together they belong in {}:",
+                        file.display()
+                    )?;
+                    show_indented(out, &snippet)?;
                     match &prompt {
                         Some((prompt, _)) if paths.definitions.has_prompt(prompt) => writeln!(
                             out,
@@ -1423,16 +1527,11 @@ fn upgrade_herd(
                                 "And the prompt it names belongs in {}:",
                                 paths.definitions.prompt_location(prompt).display()
                             )?;
-                            for line in text.lines() {
-                                match line {
-                                    "" => writeln!(out)?,
-                                    line => writeln!(out, "  {line}")?,
-                                }
-                            }
+                            show_indented(out, text)?;
                         }
                         None => {}
                     }
-                    show_elsewhere(out, &new.elsewhere)?;
+                    show_by_hand(out, &new.elsewhere)?;
                     show_undone(out, &new)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else if let Some((prompt, _)) = prompt
@@ -1440,6 +1539,21 @@ fn upgrade_herd(
                     .filter(|(prompt, _)| paths.definitions.has_prompt(prompt))
                 {
                     let path = paths.definitions.prompt_location(prompt);
+                    let mut left = vec![Leftover {
+                        place: format!("{}: [template.{name}]", file.display()),
+                        why: format!(
+                            "{} already exists, and upgrade never replaces a prompt",
+                            path.display()
+                        ),
+                        text: new.table.clone(),
+                        for_lead: false,
+                    }];
+                    left.extend(beyond_herd_file(&new).cloned());
+                    let note = format!(
+                        "Or, if the human says so, delete {} to have this change offered again.",
+                        path.display()
+                    );
+                    leftovers.save(herd, migration, &left, &note);
                     writeln!(
                         out,
                         "Not applied: {} already exists, and upgrade never replaces a prompt.",
@@ -1454,7 +1568,7 @@ fn upgrade_herd(
                         "Or delete {} to have this change offered again.",
                         path.display()
                     )?;
-                    show_elsewhere(out, &new.elsewhere)?;
+                    show_by_hand(out, &new.elsewhere)?;
                     show_undone(out, &new)?;
                     ask(input, out, "Stop offering this?", false)?
                 } else {
@@ -1471,7 +1585,16 @@ fn upgrade_herd(
                             .to_string();
                         write!(out, "{}", diff.unified_diff().header("/dev/null", &shown))?;
                     }
-                    show_elsewhere(out, &new.elsewhere)?;
+                    if !new.elsewhere.is_empty() {
+                        let note = format!(
+                            "This goes with [template.{name}]: place it only if {} has that \
+                             template.",
+                            file.display()
+                        );
+                        let left = new.elsewhere.iter().map(|e| &e.left);
+                        leftovers.save(herd, migration, left, &note);
+                    }
+                    show_by_hand(out, &new.elsewhere)?;
                     show_offer(out, &new)?;
                     if ask(input, out, "Apply?", true)? {
                         if let Some((prompt, text)) = &prompt {
@@ -1509,8 +1632,14 @@ fn upgrade_herd(
                                 "Not applied: {} changed while the offer waited.",
                                 file.display()
                             )?;
-                        } else if let Some(on_apply) = &new.on_apply {
-                            show_elsewhere(out, &(on_apply.run)())?;
+                        } else {
+                            if new.elsewhere.is_empty() {
+                                leftovers.settle(herd, migration.id);
+                            }
+                            if let Some(on_apply) = &new.on_apply {
+                                let by = migration_named(on_apply.offered_by);
+                                show_outcomes(out, &(on_apply.run)(), herd, by, leftovers)?;
+                            }
                         }
                         false
                     } else {
@@ -1539,27 +1668,37 @@ fn upgrade_herd(
                 }
                 show_elsewhere(out, &setup.creates)?;
                 if !applies {
-                    show_elsewhere(out, &setup.by_hand)?;
+                    let note = match &setup.again_once {
+                        Some(once) => format!(
+                            "Or run `loopherd herd upgrade {herd}` again once {once}, and it may \
+                             place this itself."
+                        ),
+                        None => String::new(),
+                    };
+                    let left = setup.by_hand.iter().map(|b| &b.left);
+                    leftovers.save(herd, migration, left, &note);
+                    show_by_hand(out, &setup.by_hand)?;
                     if let Some(once) = &setup.again_once {
                         writeln!(out, "Run loopherd herd upgrade {herd} again once {once}.")?;
                         continue;
                     }
                     ask(input, out, "Stop offering this?", false)?
                 } else if ask(input, out, "Apply?", true)? {
-                    show_elsewhere(out, &(setup.run)())?;
+                    show_outcomes(out, &(setup.run)(), herd, migration, leftovers)?;
                     false
                 } else {
-                    show_elsewhere(out, &setup.by_hand)?;
+                    show_by_hand(out, &setup.by_hand)?;
                     true
                 }
             }
             State::Tailored(by_hand) => {
                 writeln!(out, "{header}")?;
+                leftovers.save(herd, migration, [&by_hand.left(&file)], "");
                 by_hand.show(out, "Not applied")?;
                 ask(input, out, "Stop offering this?", false)?
             }
         };
-        decline(declined, backups)?;
+        decline(declined, backups, leftovers)?;
     }
     Ok(())
 }
@@ -1638,7 +1777,7 @@ fn show_offer(out: &mut dyn Write, new: &NewTemplate) -> Result<()> {
 
 fn show_undone(out: &mut dyn Write, new: &NewTemplate) -> Result<()> {
     match &new.on_apply {
-        Some(on_apply) => show_elsewhere(out, &on_apply.undone),
+        Some(on_apply) => show_by_hand(out, &on_apply.undone),
         None => Ok(()),
     }
 }
@@ -1646,14 +1785,64 @@ fn show_undone(out: &mut dyn Write, new: &NewTemplate) -> Result<()> {
 fn show_elsewhere(out: &mut dyn Write, elsewhere: &[(String, String)]) -> Result<()> {
     for (heading, text) in elsewhere {
         writeln!(out, "{heading}")?;
-        for line in text.lines() {
-            match line {
-                "" => writeln!(out)?,
-                line => writeln!(out, "  {line}")?,
-            }
+        show_indented(out, text)?;
+    }
+    Ok(())
+}
+
+fn show_by_hand(out: &mut dyn Write, by_hand: &[ByHand]) -> Result<()> {
+    for ByHand { heading, left } in by_hand {
+        writeln!(out, "{heading}")?;
+        show_indented(out, &left.text)?;
+    }
+    Ok(())
+}
+
+fn show_indented(out: &mut dyn Write, text: &str) -> Result<()> {
+    for line in text.lines() {
+        match line {
+            "" => writeln!(out)?,
+            line => writeln!(out, "  {line}")?,
         }
     }
     Ok(())
+}
+
+/// Shows what a yes did, and saves what it left as `migration`'s entry.
+fn show_outcomes(
+    out: &mut dyn Write,
+    outcomes: &[Outcome],
+    herd: &str,
+    migration: &Migration,
+    leftovers: &mut Leftovers,
+) -> Result<()> {
+    let left: Vec<_> = (outcomes.iter())
+        .filter_map(|outcome| match outcome {
+            Outcome::Done(_) => None,
+            Outcome::Left(by_hand) => Some(&by_hand.left),
+        })
+        .collect();
+    match left.is_empty() {
+        true => leftovers.settle(herd, migration.id),
+        false => leftovers.save(herd, migration, left, ""),
+    }
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Done(line) => writeln!(out, "{line}")?,
+            Outcome::Left(by_hand) => show_by_hand(out, std::slice::from_ref(by_hand))?,
+        }
+    }
+    Ok(())
+}
+
+/// What goes with a template that isn't added, outside the herd file and its prompt.
+fn beyond_herd_file(new: &NewTemplate) -> impl Iterator<Item = &Leftover> {
+    let undone = new.on_apply.iter().flat_map(|on_apply| &on_apply.undone);
+    new.elsewhere.iter().chain(undone).map(|b| &b.left)
+}
+
+fn migration_named(id: &str) -> &'static Migration {
+    (MIGRATIONS.iter().find(|m| m.id == id)).expect("a migration of this table")
 }
 
 /// Whether the lead or a template of `doc` names `prompt` as its prompt file.
@@ -2005,7 +2194,7 @@ merge = false # the human merges
         let (dir, paths) = herds(&herd);
         let printed = answered(&paths, Some("h"), "\n", &[]);
         assert_eq!(
-            printed,
+            before_block(&printed),
             "merged-repo — Names the repo in [template.issue]'s merged check with --repo <owner>/<name>,\n\
              so it works from any directory and behind an ssh host alias.\n\
              Not applied: this herd's own value is kept. It belongs in [template.issue]:\n  \
@@ -2019,6 +2208,208 @@ merge = false # the human merges
             "{dir:?}"
         );
         assert!(answered(&paths, Some("h"), "\n", &[]).starts_with("merged-repo — "));
+    }
+
+    /// What a run printed before the block naming what it left.
+    fn before_block(printed: &str) -> &str {
+        printed.split("\n---- ").next().unwrap()
+    }
+
+    fn leftovers(paths: &Paths, herd: &str) -> String {
+        fs::read_to_string(paths.state.join(format!("upgrades/{herd}.md"))).unwrap()
+    }
+
+    #[test]
+    fn a_change_shown_for_a_hand_edit_is_saved_and_the_run_ends_with_a_prompt_for_it() {
+        let (dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        let out = answered(&paths, Some("h"), "\n", &[]);
+        let file = dir.path().join("upgrades/h.md");
+        let block = format!(
+            "Stop offering this? [y/N] \n---- 1 change needs a hand ----\n  \
+             Paste this to your shepherd:\n\n  \
+             Spawn an agent to place the loopherd changes listed in\n  {}.",
+            file.display()
+        );
+        assert!(out.contains(&block), "{out}");
+        assert!(out.ends_with("herd settings or prompts.\n"), "{out}");
+        let saved = leftovers(&paths, "h");
+        let herd_file = paths.herds_dir().join("h.toml");
+        for part in [
+            "## Change: merged-repo\n",
+            "Names the repo in [template.issue]'s merged check",
+            &format!("- Where: {}: [template.issue]\n", herd_file.display()),
+            "- Why it wasn't placed: this herd's own value is kept\n",
+            "```text\nmerged = \"GH_TOKEN=$(gh auth token --user me) gh pr list --repo <owner>/<name>",
+            "No running lead needs a restart",
+        ] {
+            assert!(saved.contains(part), "{part}\n---\n{saved}");
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    fn saved_files(paths: &Paths) -> Vec<String> {
+        let dir = paths.state.join("upgrades");
+        let Ok(entries) = fs::read_dir(dir) else {
+            return vec![];
+        };
+        entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn leftovers_in_several_herds_share_one_block_naming_every_file() {
+        let (dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        for herd in ["i", "j"] {
+            let text = unled_with(MERGED_BY_HAND).replace("/src/repo", &format!("/src/{herd}"));
+            fs::write(paths.herds_dir().join(format!("{herd}.toml")), text).unwrap();
+        }
+        let out = answered(&paths, None, "\n\n\n", &[]);
+        assert_eq!(out.matches("Paste this to your shepherd:").count(), 1);
+        assert!(out.contains("---- 3 changes need a hand ----\n"), "{out}");
+        let prompt = out.split("your shepherd:\n\n").nth(1).unwrap();
+        assert!(prompt.lines().all(|l| l.starts_with("  ")), "{prompt}");
+        let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let at = |herd: &str| dir.path().join(format!("upgrades/{herd}.md"));
+        assert_eq!(
+            prompt,
+            format!(
+                "Spawn an agent to place the loopherd changes listed in {}, {} and {}. Keep my \
+                 own wording. Put repo docs in a PR, and show me a diff before changing any herd \
+                 settings or prompts.",
+                at("h").display(),
+                at("i").display(),
+                at("j").display()
+            )
+        );
+        for herd in ["h", "i", "j"] {
+            assert!(leftovers(&paths, herd).contains("## Change: merged-repo"));
+        }
+    }
+
+    #[test]
+    fn a_later_run_replaces_an_entry_and_keeps_the_others() {
+        let (_dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        answered(&paths, Some("h"), "\n", &[]);
+        let first = leftovers(&paths, "h");
+        let file = paths.state.join("upgrades/h.md");
+        let other = "## Change: from-a-newer-release\n\nkept\n\n```text\n## Any heading\n```\n";
+        let old = first.replace("this herd's own value is kept", "an old reason");
+        assert_ne!(old, first);
+        fs::write(&file, format!("{old}\n{other}")).unwrap();
+
+        let out = answered(&paths, Some("h"), "\n", &[]);
+
+        assert!(out.contains("1 change needs a hand"), "{out}");
+        assert_eq!(leftovers(&paths, "h"), format!("{first}\n{other}"));
+    }
+
+    #[test]
+    fn a_yes_to_stop_offering_removes_the_entry_and_the_file_with_its_last_one() {
+        let (_dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        answered(&paths, Some("h"), "\n", &[]);
+        assert_eq!(saved_files(&paths), ["h.md"]);
+
+        let out = answered(&paths, Some("h"), "y\n", &[]);
+
+        assert!(!out.contains("need"), "{out}");
+        assert_eq!(saved_files(&paths), [""; 0]);
+    }
+
+    #[test]
+    fn a_run_stopped_at_a_question_has_saved_what_it_showed_and_says_where() {
+        let (_dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        let mut out = vec![];
+        let stopped = upgraded_typing(&paths, "", &mut out);
+        assert!(stopped.is_err());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("1 change needs a hand"), "{out}");
+        assert!(leftovers(&paths, "h").contains("## Change: merged-repo"));
+    }
+
+    #[test]
+    fn a_change_is_saved_before_its_question_is_read() {
+        struct AtQuestion<'a>(&'a Paths, bool);
+        impl std::io::Read for AtQuestion<'_> {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                unreachable!("read by line")
+            }
+        }
+        impl BufRead for AtQuestion<'_> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                self.1 = leftovers(self.0, "h").contains("## Change: merged-repo");
+                Ok(b"\n")
+            }
+            fn consume(&mut self, _: usize) {}
+        }
+        let (_dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        let mut input = AtQuestion(&paths, false);
+        upgraded_from(&paths, Some(&mut input), &mut vec![]).unwrap();
+        assert!(input.1);
+    }
+
+    #[test]
+    fn without_a_terminal_no_file_is_written() {
+        let (_dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        let mut out = vec![];
+        upgraded_from(&paths, None, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "h: 1 new feature: merged-repo\n  run: loopherd herd upgrade h\n"
+        );
+        assert!(!paths.state.join("upgrades").exists());
+    }
+
+    #[test]
+    fn an_unwritable_state_dir_is_told_and_the_run_still_shows_each_change() {
+        let (dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        fs::write(dir.path().join("upgrades"), "not a folder").unwrap();
+        for (answer, unsaved) in [("\n", true), ("y\n", false)] {
+            let out = answered(&paths, Some("h"), answer, &[]);
+            assert!(out.contains("  merged = \"GH_TOKEN="), "{out}");
+            let told = format!(
+                "Couldn't save h's 1 change to {} (",
+                dir.path().join("upgrades/h.md").display()
+            );
+            assert_eq!(out.contains(&told), unsaved, "{out}");
+            assert!(!out.contains("Paste this"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_is_left_as_it_is() {
+        let (_dir, paths) = herds(&unled_with(MERGED_BY_HAND));
+        let file = paths.state.join("upgrades/h.md");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"\xff").unwrap();
+        let out = answered(&paths, Some("h"), "\n", &[]);
+        assert!(out.contains("Couldn't save h's 1 change"), "{out}");
+        assert_eq!(fs::read(&file).unwrap(), b"\xff");
+    }
+
+    fn upgraded_typing(paths: &Paths, answers: &str, out: &mut Vec<u8>) -> Result<()> {
+        upgraded_from(paths, Some(&mut answers.as_bytes()), out)
+    }
+
+    fn upgraded_from(
+        paths: &Paths,
+        terminal: Option<&mut dyn BufRead>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let running_leads = BTreeSet::new();
+        let how = Upgrade {
+            running_leads: &running_leads,
+            now: at("2026-11-24T10:00:00Z"),
+            terminal: terminal.map(|input| input as &mut dyn BufRead),
+            render: &render,
+            local_tracker: &|_| Some(false),
+            members: &NoMembers,
+            lacks_wayfinding_setup: &|_| false,
+            wayfinding_setup: &|_| bail!("nothing lacking"),
+        };
+        upgrade(paths, Some("h"), how, out)
     }
 
     #[test]
@@ -2605,7 +2996,7 @@ merge = false # the human merges
         let printed = answered(&paths, Some("h"), "\n", &[]);
 
         assert!(
-            printed.ends_with(&format!(
+            before_block(&printed).ends_with(&format!(
                 "Not applied: {prompt} already exists, and upgrade never replaces a prompt.\n\
                  The template belongs in {file}:\n\
                  \x20 # Started live.\n  [template.grill]\n  params = [\"number\"]\n  attended = true\n  \
@@ -2916,7 +3307,7 @@ merge = false # the human merges
             let printed = answered(&paths, Some("h"), "\n", &[]);
 
             assert!(
-                printed.ends_with(&format!(
+                before_block(&printed).ends_with(&format!(
                     "Not applied: {reason}. Together they belong in {file}:\n  \
                      [queue]\n  templates = [\"issue\", \"wayfinding\"]\n  # Prints routed tasks.\n  \
                      source = \"routed list\"\n\n  [template.wayfinding]\n  params = [\"number\"]\n  \
@@ -3904,7 +4295,7 @@ merge = false # the human merges
 
             let printed = String::from_utf8(out.printed).unwrap();
             assert!(
-                printed.ends_with(&format!(
+                before_block(&printed).ends_with(&format!(
                     "{}Not applied: {} {why}.\n",
                     lead_left_for_a_hand_edit(&paths),
                     issue.display()
