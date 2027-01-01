@@ -13,6 +13,7 @@ mod context;
 mod continuation;
 mod credentials;
 mod dirs;
+mod divider;
 mod doctor;
 mod feed;
 mod file_hook;

@@ -34,8 +34,9 @@ pub use keys::help as keys_help;
 pub use remove::{Records, Removal, remove};
 pub use rename::rename;
 pub use upgrade::{
-    Members, NewTemplate, OnApply, RepoEdit, RepoSetup, RoutedQueue, SQUASH_MERGE, Upgrade,
-    add_declined, new_features, pending, upgrade,
+    ByHand, Leftover, Members, NewTemplate, OnApply, Outcome, RepoEdit, RepoSetup, RoutedQueue,
+    SQUASH_MERGE, Upgrade, WAYFINDING_SETUP, add_declined, lead_prompt_place, new_features,
+    pending, upgrade,
 };
 
 #[derive(Debug, Deserialize)]

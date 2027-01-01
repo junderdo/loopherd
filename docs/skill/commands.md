@@ -255,7 +255,11 @@ refuses.
 - **Bring a herd up to what newer init writes** with `loopherd herd upgrade
   [<herd>]`, run by the human on a terminal: it offers each missing change
   with a diff and `Apply? [Y/n]`, and a no lands in the herd file's
-  `declined`. Without a terminal it changes nothing and lists each herd's
+  `declined`. What it can't place it saves to `upgrades/<herd>.md` in the
+  state dir, ending with a prompt the human may paste to you: start an agent
+  on that file, which opens with its instructions. Repo docs go in a PR; the
+  human sees a diff and says yes before any herd file or prompt changes.
+  Without a terminal it changes nothing and lists each herd's
   pending ids. `loopherd init` re-run in the herd's repo asks the herd's
   settings again, Enter keeping each, then makes the same offers.
 - **Remove a finished herd** with `loopherd herd remove <herd>` once the
