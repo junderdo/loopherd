@@ -3206,7 +3206,6 @@ fn serve_with_an_unreadable_config_proceeds_on_a_machine_that_has_served() {
 }
 
 /// Adds `body` to `desktop`'s log of herd `alpha` as its host does, while nothing serves it.
-#[cfg(unix)]
 fn logged_unserved(desktop: &Machine, write_id: &str, body: Value) -> usize {
     logged_unserved_in("alpha", desktop, write_id, body)
 }

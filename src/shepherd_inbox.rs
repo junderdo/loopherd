@@ -198,12 +198,12 @@ impl Inbox {
         desk.claim(shepherd, herds)
     }
 
-    /// What [`Inbox::listening`] would be after a claim now.
+    /// What [`Inbox::listening`] would be after another claim of every herd claimed so far.
     #[cfg(test)]
     pub fn hears(&self) -> Listening {
         let at = self.at.borrow();
         let desk = at.as_ref().expect("claimed before");
-        desk.listening(&["alpha".to_string()])
+        desk.listening(&desk.followed.iter().cloned().collect::<Vec<_>>())
     }
 
     /// Whether the last [`Inbox::claim`] had every message that waited in its herds to look at.
