@@ -14,7 +14,8 @@ use crate::ledger::AgentRecord;
 /// The machine whose `follow` changes.
 pub struct Ground<'a> {
     pub config_dir: &'a Path,
-    pub state: &'a Path,
+    /// What its members did that the authority may lack.
+    pub outbox: &'a Outbox,
     /// This machine's ledger.
     pub members: &'a BTreeMap<String, AgentRecord>,
     /// The authority it joined.
@@ -50,8 +51,7 @@ pub fn refuse_own(place: &Place, herd: &str) -> Result<()> {
 /// Fails while this machine has unretired members of `herd`, or writes of
 /// its members' that the authority lacks: unfollowed, nothing would send them.
 pub fn refuse_in_use(
-    place: &Place,
-    state: &Path,
+    outbox: &Outbox,
     members: &BTreeMap<String, AgentRecord>,
     herd: &str,
 ) -> Result<()> {
@@ -66,7 +66,7 @@ pub fn refuse_in_use(
             names.join(", ")
         );
     }
-    if Outbox::following(place.clone(), state).holds_writes(herd)? {
+    if outbox.holds_writes(herd)? {
         bail!(
             "refused: the authority doesn't have all that {herd}'s members here did yet; try \
              again once `loopherd host` has sent it"
@@ -114,7 +114,7 @@ pub fn unfollow(ground: &Ground, herd: &str, out: &mut dyn Write) -> Result<()> 
             named(&herds)
         );
     }
-    refuse_in_use(ground.place, ground.state, ground.members, herd)?;
+    refuse_in_use(ground.outbox, ground.members, herd)?;
     let left: BTreeSet<String> = herds.into_iter().filter(|other| other != herd).collect();
     let config = ground.config_dir.join("config.toml");
     crate::config::set_follow(&config, &left)?;

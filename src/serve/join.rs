@@ -13,6 +13,7 @@ use super::client::{Address, Certificate, Pairing, RemoteLog};
 use super::identity::hex;
 use super::trust::{Trust, is_device_name, write_private};
 use crate::herd_log::HerdLog;
+use crate::host_loop::outbox::Outbox;
 use crate::joined::Place;
 use crate::ledger::AgentRecord;
 
@@ -102,9 +103,10 @@ pub(super) fn join_reaching(
                 config.display()
             );
         }
+        let outbox = Outbox::following(place.clone(), join.state);
         let followed = place.followed_herds().into_iter();
         for herd in followed.filter(|herd| !follow.contains(herd)) {
-            crate::follow::refuse_in_use(&place, join.state, join.members, &herd)?;
+            crate::follow::refuse_in_use(&outbox, join.members, &herd)?;
         }
     }
     if let Some(crate::config::AuthoritySetting::Serves(_)) = file.authority {

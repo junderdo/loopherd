@@ -5196,7 +5196,7 @@ fn run_reports(
 
 /// [`run_reports`] on this machine's own stores.
 fn run_own_reports(
-    own: &EmbeddedAuthority,
+    own: &dyn Authority,
     names: Vec<String>,
     herd: Option<String>,
     all: bool,
@@ -5220,14 +5220,8 @@ fn own_mailboxes(names: Vec<String>) -> Result<Option<Vec<String>>> {
     if !names.is_empty() || joined_url().is_none() {
         return Ok(Some(names));
     }
-    let everyone = EmbeddedAuthority::from_env()?;
-    let place = joined::Place::from_env()?;
-    let entries = everyone.ledger().entries()?;
-    let mut names = report::FileMailboxes::in_state(everyone.local_paths().state).names()?;
-    names.retain(|name| match lfs_lock::herd_of_mailbox(name) {
-        Some(herd) => place.is_own(herd),
-        None => entries.get(name).is_none_or(|r| place.is_own_member(r)),
-    });
+    let everyone = EmbeddedAuthority::from_env()?.ledger().entries()?;
+    let names = joined::Place::from_env()?.own_mailboxes(&everyone)?;
     Ok((!names.is_empty()).then_some(names))
 }
 
@@ -6695,12 +6689,13 @@ fn change_followed(
             fresh: freshness.stale_since.is_none(),
         })
     };
+    let place = joined::Place::from_env()?;
     let ground = follow::Ground {
         config_dir,
-        state: &paths.state,
+        outbox: &place.outbox()?,
         members: &members,
         url: &url,
-        place: &joined::Place::from_env()?,
+        place: &place,
         sync: &sync,
     };
     change(&ground, herd, &mut std::io::stdout())?;

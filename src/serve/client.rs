@@ -311,6 +311,14 @@ struct FollowedSocket {
     ping_after: Duration,
 }
 
+impl Drop for FollowedSocket {
+    /// Ends the connection, which the copy a [`FollowStop`] holds would keep open.
+    fn drop(&mut self) {
+        let tcp = &self.socket.get_ref().sock;
+        let _ = tcp.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl FollowedSocket {
     fn ping(&mut self) -> Result<(), LogError> {
         send_text(&mut self.socket, PING)?;
@@ -337,23 +345,24 @@ impl Follower {
                 if self.stop.is_stopped() {
                     return Err(LogError::Transport("the follow was stopped".into()));
                 }
-                let mut socket = self.log.socket(&self.herd)?;
-                let connection = socket.get_ref().sock.try_clone().map_err(transport)?;
-                self.stop.closes(connection);
+                let mut followed = FollowedSocket {
+                    socket: self.log.socket(&self.herd)?,
+                    pinged: false,
+                    ping_due: None,
+                    ping_after: self.ping_after,
+                };
+                let tcp = &followed.socket.get_ref().sock;
+                self.stop.closes(tcp.try_clone().map_err(transport)?);
                 let mut follow = json!({"type": "follow", "cursor": self.cursor});
                 if self.hosting {
                     follow["host"] = json!(true);
                 }
-                send(&mut socket, &follow)?;
-                let tcp = &socket.get_ref().sock;
+                send(&mut followed.socket, &follow)?;
+                let tcp = &followed.socket.get_ref().sock;
                 tcp.set_read_timeout(Some(self.ping_after))
                     .map_err(transport)?;
-                self.socket.insert(FollowedSocket {
-                    socket,
-                    pinged: false,
-                    ping_due: self.hosting.then(|| Instant::now() + self.ping_after),
-                    ping_after: self.ping_after,
-                })
+                followed.ping_due = self.hosting.then(|| Instant::now() + self.ping_after);
+                self.socket.insert(followed)
             }
         };
         loop {

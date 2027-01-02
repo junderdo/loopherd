@@ -385,6 +385,24 @@ impl Place {
         (record.herd.as_deref()).is_none_or(|herd| self.is_own(herd))
     }
 
+    /// Everyone with a mailbox in this machine's own stores, by its ledger's
+    /// `entries`, without those of herds that aren't its own; sorted.
+    pub fn own_mailboxes(&self, entries: &BTreeMap<String, AgentRecord>) -> Result<Vec<String>> {
+        let state = crate::authority::state_dir_from_env()?;
+        let mut names = FileMailboxes::in_state(&state).names()?;
+        names.retain(|name| match crate::lfs_lock::herd_of_mailbox(name) {
+            Some(herd) => self.is_own(herd),
+            None => entries.get(name).is_none_or(|r| self.is_own_member(r)),
+        });
+        Ok(names)
+    }
+
+    /// What this machine's members did in the herds it follows, until the authority has it.
+    pub fn outbox(&self) -> Result<Outbox> {
+        let state = crate::authority::state_dir_from_env()?;
+        Ok(Outbox::following(self.clone(), &state))
+    }
+
     /// The herds defined here that are this machine's own, sorted.
     pub fn own_herds(&self) -> Vec<String> {
         let names = self.definitions.as_ref().and_then(|h| h.names().ok());
