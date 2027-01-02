@@ -33,6 +33,11 @@ pub fn mailbox(lead: &str) -> String {
     format!("land+{lead}")
 }
 
+/// The lead whose [`mailbox`] is `name`, if it is one.
+pub fn lead_of_mailbox(name: &str) -> Option<&str> {
+    name.strip_prefix("land+")
+}
+
 #[cfg(unix)]
 fn claim_path(state: &Path, lead: &str, pr: u64) -> PathBuf {
     state.join("lands").join(lead).join(format!("{pr}.lock"))

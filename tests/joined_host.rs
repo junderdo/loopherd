@@ -2310,3 +2310,236 @@ fn view_shows_followed_herds_beside_this_machines_own_and_with_none() {
         &["alpha", "followed", "desk", "stale", "pr-1"],
     );
 }
+
+/// `laptop`'s `config.toml`.
+fn config_text(laptop: &Laptop) -> String {
+    fs::read_to_string(laptop.config().join("config.toml")).unwrap()
+}
+
+/// Drops what waits in herd `alpha`'s outbox, as once `loopherd host` sent it all.
+fn sent(laptop: &Laptop) {
+    fs::write(laptop.state().join("authority/outbox/alpha.jsonl"), "").unwrap();
+}
+
+#[test]
+fn unfollow_refuses_while_members_of_the_herd_run_here_or_their_writes_wait() {
+    let laptop = with_a_private_herd(json!({})).synced();
+    succeeded(&laptop.run(&["add", "mine", "pr", "1"], ""));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "8"], ""));
+    let before = config_text(&laptop);
+
+    let (_, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("runs members of alpha: pr-7, pr-8;"), "{err}");
+
+    succeeded(&laptop.run(&["retire", "pr-7"], ""));
+    succeeded(&laptop.run(&["retire", "pr-8"], ""));
+    let (_, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("once `loopherd host` has sent it"), "{err}");
+    assert_eq!(config_text(&laptop), before);
+
+    // All sent but the last, and none answered.
+    let queued = laptop.outbox();
+    let sent_through = |count: usize| {
+        let awaiting: BTreeMap<String, Value> = (queued[..count].iter().enumerate())
+            .map(|(line, queued)| {
+                let awaited = json!({
+                    "write_id": queued["write_id"], "verb": queued["body"]["verb"], "line": line,
+                });
+                ((line + 1).to_string(), awaited)
+            })
+            .collect();
+        let cursor = json!({
+            "lines": count, "last": queued[count - 1]["write_id"], "awaiting": awaiting,
+        });
+        let path = laptop.state().join("authority/outbox/alpha.sent");
+        fs::write(path, cursor.to_string()).unwrap();
+    };
+    sent_through(queued.len() - 1);
+    let (_, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("once `loopherd host` has sent it"), "{err}");
+
+    sent_through(queued.len());
+    // `.invalid` resolves nowhere, so it goes by the herds last synced.
+    let (out, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("this machine follows no herd"), "{out}");
+    let unanswered = format!("hasn't answered {} writes", queued.len());
+    assert!(out.contains(&unanswered), "{out}");
+    assert!(config_text(&laptop).contains("follow = []\n"));
+    assert_eq!(laptop.ledger()["pr-1"]["retired"], false);
+}
+
+/// Runs `args` on `laptop` with its herdr holding the agent's start until
+/// `meanwhile` is done, and returns what both said.
+#[cfg(unix)]
+fn while_starting(laptop: &Laptop, args: &[&str], meanwhile: impl Fn() -> Output) -> [Output; 2] {
+    let (reached, go) = (
+        laptop.root.path().join("reached"),
+        laptop.root.path().join("go"),
+    );
+    let held = format!(
+        "\"agent start\") : > '{}'; n=0; while [ ! -e '{}' ] && [ $n -lt 1200 ]; do sleep 0.05; \
+         n=$((n + 1)); done; echo",
+        reached.display(),
+        go.display()
+    );
+    let herdr = HERDR.replacen("\"agent start\") echo", &held, 1);
+    fakes::executable(&laptop.bin().join("herdr"), &herdr);
+    let mut command = laptop.loopherd();
+    let start = brokers::leashed(&mut command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !reached.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reached = reached.exists();
+    let met = meanwhile();
+    fs::write(go, "").unwrap();
+    let started = start.wait_with_output().unwrap();
+    assert!(reached, "{args:?} started no agent: {started:?}");
+    [started, met]
+}
+
+#[cfg(unix)]
+#[test]
+fn unfollow_refuses_while_a_lead_or_a_member_of_the_herd_is_starting() {
+    let rest = "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n\
+                [template.groom]\nparams = []\nslot = false\nprompt = \"groom\"\n";
+    for (args, name) in [
+        (&["lead", "alpha"][..], "lead-alpha-laptop"),
+        // It holds no slot, so it takes no feed lock.
+        (&["add", "alpha", "groom"], "groom"),
+    ] {
+        let laptop = Laptop::with_herd(json!({}), rest).synced();
+        laptop.make_repo_with_origin();
+        let before = config_text(&laptop);
+        let unfollow = || laptop.run(&["authority", "unfollow", "alpha"], "");
+
+        let [started, met] = while_starting(&laptop, args, unfollow);
+
+        succeeded(&started);
+        let (out, err, code) = said(&met);
+        assert_eq!(code, Some(1), "{args:?}: {out}{err}");
+        assert!(err.contains("of alpha is starting here"), "{args:?}: {err}");
+        assert_eq!(config_text(&laptop), before);
+        let (_, err, code) = said(&unfollow());
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        let running = format!("runs members of alpha: {name};");
+        assert!(err.contains(&running), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn the_first_unfollow_offline_drops_no_other_herd_and_says_its_list_may_lack_new_ones() {
+    let laptop = Laptop::new(json!({})).synced();
+    let key: [u8; 32] = Sha256::digest(URL).into();
+    let prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let copies = laptop.state().join("authority/cursors").join(prefix);
+    let whole = fs::read_to_string(copies.join("alpha")).unwrap();
+    fs::write(copies.join("beta"), &whole).unwrap();
+    fs::write(copies.join("gamma"), &whole[..whole.len() / 2]).unwrap();
+    let before = config_text(&laptop);
+
+    let (out, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("copy of gamma"), "{err}");
+    assert_eq!(config_text(&laptop), before);
+
+    fs::write(copies.join("gamma"), &whole).unwrap();
+    let (out, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(config_text(&laptop).contains("follow = [\"beta\", \"gamma\"]\n"));
+    assert!(out.contains("published since"), "{out}");
+    assert!(out.contains("loopherd authority follow <herd>"), "{out}");
+}
+
+#[test]
+fn an_unfollowed_herds_members_that_ran_here_are_in_no_listing() {
+    for own_herd in [true, false] {
+        let laptop = Laptop::new(json!({})).synced();
+        if own_herd {
+            laptop.define("mine", "");
+        }
+        succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+        let report = ["report", "--as", "pr-7", "--kind", "done", "their-words"];
+        succeeded(&laptop.run(&report, ""));
+        succeeded(&laptop.run(&["retire", "pr-7"], ""));
+        // Its lead's land waiter wrote to a mailbox no record is named for.
+        let mut ledger = laptop.ledger();
+        let mut lead = ledger["pr-7"].clone();
+        lead["name"] = json!("lead-alpha-laptop");
+        lead["role"] = json!("lead");
+        ledger["lead-alpha-laptop"] = lead;
+        fs::write(laptop.state().join("ledger.json"), ledger.to_string()).unwrap();
+        let reports = laptop.state().join("reports");
+        let land = reports.join("land+lead-alpha-laptop");
+        fs::create_dir_all(&land).unwrap();
+        fs::copy(
+            reports.join("pr-7/mailbox.jsonl"),
+            land.join("mailbox.jsonl"),
+        )
+        .unwrap();
+        sent(&laptop);
+        succeeded(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+
+        for args in [
+            &["herds"][..],
+            &["status", "--all"],
+            &["reports"],
+            &["reports", "--all"],
+            &["stats"],
+            &["watch", "--timeout", "1"],
+        ] {
+            let (out, err, _) = said(&laptop.run(args, ""));
+            for word in ["alpha", "pr-7", "their-words"] {
+                assert!(!out.contains(word), "{own_herd} {args:?}: {out}{err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn follow_refuses_a_name_of_this_machines_own_and_says_when_it_changes_nothing() {
+    let laptop = with_a_private_herd(json!({})).synced();
+    let before = config_text(&laptop);
+
+    let (_, err, code) = said(&laptop.run(&["authority", "follow", "mine"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("has a herd mine of its own"), "{err}");
+    let (out, err, code) = said(&laptop.run(&["authority", "follow", "alpha"], ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("follows every herd on"), "{out}");
+    assert_eq!(config_text(&laptop), before);
+
+    let (_, err, code) = said(&laptop.run(&["authority", "unfollow", "mine"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("doesn't follow a herd mine"), "{err}");
+
+    let lead = json!({"lead-alpha-laptop": laptop_lead(Value::Null)});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let in_lead = [("HERDR_PANE_ID", "w1:p-lead")];
+    for verb in ["follow", "unfollow"] {
+        let (_, err, code) = said(&laptop.run_in(&in_lead, &["authority", verb, "alpha"], ""));
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.contains("config.toml is the human's to change"),
+            "{err}"
+        );
+    }
+    assert_eq!(config_text(&laptop), before);
+
+    // An embedded machine follows nothing.
+    let embedded = embedded_with_the_herd();
+    let (_, err, code) = said(&embedded.run(&["authority", "follow", "alpha"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("joined no authority"), "{err}");
+}

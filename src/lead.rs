@@ -42,6 +42,7 @@ pub fn lead(
     req: &LeadRequest,
     inherited_workspace: Option<&str>,
 ) -> Result<(String, Spawned, Vec<String>)> {
+    let _starting = paths.definitions.hold_start(&req.herd)?;
     let mut spawn_req = resolve(ledger, paths, req)?;
     sandbox::refuse_on_windows(paths, &spawn_req.name, &req.herd)?;
     // Spawn's refusals, before the worktree and the launch files they would leave.

@@ -17,6 +17,7 @@ mod divider;
 mod doctor;
 mod feed;
 mod file_hook;
+mod follow;
 mod gate_runs;
 mod gh_renewal;
 mod github;
@@ -851,11 +852,24 @@ enum AuthorityAction {
         /// the label.
         #[arg(long)]
         device: Option<String>,
+        /// Follow only this herd of the authority's; repeat for more. Sets
+        /// `follow` in config.toml. Without it `follow` stays as it is, which
+        /// unset follows every herd.
+        #[arg(long, value_name = "HERD")]
+        follow: Vec<String>,
         /// Also print how to share this machine's herds, which stay private
         /// until `loopherd herd share <herd>`.
         #[arg(long)]
         host: bool,
     },
+    /// Follow <herd>, one another machine publishes, adding it to `follow` in
+    /// config.toml. Refuses a name a herd file here has.
+    Follow { herd: String },
+    /// Stop following <herd>, so it is in no listing here and none of its
+    /// members or leads start here. Without a `follow` in config.toml, writes
+    /// every other followed herd there, so herds published later aren't
+    /// followed. Refuses while this machine has unretired members of the herd.
+    Unfollow { herd: String },
     /// List the paired devices, whose each is, and when each paired.
     Devices,
     /// Unpair a device: its token stops working and its open sockets close at once.
@@ -1543,7 +1557,7 @@ fn run() -> ExitCode {
             tail,
         } => (
             "reports",
-            state().and_then(|a| run_reports(&a, names, herd, all, since, tail)),
+            state().and_then(|a| run_own_reports(&a, names, herd, all, since, tail)),
         ),
         Command::Watch {
             herds,
@@ -1746,10 +1760,11 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
                 action: HerdAction::Remove { .. } | HerdAction::Rename { .. }
             }
         ) && place.lists(herd);
-        return match unfinished || is_own(herd) {
-            true => whole(own),
-            false => Ok(Route::Joined),
-        };
+        if unfinished || is_own(herd) {
+            return whole(own);
+        }
+        place.refuse_unfollowed(herd)?;
+        return Ok(Route::Joined);
     }
     match command {
         // A new herd starts private.
@@ -1774,6 +1789,9 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
         Command::Watch { herds, .. } if !herds.is_empty() => {
             let (mine, theirs): (Vec<&String>, Vec<&String>) =
                 herds.iter().partition(|herd| is_own(herd));
+            for herd in &theirs {
+                place.refuse_unfollowed(herd)?;
+            }
             return match (mine.is_empty(), theirs.is_empty()) {
                 (false, true) => whole(own),
                 (false, false) => whole(own.private_only(&place)),
@@ -3052,6 +3070,12 @@ fn refused_to_leads(command: &Command) -> Option<(&'static str, &'static str)> {
         Command::Herd {
             action: HerdAction::Share { .. },
         } => ("herd share", "sharing a herd is the human's"),
+        Command::Authority {
+            action: AuthorityAction::Follow { .. },
+        } => ("authority follow", CONFIG),
+        Command::Authority {
+            action: AuthorityAction::Unfollow { .. },
+        } => ("authority unfollow", CONFIG),
         Command::Init(_) => ("init", HERD_FILE),
         Command::Shepherd {
             action: ShepherdAction::Claim { .. },
@@ -5152,12 +5176,52 @@ fn run_reports(
     Ok(0)
 }
 
+/// [`run_reports`] on this machine's own stores.
+fn run_own_reports(
+    own: &dyn Authority,
+    names: Vec<String>,
+    herd: Option<String>,
+    all: bool,
+    since: Option<SystemTime>,
+    tail: Option<NonZeroUsize>,
+) -> Result<i32> {
+    match own_mailboxes(names)? {
+        Some(names) => run_reports(own, names, herd, all, since, tail),
+        None => {
+            require_known(own.herds(), own.ledger(), herd.as_deref())?;
+            print_reports(report::Read::default());
+            Ok(0)
+        }
+    }
+}
+
+/// Whose mailboxes here `reports` of this machine's own members reads, `names`
+/// or when empty everyone's: on a joined machine without those of herds that
+/// aren't its own, which it follows or did. `None` when that leaves nobody.
+fn own_mailboxes(names: Vec<String>) -> Result<Option<Vec<String>>> {
+    if !names.is_empty() || joined_url().is_none() {
+        return Ok(Some(names));
+    }
+    let everyone = EmbeddedAuthority::from_env()?.ledger().entries()?;
+    let names = joined::Place::from_env()?.own_mailboxes(&everyone)?;
+    Ok((!names.is_empty()).then_some(names))
+}
+
 /// `reports` of `own`'s members and the followed herds', as one listing.
 fn reports_of_both(own: &EmbeddedAuthority, mine: &Filter, theirs: &Filter) -> Result<i32> {
     // Synced before either is read, since reading marks read what is still to print.
     let followed = joined_read();
     let members = own.ledger().entries()?;
-    let mut read = own.mailboxes().reports(own.ledger(), mine)?;
+    let mut read = match own_mailboxes(mine.names.to_vec())? {
+        Some(names) => {
+            let mine = Filter {
+                names: &names,
+                ..*mine
+            };
+            own.mailboxes().reports(own.ledger(), &mine)?
+        }
+        None => report::Read::default(),
+    };
     let more = followed.and_then(|followed| {
         let their_members = followed.ledger().entries()?;
         let mut more = followed.mailboxes().reports(followed.ledger(), theirs)?;
@@ -6421,7 +6485,7 @@ fn install_or_remove_skill(
 
 fn run_authority(
     action: AuthorityAction,
-    members: impl FnOnce() -> Result<std::collections::BTreeMap<String, ledger::AgentRecord>>,
+    members: impl Fn() -> Result<std::collections::BTreeMap<String, ledger::AgentRecord>>,
 ) -> Result<i32> {
     let dir = || -> Result<PathBuf> { Ok(Paths::from_env()?.config_dir().join("authority")) };
     let trust = || -> Result<serve::Trust> {
@@ -6468,33 +6532,46 @@ fn run_authority(
         AuthorityAction::Join {
             url,
             device,
+            follow,
             host,
             pin,
         } => {
             let paths = Paths::from_env()?;
             let config_dir = paths.config_dir().to_path_buf();
-            let members = members().context("read this machine's members")?;
+            let members_now = || members().context("read this machine's members");
+            let members = members_now()?;
             let join = serve::Join {
                 url: &url,
                 device: device.as_deref(),
                 config_dir: &config_dir,
                 state: &paths.state,
                 members: &members,
+                members_now: &members_now,
+                follow: &follow,
                 host,
                 pin: pin.as_deref(),
             };
             serve::join(&join, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
             // A herd synced now is followed even if a herd file here takes its name later.
-            if joined_url().is_some()
-                && let Err(e) = joined_authority()
-            {
-                eprintln!(
+            let Some(joined) = joined_url() else {
+                return Ok(0);
+            };
+            match joined_authority() {
+                Ok((authority, _)) => follow::say_followed(
+                    authority.place(),
+                    &joined.url,
+                    !follow.is_empty(),
+                    &mut std::io::stdout(),
+                )?,
+                Err(e) => eprintln!(
                     "loopherd authority: warning: joined, but the herds aren't synced yet; \
                      `loopherd status` syncs them: {e:#}"
-                );
+                ),
             }
             Ok(0)
         }
+        AuthorityAction::Follow { herd } => change_followed(&herd, follow::follow),
+        AuthorityAction::Unfollow { herd } => change_followed(&herd, follow::unfollow),
         AuthorityAction::Devices => {
             let trust = trust()?;
             let devices = trust.devices()?;
@@ -6565,6 +6642,54 @@ fn run_authority(
             Ok(0)
         }
     }
+}
+
+/// Runs `change`, [`follow::follow`] or [`follow::unfollow`], on `herd`.
+fn change_followed(
+    herd: &str,
+    change: fn(&follow::Ground, &str, &mut dyn std::io::Write) -> Result<()>,
+) -> Result<i32> {
+    let paths = Paths::from_env()?;
+    let config_dir = paths.config_dir();
+    let config = config_dir.join("config.toml");
+    let url = match config::read(&config)?.authority {
+        Some(config::AuthoritySetting::Joined(url)) => url,
+        Some(config::AuthoritySetting::Hosts(_)) => bail!(
+            "refused: {} still has the old `[authority] url` form, which follows no herd; start \
+             `loopherd host` to convert it first",
+            config.display()
+        ),
+        _ => bail!(
+            "refused: this machine joined no authority, so it follows no herd; pair it with \
+             `loopherd authority join <url>`"
+        ),
+    };
+    let own = EmbeddedAuthority::from_env()?;
+    // One change at a time, and no feed meanwhile.
+    let _feed = own.locks().feed()?;
+    let members = || own.ledger().entries();
+    let sync = || -> Result<follow::Synced> {
+        let mut authority = joined_read_unsynced()?;
+        let freshness = authority.sync_or_saved()?;
+        if let Some(warning) = &freshness.warning {
+            eprintln!("loopherd authority: warning: {warning}");
+        }
+        Ok(follow::Synced {
+            place: authority.place().clone(),
+            fresh: freshness.stale_since.is_none(),
+        })
+    };
+    let place = joined::Place::from_env()?;
+    let ground = follow::Ground {
+        config_dir,
+        outbox: &place.outbox()?,
+        members: &members,
+        url: &url,
+        place: &place,
+        sync: &sync,
+    };
+    change(&ground, herd, &mut std::io::stdout())?;
+    Ok(0)
 }
 
 fn role_name(role: serve::Role) -> &'static str {
@@ -7950,8 +8075,8 @@ fn refuse_followed_name(name: &str) -> Result<()> {
     let lists = || listed().is_ok_and(|herds| herds.iter().any(|herd| herd == name));
     if place.follows(name) || (new && lists()) {
         bail!(
-            "refused: this machine follows a herd {name} on {}; pick another name, or leave \
-             {name} out of `follow` in config.toml",
+            "refused: this machine follows a herd {name} on {}; pick another name, or stop \
+             following that one (`loopherd authority unfollow {name}`)",
             joined.url
         );
     }

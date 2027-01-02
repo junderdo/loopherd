@@ -1,6 +1,6 @@
 //! `loopherd authority join`: pair this machine with an authority, trusting its certificate through this machine's roots or pinning it to `--pin`, and point `config.toml` at it (D277, D370).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, ErrorKind, Write};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use super::client::{Address, Certificate, Pairing, RemoteLog};
 use super::identity::hex;
 use super::trust::{Trust, is_device_name, write_private};
 use crate::herd_log::HerdLog;
+use crate::host_loop::outbox::Outbox;
 use crate::joined::Place;
 use crate::ledger::AgentRecord;
 
@@ -25,6 +26,10 @@ pub struct Join<'a> {
     pub state: &'a Path,
     /// This machine's ledger.
     pub members: &'a BTreeMap<String, AgentRecord>,
+    /// Reads it again, for what changed while the code was typed.
+    pub members_now: &'a dyn Fn() -> Result<BTreeMap<String, AgentRecord>>,
+    /// `--follow`: the only herds to follow there; none leaves `follow` as it is.
+    pub follow: &'a [String],
     /// Print how to share this machine's herds too.
     pub host: bool,
     /// `--pin`: the SHA-256 the authority's certificate must have, as 64 hex digits; without it the certificate must chain to a trusted root.
@@ -88,6 +93,26 @@ pub(super) fn join_reaching(
     if earlier.is_none() && paired.is_none() {
         refuse_left_members(join, &place, &url)?;
     }
+    let follow: BTreeSet<String> = join.follow.iter().cloned().collect();
+    let outbox = Outbox::following(place.clone(), join.state);
+    let mut left_out = vec![];
+    if !follow.is_empty() {
+        for herd in &follow {
+            crate::follow::refuse_own(&place, herd)?;
+        }
+        if hosted.as_ref() == Some(&url) {
+            bail!(
+                "{} still has the old `[authority] url` form, which follows no herd; start \
+                 `loopherd host` to convert it, then run `loopherd authority follow <herd>`",
+                config.display()
+            );
+        }
+        left_out = place.herds_followed()?;
+        left_out.retain(|herd| !follow.contains(herd));
+        for herd in &left_out {
+            crate::follow::refuse_in_use(&outbox, join.members, herd)?;
+        }
+    }
     if let Some(crate::config::AuthoritySetting::Serves(_)) = file.authority {
         bail!(
             "this machine serves an authority ([authority] in {}), so it doesn't join one",
@@ -134,6 +159,18 @@ pub(super) fn join_reaching(
     input
         .read_line(&mut code)
         .context("read the pairing code")?;
+    // Held until `follow` is written, and checked before the code is spent.
+    let mut held = vec![];
+    for herd in &left_out {
+        held.push(place.hold_off_starts(herd)?);
+    }
+    let mut unanswered = vec![];
+    if !left_out.is_empty() {
+        let members = (join.members_now)()?;
+        for herd in &left_out {
+            unanswered.push(crate::follow::refuse_in_use(&outbox, &members, herd)?);
+        }
+    }
     let token = pairing
         .pair(code.trim(), device)
         .context("pair with the authority")?;
@@ -173,6 +210,14 @@ pub(super) fn join_reaching(
         &join.config_dir.join("authority").join("client.json"),
         &serde_json::to_string_pretty(&client)?,
     )?;
+    if !follow.is_empty() {
+        // First, so that it never follows the rest meanwhile.
+        crate::config::set_follow(&config, &follow)?;
+    }
+    drop(held);
+    for (herd, unanswered) in left_out.iter().zip(unanswered) {
+        crate::follow::say_unanswered(herd, unanswered, out)?;
+    }
     let unshared = crate::config::set_joined_authority(&config, &url)?;
     crate::config::set_host(&config, device)?;
     writeln!(out, "joined {url} as {device}")?;
@@ -250,6 +295,10 @@ fn refuse_clashes(
         true => place,
         false => place.sharing_nothing(),
     };
+    let place = match join.follow {
+        [] => place,
+        only => place.following_only(only.iter().cloned().collect()),
+    };
     let clashes = place.clashes(listed);
     let Some(first) = clashes.first() else {
         return Ok(());
@@ -266,10 +315,9 @@ fn refuse_clashes(
         .collect();
     bail!(
         "{}; nothing here was changed. Rename this machine's (`loopherd herd rename {first} <name>`), \
-         or name the herds to follow in `follow` in {}; then run `loopherd authority revoke {device}` \
+         or name the herds to follow with `--follow <herd>`; then run `loopherd authority revoke {device}` \
          where the authority runs, as the code is spent, and pair again",
-        named.join("; "),
-        join.config_dir.join("config.toml").display()
+        named.join("; ")
     )
 }
 
