@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::herd_log::{Event, HerdLog};
+use crate::herd_log::{Event, HerdLog, LogError};
 use crate::herd_state::{self, Reservation};
 use crate::host_loop::requests::{Writer, may_yet_land};
 use crate::ledger::{AgentRecord, Ledger};
@@ -238,9 +238,30 @@ impl Grants {
         }
     }
 
+    /// Forgets each name this feed took in `herd` and published that `state`,
+    /// its log's, lacks and another machine may have cleared, where compaction
+    /// dropped the event that would tell. `loopherd release` leaves a live one.
+    fn end_maybe_cleared(&self, herd: &str, state: &Value, now: SystemTime) -> Result<()> {
+        let _held = self.lock()?;
+        let before = self.read()?;
+        let mut kept = before.clone();
+        if let Some(names) = kept.herds.get_mut(herd) {
+            names.retain(|member, grant| {
+                let taken = grant.reservation(member, now);
+                let may_be_cleared = !taken.live && !taken.dated_ahead;
+                let lacks = state["reservations"][member.as_str()].is_null();
+                !(grant.taken && !grant.unpublished && lacks && may_be_cleared)
+            });
+        }
+        match kept == before {
+            true => Ok(()),
+            false => self.write(&kept),
+        }
+    }
+
     /// Publishes the names this machine's feed took in `herd` by itself that
     /// `log` lacks, less those whose member started, as its record holds the
-    /// name; then keeps those and what `log` holds of the herd's reservations.
+    /// name, and those `log` holds as another machine's; then keeps those and what `log` holds of the herd's reservations.
     /// For the one runner that grants in `herd`, once all it granted is logged
     /// and it has read `log` through `read`. Returns why each name the
     /// authority refused for good stays unpublished.
@@ -255,11 +276,25 @@ impl Grants {
         let failed = || format!("read herd {herd}");
         let snapshot = (log.snapshot(herd).map_err(|e| anyhow!(e))).with_context(failed)?;
         let state = snapshot.state;
+        // A name cleared in what wasn't read would look dropped by a record, and
+        // be published again. Of a herd another machine published or that wasn't
+        // shared for a while, that may be anything.
+        let read = match self.read()?.knows(herd) {
+            true => read,
+            false => 0,
+        };
         if snapshot.cursor > read {
-            // Else a name cleared since would look dropped by a record, and be published again.
-            let since =
-                (log.read_after(herd, read).map_err(|e| anyhow!(e))).with_context(failed)?;
+            let (since, dropped) = match log.read_after(herd, read) {
+                Err(LogError::CursorCompacted { compacted, .. }) => {
+                    (log.read_after(herd, compacted), true)
+                }
+                since => (since, false),
+            };
+            let since = since.map_err(|e| anyhow!(e)).with_context(failed)?;
             self.end_cleared(herd, &since)?;
+            if dropped {
+                self.end_maybe_cleared(herd, &state, SystemTime::now())?;
+            }
         }
         let mut logged = logged(&state);
         let mut refused = vec![];
@@ -270,6 +305,10 @@ impl Grants {
             .collect();
         for (member, grant) in &taken {
             if grant.started(entries.get(member), ledger.host()) {
+                continue;
+            }
+            // Granted by the machine that published the herd meanwhile.
+            if (logged.get(member)).is_some_and(|held| held.host != grant.host) {
                 continue;
             }
             let Grant { card, host, at, .. } = grant;
@@ -390,15 +429,19 @@ impl Grant {
         Reservation::new(member, &self.host, &self.at, now)
     }
 
-    /// Whether `record`, the member's, is of a run `here` started since it
-    /// took the name. Another machine's clock may differ, so its never tells.
+    /// Whether `record`, the member's, is of a run `here` started since it took
+    /// the name. An unreleased one always is, as no name is taken while such a
+    /// record holds it, and the clock may have been set back in between. Another
+    /// machine's clock may differ, so its record never tells.
     fn started(&self, record: Option<&AgentRecord>, here: Option<&str>) -> bool {
         let time = |at: &str| humantime::parse_rfc3339(at).ok();
         here == Some(&*self.host)
             && record.is_some_and(|record| {
-                record.hosted_elsewhere(here).is_none()
-                    && time(&self.at)
+                let since = || {
+                    time(&self.at)
                         .is_some_and(|at| time(&record.created).is_some_and(|began| began >= at))
+                };
+                record.hosted_elsewhere(here).is_none() && (record.released_at.is_none() || since())
             })
     }
 }

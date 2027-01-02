@@ -81,6 +81,19 @@ pub struct FeedRequest<'a> {
 pub trait Reserve {
     /// Reserves `member`, fed for the task `card`, and says who checked the name.
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)>;
+
+    /// As [`Reserve::reserve`], for a later name of a feed that had one
+    /// [`CheckedBy::Here`] for `why`: the authority isn't asked, as its host may
+    /// leave that unanswered for minutes again while the feed holds its lock.
+    fn reserve_unasked(
+        &self,
+        herd: &str,
+        member: &str,
+        card: &str,
+        _why: &str,
+    ) -> Result<(Reserved, CheckedBy)> {
+        self.reserve(herd, member, card)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +266,7 @@ pub fn feed(
     let (mut added, mut skipped, mut line_errors) = (0, 0, 0);
     let mut code = 0;
     let mut said_down = false;
+    let mut unasked: Option<String> = None;
     for task in output.lines().map(str::trim) {
         if task.is_empty() || task.starts_with('#') {
             continue;
@@ -387,7 +401,13 @@ pub fn feed(
             continue;
         }
         if let Some(reserve) = req.reserve {
-            let answer = reserve.reserve(&req.herd, &name, task);
+            let answer = match &unasked {
+                Some(why) => reserve.reserve_unasked(&req.herd, &name, task, why),
+                None => reserve.reserve(&req.herd, &name, task),
+            };
+            if let Ok((_, CheckedBy::Here(why))) = &answer {
+                unasked = Some(why.clone());
+            }
             let checked_here = answer.as_ref().ok().and_then(|(_, by)| by.warning());
             if let Some(warning) = checked_here.filter(|_| !said_down) {
                 lines.push(warning);
@@ -5492,6 +5512,17 @@ mod tests {
             };
             Ok((reserved, self.checked_by.clone()))
         }
+
+        fn reserve_unasked(
+            &self,
+            herd: &str,
+            member: &str,
+            card: &str,
+            why: &str,
+        ) -> Result<(Reserved, CheckedBy)> {
+            assert_eq!(CheckedBy::Here(why.into()), self.checked_by);
+            self.reserve(herd, member, &format!("{card} unasked"))
+        }
     }
 
     impl Setup {
@@ -5508,6 +5539,21 @@ mod tests {
             };
             feed(herdr, ledger, &self.paths(), &req, Some("w1")).unwrap()
         }
+    }
+
+    #[test]
+    fn a_feed_asks_an_authority_whose_host_cant_answer_for_its_first_name_alone() {
+        let setup = Setup::new("printf '1\\n2\\n3\\n'", 3);
+        let authority = Reservations {
+            checked_by: CheckedBy::Here("the host hasn't answered".into()),
+            ..Reservations::holding(&[("zpr-1", "laptop")])
+        };
+
+        let fed = setup.feed_reserving(&herdr(), &mut ledger(&[]), false, &authority);
+
+        assert_eq!(fed.code, 0, "{:?}", fed.lines);
+        let asked = ["zpr-1 1", "zpr-2 2 unasked", "zpr-3 3 unasked"];
+        assert_eq!(authority.asked(), asked);
     }
 
     #[test]

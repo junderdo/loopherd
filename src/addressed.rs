@@ -607,6 +607,29 @@ impl Reserve for OwnHerds {
     /// names in the herds it publishes (D508 item 16). It stops unless they
     /// hold every name granted in `herd` (D510 item 1).
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
+        self.reserve_or_here(herd, member, card, None)
+    }
+
+    fn reserve_unasked(
+        &self,
+        herd: &str,
+        member: &str,
+        card: &str,
+        why: &str,
+    ) -> Result<(Reserved, CheckedBy)> {
+        self.reserve_or_here(herd, member, card, Some(why))
+    }
+}
+
+impl OwnHerds {
+    /// As [`Reserve::reserve`], without the authority when `unasked` says why not.
+    fn reserve_or_here(
+        &self,
+        herd: &str,
+        member: &str,
+        card: &str,
+        unasked: Option<&str>,
+    ) -> Result<(Reserved, CheckedBy)> {
         let file = crate::config::read(&self.config.join("config.toml"))
             .context("feed can't tell where to reserve names")?;
         let (url, old_form) = match file.authority {
@@ -618,13 +641,15 @@ impl Reserve for OwnHerds {
         let grants = Grants::new(&self.state, &url);
         let host_runs = crate::host_loop::host_running(&self.state)?;
         if old_form {
-            if self.known_down(true).is_none() && self.is_private(&url, herd, &grants)? {
+            let down = unasked.is_some() || self.known_down(true).is_some();
+            if !down && self.is_private(&url, herd, &grants)? {
                 return Ok((Reserved::Granted, CheckedBy::Authority));
             }
         } else if !host_runs {
             self.refuse_moved(herd, &grants)?;
         }
-        let why = match self.known_down(host_runs) {
+        let unasked = unasked.map(str::to_string);
+        let why = match unasked.or_else(|| self.known_down(host_runs)) {
             Some(why) => why,
             None => match self.through_authority(herd, member, card)? {
                 Ok(reserved) => return Ok((reserved, CheckedBy::Authority)),
@@ -647,9 +672,7 @@ impl Reserve for OwnHerds {
         let reserved = taken.map_or_else(Reserved::HeldBy, |_| Reserved::Granted);
         Ok((reserved, CheckedBy::Here(why)))
     }
-}
 
-impl OwnHerds {
     /// Why asking the authority is no use now, if that is known already.
     fn known_down(&self, host_runs: bool) -> Option<String> {
         if !host_runs {
@@ -1214,6 +1237,42 @@ mod tests {
         assert!(matches!(by, CheckedBy::Here(_)), "{by:?}");
         assert!(moved.starts_with("desk publishes alpha now"), "{moved}");
         assert!(down.contains("no full record"), "{down}");
+    }
+
+    #[test]
+    fn a_name_reserved_unasked_is_checked_here_without_a_word_to_the_authority() {
+        for old_form in [false, true] {
+            let (url, connections) = hangs_up();
+            let dir = pairing_in("client.json", &url);
+            let (config, state) = (dir.path().to_path_buf(), dir.path().to_path_buf());
+            let form = match old_form {
+                true => format!("[authority]\nurl = \"{url}\"\n"),
+                false => format!("authority = \"{url}\"\n[shared]\nalpha = true\n"),
+            };
+            std::fs::write(config.join("config.toml"), form).unwrap();
+            let kept = json!({"url": url, "herds": {"alpha": {}}});
+            std::fs::write(state.join("authority/grants.json"), kept.to_string()).unwrap();
+            let _lock = crate::host_loop::take_host_lock(&state).unwrap();
+            let _told = crate::share::HostFile::write(&crate::share::Sharing {
+                config_dir: config.clone(),
+                state: state.clone(),
+                url,
+                key: [0; 32],
+                device: "desk".into(),
+                hosted: None,
+                serving: None,
+            })
+            .unwrap();
+            let own = OwnHerds::new(config, state, "desk".into());
+
+            let why = "the host hasn't answered";
+            let answer = own.reserve_unasked("alpha", "pr-7", "7", why).unwrap();
+
+            assert_eq!(answer, (Reserved::Granted, CheckedBy::Here(why.into())));
+            assert_eq!(connections.load(Ordering::SeqCst), 0);
+            own.reserve("alpha", "pr-8", "8").unwrap();
+            assert!(connections.load(Ordering::SeqCst) > 0, "it asks otherwise");
+        }
     }
 
     #[test]
