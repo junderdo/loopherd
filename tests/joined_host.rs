@@ -2593,40 +2593,47 @@ fn follow_refuses_a_name_of_this_machines_own_and_says_when_it_changes_nothing()
     assert!(err.contains("joined no authority"), "{err}");
 }
 
+/// A laptop whose private herd `mine` was being renamed to `fresh` when a kill
+/// stopped it once the file had moved, for this loopherd's note of it, then an older one's.
+fn stopped_renames() -> [Laptop; 2] {
+    let moved = json!({"old": "mine", "new": "fresh", "prompts": [], "definition": "moved"});
+    let older = json!({"old": "mine", "new": "fresh", "prompts": []});
+    [moved, older].map(|note| {
+        let laptop = with_a_private_herd(json!({})).synced();
+        let herds = laptop.config().join("herds");
+        fs::rename(herds.join("mine.toml"), herds.join("fresh.toml")).unwrap();
+        fs::write(herds.join(".renaming.json"), note.to_string()).unwrap();
+        laptop
+    })
+}
+
 #[test]
 fn a_private_herds_rename_stopped_once_its_file_moved_finishes_when_run_again() {
-    let laptop = with_a_private_herd(json!({}));
-    let herds = laptop.config().join("herds");
-    fs::rename(herds.join("mine.toml"), herds.join("fresh.toml")).unwrap();
-    let begun = json!({"old": "mine", "new": "fresh", "prompts": [], "definition": "moved"});
-    fs::write(herds.join(".renaming.json"), begun.to_string()).unwrap();
+    for laptop in stopped_renames() {
+        let (out, err, code) = said(&laptop.run(&["herd", "rename", "mine", "fresh"], ""));
 
-    let (out, err, code) = said(&laptop.run(&["herd", "rename", "mine", "fresh"], ""));
-
-    assert_eq!(code, Some(0), "{out}{err}");
-    assert!(!herds.join(".renaming.json").exists());
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(!laptop.config().join("herds/.renaming.json").exists());
+    }
 }
 
 #[test]
 fn a_private_herds_stopped_rename_finishes_though_its_old_name_is_a_followed_herds_by_now() {
-    let laptop = with_a_private_herd(json!({})).synced();
-    let herds = laptop.config().join("herds");
-    fs::rename(herds.join("mine.toml"), herds.join("fresh.toml")).unwrap();
-    let begun = json!({"old": "mine", "new": "fresh", "prompts": [], "definition": "moved"});
-    fs::write(herds.join(".renaming.json"), begun.to_string()).unwrap();
-    // A sync since then took up the authority's herd `mine`.
-    let cursors = files_under(laptop.state().join("authority/cursors"));
-    let alpha = cursors.iter().find(|file| file.ends_with("alpha")).unwrap();
-    fs::copy(alpha, alpha.with_file_name("mine")).unwrap();
+    for laptop in stopped_renames() {
+        // A sync since then took up the authority's herd `mine`.
+        let cursors = files_under(laptop.state().join("authority/cursors"));
+        let alpha = cursors.iter().find(|file| file.ends_with("alpha")).unwrap();
+        fs::copy(alpha, alpha.with_file_name("mine")).unwrap();
 
-    let (out, err, code) = said(&laptop.run(&["herd", "rename", "mine", "fresh"], ""));
+        let (out, err, code) = said(&laptop.run(&["herd", "rename", "mine", "fresh"], ""));
 
-    assert_eq!(code, Some(0), "{out}{err}");
-    assert!(!herds.join(".renaming.json").exists());
-    // With nothing left to finish, the name is the followed herd's again.
-    let (_, err, code) = said(&laptop.run(&["herd", "rename", "mine", "other"], ""));
-    assert_eq!(code, Some(1), "{err}");
-    assert!(err.contains("runs on the herd's host"), "{err}");
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(!laptop.config().join("herds/.renaming.json").exists());
+        // With nothing left to finish, the name is the followed herd's again.
+        let (_, err, code) = said(&laptop.run(&["herd", "rename", "mine", "other"], ""));
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("runs on the herd's host"), "{err}");
+    }
 }
 
 #[test]

@@ -1503,6 +1503,37 @@ fn a_shared_herds_rename_stopped_before_its_file_was_edited_edits_it_when_run_ag
 }
 
 #[test]
+fn a_shared_herds_rename_interrupted_under_an_older_loopherd_is_still_finished_first() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    define(&laptop, "omega");
+    interrupt_rename(&laptop, &url, &[]);
+    let note = laptop.config().join("herds/.renaming.json");
+    let old_form = r#"{"old":"alpha","new":"gamma","prompts":[]}"#;
+    std::fs::write(&note, old_form).unwrap();
+    let before = config_of(&laptop);
+
+    for args in [
+        ["remove", "alpha"].as_slice(),
+        &["rename", "omega", "delta"],
+    ] {
+        let (out, err, code) = laptop.run_loopherd(&[&["herd"], args].concat(), "");
+        assert_eq!((out.as_str(), code), ("", Some(1)), "{args:?}: {err}");
+        let finish = "finish it first: loopherd herd rename alpha gamma";
+        assert!(err.contains(finish), "{args:?}: {err}");
+    }
+    assert_eq!(config_of(&laptop), before);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), old_form);
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "gamma"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(config_of(&laptop).contains("\ngamma = \"20"));
+    assert!(!note.exists());
+}
+
+#[test]
 fn a_private_herd_written_by_hand_under_an_abandoned_renames_new_name_stays_private() {
     let desktop = Machine::new();
     let (_served, url) = serve(&desktop);

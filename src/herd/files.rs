@@ -325,7 +325,7 @@ impl Herds for FileHerds {
             Some(begun) => (begun.prompts, begun.definition, vec![]),
             None => {
                 let (prompts, kept) = prompts_to_rename(dir, home, here, old, new)?;
-                (prompts, Definition::Unmoved, kept)
+                (prompts, Some(Definition::Unmoved), kept)
             }
         };
         let edited = refer_to_renamed(&text, dir, home, &prompts)
@@ -370,16 +370,15 @@ struct Unfinished {
     old: String,
     new: String,
     prompts: Vec<FromTo>,
-    #[serde(default)]
-    definition: Definition,
+    /// `None` in a note from an older loopherd, which kept no such record.
+    definition: Option<Definition>,
 }
 
 /// How far an unfinished rename got with the definition, which tells whether
 /// the one under the new name is the herd's or was written there by hand.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Definition {
-    #[default]
     Unmoved,
     /// About to move, or just moved, and reading as this.
     Moving(String),
@@ -402,9 +401,10 @@ impl Unfinished {
         }
         let to = file_of(dir, &begun.new)?;
         let moved = match &begun.definition {
-            Definition::Unmoved => false,
-            Definition::Moving(text) => fs::read_to_string(&to).is_ok_and(|now| now == *text),
-            Definition::Moved => Stored::at(&to)?.is_some(),
+            Some(Definition::Unmoved) => false,
+            Some(Definition::Moving(text)) => fs::read_to_string(&to).is_ok_and(|now| now == *text),
+            // Without the record, whatever is there may be the herd's.
+            Some(Definition::Moved) | None => Stored::at(&to)?.is_some(),
         };
         Ok(moved.then_some(begun))
     }
@@ -459,7 +459,7 @@ struct FileRenaming<'a> {
 
 impl FileRenaming<'_> {
     fn note(&mut self, definition: Definition) -> Result<()> {
-        self.begun.definition = definition;
+        self.begun.definition = Some(definition);
         self.begun.write(self.dir)
     }
 }
