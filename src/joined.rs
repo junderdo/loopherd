@@ -1633,6 +1633,13 @@ pub fn hosting(
     Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold).joined_at(&place))
 }
 
+/// Whether anything in `state` is filed under the authority `key` tells apart.
+pub fn files_under(state: &Path, key: &[u8; 32]) -> bool {
+    let prefix = &crate::serve::hex(key)[..16];
+    let kinds = fs::read_dir(state.join("authority")).into_iter().flatten();
+    (kinds.flatten()).any(|kind| kind.path().join(prefix).exists())
+}
+
 /// The label of the herd's host whose authority `config_dir` pairs with.
 pub fn herd_host(config_dir: &Path) -> Option<String> {
     crate::serve::paired_url(config_dir).map(|url| url_host(&url).to_string())

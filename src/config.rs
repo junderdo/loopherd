@@ -15,7 +15,7 @@ use crate::context::{self, Limit, check_limit, check_tokens};
 use crate::herd::{self, SwitchValues};
 use crate::line_ending;
 use crate::replace;
-use crate::serve::with_port;
+use crate::serve::one_form;
 use crate::tui::theme::Palette;
 use crate::view_pane::Layout;
 
@@ -149,7 +149,7 @@ fn instant(at: toml::value::Datetime) -> Option<SystemTime> {
 /// `authority`: `"embedded"`, the `https://` URL of an authority this
 /// machine joined, or an `[authority]` table: one that `listen`s serves an
 /// authority, and one naming a `url` hosts its herds on that remote authority.
-/// A URL written with no port is read as one with `:443` (D513).
+/// A URL is read in the one form an authority's address has (D513).
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "toml::Value")]
 pub enum AuthoritySetting {
@@ -166,7 +166,7 @@ impl TryFrom<toml::Value> for AuthoritySetting {
         match value {
             toml::Value::String(s) if s == "embedded" => Ok(AuthoritySetting::Embedded),
             toml::Value::String(s) if s.starts_with("https://") => {
-                Ok(AuthoritySetting::Joined(with_port(&s)))
+                Ok(AuthoritySetting::Joined(one_form(&s)))
             }
             table @ toml::Value::Table(_) => {
                 let table: AuthorityConfig = table
@@ -179,7 +179,7 @@ impl TryFrom<toml::Value> for AuthoritySetting {
                             .into(),
                     ),
                     Some(url) if url.starts_with("https://") => {
-                        Ok(AuthoritySetting::Hosts(with_port(&url)))
+                        Ok(AuthoritySetting::Hosts(one_form(&url)))
                     }
                     Some(url) => Err(format!("[authority] url must be an https:// URL, got {url:?}")),
                 }
@@ -322,7 +322,7 @@ pub fn set_hosted_authority(config: &Path, url: &str) -> Result<()> {
 /// machine that serves.
 pub fn set_joined_authority(config: &Path, url: &str) -> Result<Vec<String>> {
     let mut unshared = vec![];
-    let same = |other: &str| with_port(other) == with_port(url);
+    let same = |other: &str| one_form(other) == one_form(url);
     edit(config, |doc| {
         let authority = doc.get("authority");
         let hosted_on = hosted_url(doc);
@@ -353,7 +353,7 @@ pub fn set_joined_authority(config: &Path, url: &str) -> Result<Vec<String>> {
 /// item 14). Refuses, changing nothing, a config that no longer hosts on `url`.
 pub fn convert_hosted_authority(config: &Path, url: &str, published: &[String]) -> Result<()> {
     edit(config, |doc| {
-        if hosted_url(doc).map(with_port) != Some(with_port(url)) {
+        if hosted_url(doc).map(one_form) != Some(one_form(url)) {
             bail!("{} no longer hosts on {url}", config.display());
         }
         join_in(doc, url);
@@ -369,13 +369,21 @@ pub fn convert_hosted_authority(config: &Path, url: &str, published: &[String]) 
     })
 }
 
+/// The URL of the remote authority `config` names, spelled as it is there.
+pub fn authority_as_written(config: &Path) -> Option<String> {
+    let doc: DocumentMut = read_text(config).ok()?.parse().ok()?;
+    let joined = doc.get("authority").and_then(Item::as_str);
+    joined.or_else(|| hosted_url(&doc)).map(str::to_string)
+}
+
 /// The `url` of `doc`'s `[authority]` table.
 fn hosted_url(doc: &DocumentMut) -> Option<&str> {
     doc.get("authority")?.as_table_like()?.get("url")?.as_str()
 }
 
 /// Sets `authority` to `url`, in place of a table hosting on one, whose
-/// comments it keeps.
+/// comments it keeps, and has a `shared_on` naming that authority spell it the
+/// same, as an earlier loopherd compares the two as text (D513).
 fn join_in(doc: &mut DocumentMut, url: &str) {
     let table = match doc.get("authority").is_some_and(Item::is_table) {
         true => doc.remove("authority"),
@@ -389,6 +397,10 @@ fn join_in(doc: &mut DocumentMut, url: &str) {
         lift_header(doc);
     }
     replace_value(doc.as_table_mut(), "authority", Value::from(url));
+    let on = doc.get("shared_on").and_then(Item::as_str);
+    if on.is_some_and(|on| one_form(on) == one_form(url)) {
+        replace_value(doc.as_table_mut(), "shared_on", Value::from(url));
+    }
     if let (Some(comments), Some(mut key)) = (comments, doc.key_mut("authority")) {
         key.leaf_decor_mut().set_prefix(comments);
     }
@@ -439,11 +451,12 @@ pub fn set_share(config: &Path, herd: &str, share: Share) -> Result<()> {
 /// Empties a `[shared]` of `doc`'s that `shared_on` says was written for
 /// another authority than the one joined.
 fn fit_shared(doc: &mut DocumentMut) {
-    let Some(on) = doc.get("shared_on").and_then(Item::as_str).map(with_port) else {
+    let Some(on) = doc.get("shared_on").and_then(Item::as_str).map(one_form) else {
         return;
     };
-    let joined = doc.get("authority").and_then(Item::as_str).map(with_port);
-    if let Some(url) = joined.filter(|url| *url != on) {
+    let joined = doc.get("authority").and_then(Item::as_str);
+    if let Some(url) = joined.filter(|url| one_form(url) != on) {
+        let url = url.to_string();
         doc.remove("shared");
         replace_value(doc.as_table_mut(), "shared_on", Value::from(url));
     }
@@ -1155,7 +1168,7 @@ fn check(text: &str) -> Result<ConfigFile> {
     if let Some((herd, max)) = file.max.iter().find(|(_, max)| **max < 1) {
         bail!("max.{herd} must be at least 1, got {max}");
     }
-    let elsewhere = |on: &String| with_port(on) != with_port(file.shares_on());
+    let elsewhere = |on: &String| one_form(on) != one_form(file.shares_on());
     if file.shared_on.as_ref().is_some_and(elsewhere) {
         file.shared.clear();
     }
@@ -2367,6 +2380,53 @@ mod authority_tests {
             convert_hosted_authority(&config, "https://cloud.example:443", &[]).unwrap();
             assert!(joined_authority(&config).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn an_authority_is_the_same_in_every_spelling_of_its_host() {
+        let url = "https://cloud.example:443";
+        for written in ["https://Cloud.Example:443", "https://cloud.example."] {
+            let (_dir, config) = file(&format!(
+                "authority = \"{written}\"\nshared_on = \"{written}\"\n\n[shared]\nalpha = true\n"
+            ));
+            assert_eq!(joined_authority(&config).unwrap().as_deref(), Some(url));
+            assert_eq!(shares(&config).unwrap().len(), 1, "{written}");
+
+            let unshared = set_joined_authority(&config, url).unwrap();
+
+            assert_eq!(unshared, Vec::<String>::new(), "{written}");
+            assert_eq!(shares(&config).unwrap().len(), 1, "{written}");
+            let text = fs::read_to_string(&config).unwrap();
+            assert!(text.contains(&format!("authority = \"{url}\"")), "{text}");
+            // An earlier loopherd compares the two as text.
+            assert!(text.contains(&format!("shared_on = \"{url}\"")), "{text}");
+
+            let (_dir, config) = file(&format!("[authority]\nurl = \"{written}\"\n"));
+            assert_eq!(hosted_authority(&config).unwrap().as_deref(), Some(url));
+        }
+    }
+
+    #[test]
+    fn shared_on_is_spelled_as_the_authority_beside_it() {
+        let written = "https://Cloud.Example:443";
+        let (_dir, config) = file(&format!(
+            "authority = \"{written}\"\nshared_on = \"serve\"\n\n[shared]\nbeta = true\n"
+        ));
+        set_share(&config, "alpha", Share::Whole).unwrap();
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(
+            text.contains(&format!("shared_on = \"{written}\"")),
+            "{text}"
+        );
+
+        let (_dir, config) = file(&format!(
+            "shared_on = \"{written}\"\n\n[shared]\nbeta = true\n\n[authority]\nurl = \"{written}\"\n"
+        ));
+        let url = "https://cloud.example:443";
+        convert_hosted_authority(&config, url, &["alpha".into()]).unwrap();
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.contains(&format!("shared_on = \"{url}\"")), "{text}");
+        assert_eq!(shares(&config).unwrap().len(), 2, "{text}");
     }
 
     #[test]

@@ -38,8 +38,8 @@ use deadline::DeadlineStream;
 use identity::Identity;
 pub use identity::hex;
 pub use join::{
-    Join, Joined, PAIR_AGAIN, TokenHidden, has_served, host_label, join, joined, local,
-    paired_device, paired_url, pairing_key, token_dir, token_members_could_read, with_port,
+    Join, Joined, PAIR_AGAIN, TokenHidden, has_served, host_label, join, joined, kept_url, local,
+    one_form, paired_device, paired_url, pairing_key, token_dir, token_members_could_read,
 };
 pub use journal::{JournaledLog, is_served};
 pub use people::{RemotePeople, hosted_people, people_now, people_of, remote_people};

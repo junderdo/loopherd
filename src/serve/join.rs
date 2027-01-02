@@ -5,14 +5,14 @@ use std::io::{BufRead, ErrorKind, Write};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::client::{Address, Certificate, Pairing, RemoteLog};
 use super::identity::hex;
 use super::trust::{Trust, is_device_name, write_private};
-use crate::herd_log::HerdLog;
+use crate::herd_log::{HerdLog, LogError};
 use crate::host_loop::outbox::Outbox;
 use crate::joined::Place;
 use crate::ledger::AgentRecord;
@@ -89,7 +89,12 @@ pub(super) fn join_reaching(
         .pin
         .map(|pin| unhex(pin).context("--pin takes the certificate's sha256"))
         .transpose()?;
-    let key = pin.unwrap_or_else(|| Sha256::digest(&url).into());
+    let kept = client(join.config_dir)
+        .ok()
+        .filter(|(client, _, _)| client.url == url)
+        .map(|(_, certificate, _)| certificate);
+    let roots_key = roots_key_kept(join, &config, &url);
+    let key = pin.unwrap_or(roots_key);
     let place = Place::of(join.state, join.config_dir, Some(&key));
     if earlier.is_none() && paired.is_none() {
         refuse_left_members(join, &place, &url)?;
@@ -128,11 +133,8 @@ pub(super) fn join_reaching(
             "this machine is joined to {old}; joining {url} replaces it"
         )?;
     }
-    let kept = client(join.config_dir)
-        .ok()
-        .filter(|(client, _, _)| client.url == url)
-        .map(|(_, certificate, _)| certificate);
     let pairing = Pairing::connect(reach(&url)?, pin)
+        .map_err(|e| saying_443_was_assumed(e, join.url, &url))
         .with_context(|| format!("pair with the authority at {url}"))?;
     match pairing.certificate() {
         Certificate::Public => writeln!(
@@ -200,14 +202,19 @@ pub(super) fn join_reaching(
         )),
         _ => None,
     };
+    let other_key = (roots_key != digest_of(&url)).then(|| hex(&roots_key));
     let kept = KeptToken {
         url: url.clone(),
         device: device.to_string(),
         token,
+        key: other_key.clone(),
     };
     let mut client = json!({ "url": url, "device": device });
     if let Some(pin) = pin {
         client["pin"] = json!(hex(&pin));
+    }
+    if let Some(key) = other_key {
+        client["key"] = json!(key);
     }
     super::people::forget(join.config_dir)?;
     // First, so a join cut short between the two leaves a pairing that names another token, never one sent to the wrong authority.
@@ -247,6 +254,47 @@ pub(super) fn join_reaching(
         writeln!(out, "{HOW_TO_SHARE}")?;
     }
     Ok(())
+}
+
+/// The key this machine files what it keeps of the authority at `url` under
+/// while it trusts it through the roots: the one its pairing names, pinned now
+/// or not, else the one of the spelling in `config` or the one typed, where
+/// something is filed under that, else the one of `url` itself (D513).
+fn roots_key_kept(join: &Join, config: &Path, url: &str) -> [u8; 32] {
+    let paired = client(join.config_dir).ok();
+    let paired = paired.map(|(client, _, _)| (client.url, client.roots_key));
+    let held = || {
+        let text = std::fs::read_to_string(token_file(join.config_dir)).ok()?;
+        let held: KeptToken = serde_json::from_str(&text).ok()?;
+        let key = roots_key(&held.url, held.key.as_deref()).ok()?;
+        Some((one_form(&held.url), key))
+    };
+    let of_url = |(kept, key): (String, [u8; 32])| (kept == url).then_some(key);
+    if let Some(key) = paired.and_then(of_url).or_else(|| held().and_then(of_url)) {
+        return key;
+    }
+    let configured = crate::config::authority_as_written(config);
+    let spellings = [configured.as_deref(), Some(join.url)];
+    (spellings.into_iter().flatten())
+        .filter(|written| one_form(written) == url)
+        .map(key_as_written)
+        .find(|key| crate::joined::files_under(join.state, key))
+        .unwrap_or_else(|| digest_of(url))
+}
+
+/// `error`, met connecting to `url`, saying that its port was assumed when the
+/// person `given` it as names none and nothing there answered as an authority.
+fn saying_443_was_assumed(error: anyhow::Error, given: &str, url: &str) -> anyhow::Error {
+    let assumed = matches!(host_and_port(given), Some((_, None)));
+    let unconnected = error.is::<LogError>() || error.is::<std::io::Error>();
+    if !(assumed && unconnected) {
+        return error;
+    }
+    let host = url.trim_end_matches("443");
+    anyhow!(
+        "{error:#}; no port was given, so 443 was tried; if the authority listens on another, \
+         name it: {host}<port>"
+    )
 }
 
 /// What `join --host` prints of publishing a herd.
@@ -357,21 +405,28 @@ impl Joined {
 /// What `client.json` keeps, which every member may read; `local.json` holds its token too.
 #[derive(serde::Deserialize)]
 pub(super) struct Client {
-    #[serde(deserialize_with = "kept_url")]
     pub url: String,
     device: String,
     /// In a `client.json`, from a `join` before the token had a file of its own (D452).
     token: Option<String>,
     pin: Option<String>,
+    /// The authority's key while it has no pin, as 64 hex digits, where it was first
+    /// kept in another spelling than `url`, whose SHA-256 the key is (D513).
+    key: Option<String>,
+    /// That key, or else the SHA-256 of the URL as written.
+    #[serde(skip)]
+    roots_key: [u8; 32],
 }
 
 /// The token's own file, naming the pairing it belongs to.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct KeptToken {
-    #[serde(deserialize_with = "kept_url")]
     url: String,
     device: String,
     token: String,
+    /// As [`Client::key`], for when `client.json` is lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
 }
 
 /// The directory of `config_dir`'s that holds a paired machine's token and
@@ -421,7 +476,7 @@ pub(super) fn token(config_dir: &Path, client: &Client) -> Result<String> {
         text => text.with_context(again)?,
     };
     let kept: KeptToken = serde_json::from_str(&text).with_context(again)?;
-    if (&kept.url, &kept.device) != (&client.url, &client.device) {
+    if (&one_form(&kept.url), &kept.device) != (&client.url, &client.device) {
         bail!(
             "{} holds {}'s token for {}, but this machine is paired as {} with {}; {PAIR_AGAIN}",
             file.display(),
@@ -468,14 +523,16 @@ pub(super) fn client(config_dir: &Path) -> Result<(Client, Certificate, [u8; 32]
 fn client_in(path: &Path, fix: &str) -> Result<(Client, Certificate, [u8; 32])> {
     let again = || format!("read {}; {fix}", path.display());
     let text = std::fs::read_to_string(path).with_context(again)?;
-    let client: Client = serde_json::from_str(&text).with_context(again)?;
+    let mut client: Client = serde_json::from_str(&text).with_context(again)?;
+    client.roots_key = roots_key(&client.url, client.key.as_deref()).with_context(again)?;
     let (certificate, key) = match &client.pin {
         Some(pin) => {
-            let pin = unhex(pin).with_context(again)?;
+            let pin = unhex(pin).context("its pin").with_context(again)?;
             (Certificate::Pinned(pin), pin)
         }
-        None => (Certificate::Public, Sha256::digest(&client.url).into()),
+        None => (Certificate::Public, client.roots_key),
     };
+    client.url = one_form(&client.url);
     Ok((client, certificate, key))
 }
 
@@ -564,7 +621,7 @@ pub fn pairing_key(config_dir: &Path) -> Result<[u8; 32]> {
 pub fn paired_url(config_dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(config_dir.join("authority").join("client.json")).ok()?;
     let client: serde_json::Value = serde_json::from_str(&text).ok()?;
-    client["url"].as_str().map(with_port)
+    client["url"].as_str().map(one_form)
 }
 
 /// This machine's host label: `config.toml`'s `host`, else the device it
@@ -587,7 +644,7 @@ pub fn paired_device(config_dir: &Path) -> Option<String> {
 /// A SHA-256 from exactly 64 hex digits, either case.
 fn unhex(text: &str) -> Result<[u8; 32]> {
     if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("the pin {text:?} isn't 64 hex digits");
+        bail!("{text:?} isn't 64 hex digits");
     }
     Ok(std::array::from_fn(|i| {
         u8::from_str_radix(&text[2 * i..2 * i + 2], 16).expect("checked hex digits")
@@ -629,48 +686,82 @@ fn hostname() -> Option<String> {
 }
 
 /// `url` as `https://<host>:<port>`, the one form an authority's address is
-/// kept and compared in: 443 when it names no port, and no path (D513).
+/// kept and compared in: 443 when it names no port, no path, and its host in
+/// lower case without a trailing dot (D513).
 pub fn authority_url(url: &str) -> Result<String> {
-    let shape = || {
+    let form = host_and_port(url).and_then(|(host, port)| {
+        let host = one_host(host)?;
+        (port != Some(0)).then(|| format!("https://{host}:{}", port.unwrap_or(443)))
+    });
+    form.with_context(|| {
         format!(
             "name the authority as https://<host> or https://<host>:<port>, got {url:?}; \
              the port may be left out and is then 443"
         )
-    };
-    let host_port = url
-        .strip_prefix("https://")
-        .with_context(shape)?
-        .trim_end_matches('/');
+    })
+}
+
+/// The host in `url` as written, an IPv6 address in its brackets, and the port
+/// it names; `None` when `url` has another shape.
+fn host_and_port(url: &str) -> Option<(&str, Option<u16>)> {
+    let host_port = url.strip_prefix("https://")?.trim_end_matches('/');
     // The colons of an IPv6 address are inside its brackets.
     let host_end = host_port.rfind(']').map_or(0, |bracket| bracket + 1);
-    let (host, port) = match host_port[host_end..].split_once(':') {
-        Some((rest, port)) => (&host_port[..host_end + rest.len()], port),
-        None => (host_port, "443"),
-    };
-    let is_host = match host.strip_prefix('[') {
-        Some(ipv6) => ipv6.strip_suffix(']').is_some_and(|ipv6| {
-            let address = ipv6.split_once('%').map_or(ipv6, |(address, _)| address);
-            address.parse::<Ipv6Addr>().is_ok()
-        }),
-        None => {
-            !host.is_empty() && !host.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c))
-        }
+    let Some((rest, port)) = host_port[host_end..].split_once(':') else {
+        return Some((host_port, None));
     };
     let digits = port.bytes().all(|b| b.is_ascii_digit());
-    match port.parse::<u16>() {
-        Ok(port) if digits && is_host => Ok(format!("https://{host}:{port}")),
-        _ => bail!(shape()),
+    let port = port.parse().ok().filter(|_| digits)?;
+    Some((&host_port[..host_end + rest.len()], Some(port)))
+}
+
+/// The one spelling of `host`; `None` when it is no host.
+fn one_host(host: &str) -> Option<String> {
+    if let Some(ipv6) = host.strip_prefix('[') {
+        let ipv6 = ipv6.strip_suffix(']')?;
+        // An interface's name has a case.
+        let (address, zone) = ipv6.split_at(ipv6.find('%').unwrap_or(ipv6.len()));
+        let address: Ipv6Addr = address.parse().ok()?;
+        return Some(format!("[{address}{zone}]"));
     }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let is_name = !name.is_empty()
+        && !name.ends_with('.')
+        && !name.contains(|c: char| c.is_whitespace() || "/?#@[]".contains(c));
+    is_name.then(|| name.to_ascii_lowercase())
 }
 
 /// `url`, read from a file, as [`authority_url`] gives it, so that one written
-/// with no port is the same authority; one that is no such address as it is.
-pub fn with_port(url: &str) -> String {
+/// in another spelling is the same authority; one that is no such address as it is.
+pub fn one_form(url: &str) -> String {
     authority_url(url).unwrap_or_else(|_| url.to_string())
 }
 
-fn kept_url<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
-    <String as serde::Deserialize>::deserialize(from).map(|url| with_port(&url))
+/// The key of an authority trusted through the roots that `client.json` names
+/// as `url`: its SHA-256 with the host as written, as an earlier loopherd
+/// filed what it kept of the authority under that.
+fn key_as_written(url: &str) -> [u8; 32] {
+    let written =
+        host_and_port(url).map(|(host, port)| format!("https://{host}:{}", port.unwrap_or(443)));
+    digest_of(written.as_deref().unwrap_or(url))
+}
+
+/// The key a pairing file that names its authority as `url`, and maybe its
+/// `key`, gives it while it has no pin.
+fn roots_key(url: &str, key: Option<&str>) -> Result<[u8; 32]> {
+    match key {
+        Some(key) => unhex(key).context("its key"),
+        None => Ok(key_as_written(url)),
+    }
+}
+
+fn digest_of(url: &str) -> [u8; 32] {
+    Sha256::digest(url).into()
+}
+
+/// [`one_form`] of a URL kept in a file.
+pub fn kept_url<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    <String as serde::Deserialize>::deserialize(from).map(|url| one_form(&url))
 }
 
 #[cfg(test)]
@@ -714,6 +805,14 @@ mod tests {
             ("https://192.0.2.7/", "https://192.0.2.7:443"),
             ("https://[2001:db8::1]", "https://[2001:db8::1]:443"),
             ("https://[2001:db8::1]/", "https://[2001:db8::1]:443"),
+            ("https://Cloud.Example", "https://cloud.example:443"),
+            ("https://CLOUD.example:7443/", "https://cloud.example:7443"),
+            ("https://cloud.example.", "https://cloud.example:443"),
+            ("https://Cloud.Example.:443", "https://cloud.example:443"),
+            ("https://[2001:DB8::A]", "https://[2001:db8::a]:443"),
+            ("https://[2001:db8:0:0::a]", "https://[2001:db8::a]:443"),
+            // An interface's name has a case.
+            ("https://[FE80::1%Eth0]:7443", "https://[fe80::1%Eth0]:7443"),
         ] {
             assert_eq!(authority_url(given).unwrap(), url, "{given}");
         }
@@ -745,6 +844,12 @@ mod tests {
             "https://cloud.example:port",
             "https://cloud.example:+443",
             "https://cloud.example:65536",
+            "https://cloud.example:0",
+            "https://127.0.0.1:0",
+            "https://[::1]:00",
+            "https://.",
+            "https://.:443",
+            "https://cloud.example..",
             "https://[::1]:",
         ] {
             let refusal = authority_url(given).unwrap_err().to_string();
@@ -780,6 +885,132 @@ mod tests {
             );
         }
         assert!(pairings[0].is(&pairings[1]));
+    }
+
+    /// Every state of the files a join reads its key from, on a machine whose
+    /// state is filed under the host's old spelling.
+    #[test]
+    fn a_join_finds_the_key_state_is_filed_under_whichever_file_still_tells_it() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum File {
+            Missing,
+            Unreadable,
+            Garbled,
+            Old,
+            New,
+            OldPinned,
+            NewPinned,
+        }
+        use File::*;
+        let (old, new) = ("https://Cloud.Example:443", "https://cloud.example:443");
+        let key = digest_of(old);
+        let pairing = |file: File| {
+            let mut kept = json!({"device": "laptop", "token": "t"});
+            kept["url"] = json!(if matches!(file, Old | OldPinned) {
+                old
+            } else {
+                new
+            });
+            if matches!(file, New | NewPinned) {
+                kept["key"] = json!(hex(&key));
+            }
+            if matches!(file, OldPinned | NewPinned) {
+                kept["pin"] = json!("ab".repeat(32));
+            }
+            kept.to_string()
+        };
+        let put = |path: &Path, file: File, text: String| match file {
+            Missing => {}
+            Unreadable => std::fs::create_dir_all(path).unwrap(),
+            Garbled => std::fs::write(path, "{").unwrap(),
+            _ => std::fs::write(path, text).unwrap(),
+        };
+        let clients = [Missing, Unreadable, Garbled, Old, New, OldPinned, NewPinned];
+        for client in clients {
+            for token in [Missing, Unreadable, Garbled, Old, New] {
+                for config in [Missing, Old, New] {
+                    for typed in [old, new] {
+                        let dir = tempfile::tempdir().unwrap();
+                        let state = dir.path();
+                        std::fs::create_dir_all(token_dir(state)).unwrap();
+                        let folder = Place::new(state, &key).cursors;
+                        std::fs::create_dir_all(folder).unwrap();
+                        put(
+                            &state.join("authority/client.json"),
+                            client,
+                            pairing(client),
+                        );
+                        put(&token_file(state), token, pairing(token));
+                        let url = if config == Old { old } else { new };
+                        let toml = state.join("config.toml");
+                        put(&toml, config, format!("authority = \"{url}\"\n"));
+                        let join = Join {
+                            url: typed,
+                            device: None,
+                            config_dir: state,
+                            state,
+                            members: &BTreeMap::new(),
+                            members_now: &|| Ok(BTreeMap::new()),
+                            follow: &[],
+                            host: false,
+                            pin: None,
+                        };
+
+                        let found = roots_key_kept(&join, &toml, new);
+
+                        // With the old spelling in no file and not typed, nothing tells it.
+                        let lost = |file| matches!(file, Missing | Unreadable | Garbled);
+                        let untold = lost(client) && lost(token) && config != Old && typed == new;
+                        let filed = if untold { digest_of(new) } else { key };
+                        assert_eq!(found, filed, "{client:?} {token:?} {config:?} {typed}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_join_in_a_spelling_nothing_is_filed_under_takes_the_one_spellings_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("config.toml");
+        std::fs::write(&toml, "authority = \"https://Cloud.Example\"\n").unwrap();
+        let join = Join {
+            url: "https://CLOUD.example",
+            device: None,
+            config_dir: dir.path(),
+            state: dir.path(),
+            members: &BTreeMap::new(),
+            members_now: &|| Ok(BTreeMap::new()),
+            follow: &[],
+            host: false,
+            pin: None,
+        };
+        let url = "https://cloud.example:443";
+        assert_eq!(roots_key_kept(&join, &toml, url), digest_of(url));
+    }
+
+    #[test]
+    fn a_pairing_kept_in_another_spelling_is_the_same_with_the_key_it_had() {
+        for (kept, keyed_by) in [
+            ("https://Cloud.Example:443", "https://Cloud.Example:443"),
+            ("https://Cloud.Example", "https://Cloud.Example:443"),
+            ("https://cloud.example.:443", "https://cloud.example.:443"),
+            ("https://cloud.example:443", "https://cloud.example:443"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(token_dir(dir.path())).unwrap();
+            let pairing = json!({"url": kept, "device": "laptop"}).to_string();
+            std::fs::write(dir.path().join("authority/client.json"), pairing).unwrap();
+            let held = json!({"url": kept, "device": "laptop", "token": "t"}).to_string();
+            std::fs::write(token_file(dir.path()), held).unwrap();
+
+            let url = "https://cloud.example:443";
+            assert_eq!(paired_url(dir.path()).as_deref(), Some(url), "{kept}");
+            let (client, _, key) = client(dir.path()).unwrap();
+            assert_eq!(client.url, url, "{kept}");
+            assert_eq!(token(dir.path(), &client).unwrap(), "t", "{kept}");
+            assert_eq!(key, <[u8; 32]>::from(Sha256::digest(keyed_by)), "{kept}");
+        }
     }
 }
 
