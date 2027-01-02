@@ -1694,7 +1694,6 @@ mod tests {
             progress.tell(landed, of);
         }
         progress.end();
-        drop(progress);
 
         let said = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = said.trim_start_matches('\r').split(['\r', '\n']).collect();

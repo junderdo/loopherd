@@ -724,7 +724,9 @@ fn assert_acted_on_once(by_command: bool) {
                     })
                 });
                 laptop.host_until(what, holds);
-                command.map(|command| command.join().unwrap());
+                if let Some(command) = command {
+                    command.join().unwrap();
+                }
             });
         };
         // The herd, z-1's record, and its entries: the fourth is refused.

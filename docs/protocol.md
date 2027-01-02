@@ -417,9 +417,9 @@ and `-sync-1` are refused as well. A phone's request under such an ID is
   takes, and later ones `authority:sync-<n>`. A process that takes over a
   first publish another began goes on with `sync-<n>`. Each pass numbers its
   events on from the last `seq` its snapshot held, or from the last number it
-  used if that is higher, so an ID is never used for two events. A restart diffs against the log's snapshot, so it
-  adopts nothing twice, appends nothing when nothing changed, and brings any
-  change made while `serve` was down.
+  used if that is higher, so an ID is never used for two events. A restart
+  diffs against the log's snapshot, so it adopts nothing twice, appends nothing
+  when nothing changed, and brings any change made while `serve` was down.
 - **A host on a remote authority** (D334): `loopherd host` does the same as
   a client, under `<device>-adopt-<n>` and `<device>-sync-<n>`, with the
   device name it paired as.
