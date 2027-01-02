@@ -2033,20 +2033,22 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
     }
     let state = tempfile::tempdir().unwrap();
     let config = state.path().join("loopherd/config");
-    // Its own server, with the human's home so Claude is signed in: the lead's bare
-    // `loopherd watch` reads its pane's environment, which the dev server can't point here.
-    let server = IsolatedServer::start_with(&[
-        ("HOME", std::env::var_os("HOME").unwrap().as_os_str()),
-        ("XDG_STATE_HOME", state.path().as_os_str()),
-        ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
-    ]);
     // The lead works in its own trusted clone of this checkout's origin.
     let main = MainCheckout::new();
     let repo = main.repo.clone();
     let herd = format!("lh-live-gitcfg-{}", std::process::id());
     let name = format!("lead-{herd}");
     let worktree = main.worktrees().join(&name);
-    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    let retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    // Its own server, with the human's home so Claude is signed in: the lead's bare
+    // `loopherd watch` reads its pane's environment, which the dev server can't point here.
+    // Declared after the guard, so it drops first, a panic's unwinding included: the guard's
+    // retire goes to the dev server, and a Claude still running would save its trust back.
+    let server = IsolatedServer::start_with(&[
+        ("HOME", std::env::var_os("HOME").unwrap().as_os_str()),
+        ("XDG_STATE_HOME", state.path().as_os_str()),
+        ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
+    ]);
     server.ok(&[
         "workspace",
         "create",
@@ -2186,6 +2188,10 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         assert!(std::time::Instant::now() < given_up, "{shown}");
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
+
+    drop(server);
+    drop(retired);
+    assert_eq!(trust_entry(&worktree), Value::Null);
 }
 
 /// The pid `file` records as its holder while its lock is held; none when it
@@ -2206,20 +2212,22 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
     }
     let state = tempfile::tempdir().unwrap();
     let config = state.path().join("loopherd/config");
-    // Its own server, with the human's home so Claude is signed in: the lead's bare
-    // `loopherd watch` reads its pane's environment, which the dev server can't point here.
-    let server = IsolatedServer::start_with(&[
-        ("HOME", std::env::var_os("HOME").unwrap().as_os_str()),
-        ("XDG_STATE_HOME", state.path().as_os_str()),
-        ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
-    ]);
     // The lead works in its own trusted clone of this checkout's origin.
     let main = MainCheckout::new();
     let repo = main.repo.clone();
     let herd = format!("lh-live-killed-{}", std::process::id());
     let name = format!("lead-{herd}");
     let worktree = main.worktrees().join(&name);
-    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    let retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    // Its own server, with the human's home so Claude is signed in: the lead's bare
+    // `loopherd watch` reads its pane's environment, which the dev server can't point here.
+    // Declared after the guard, so it drops first, a panic's unwinding included: the guard's
+    // retire goes to the dev server, and a Claude still running would save its trust back.
+    let server = IsolatedServer::start_with(&[
+        ("HOME", std::env::var_os("HOME").unwrap().as_os_str()),
+        ("XDG_STATE_HOME", state.path().as_os_str()),
+        ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
+    ]);
     server.ok(&[
         "workspace",
         "create",
@@ -2324,6 +2332,10 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
         "{stdout}{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    drop(server);
+    drop(retired);
+    assert_eq!(trust_entry(&worktree), Value::Null);
 }
 
 /// A file in the first drvfs mount listed in `/proc/mounts`, if this machine has one.
@@ -3397,7 +3409,8 @@ fn plugin_links_enabled_into_an_isolated_herdr_home() {
 /// A herdr server of its own, run with a throwaway home so a plugin linked
 /// through it registers there, unlike through the dev server, which runs as
 /// the human. Its panes run the built `loopherd`, first on `PATH` and, over a
-/// `.bashrc` that puts another ahead of it, as a bash function. Stopped on drop.
+/// `.bashrc` that puts another ahead of it, as a bash function. Stopped on drop,
+/// which returns once its panes' Claudes have exited too.
 struct IsolatedServer {
     home: tempfile::TempDir,
     socket: PathBuf,
@@ -3546,15 +3559,48 @@ impl IsolatedServer {
         let built = Path::new(env!("CARGO_BIN_EXE_loopherd"))
             .canonicalize()
             .unwrap();
+        let mut found = self.started();
+        found.retain(|(pid, _)| {
+            std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .as_deref()
+                == Some(&built)
+        });
+        found
+    }
+
+    /// The sessions of the processes the server itself started: its panes' shells.
+    /// What a pane runs shares its shell's, which a daemon it started has left.
+    fn pane_sessions(&self) -> Vec<u32> {
+        let server = self.server.id();
+        self.started()
+            .into_iter()
+            .filter_map(|(pid, _)| parent_and_session(pid))
+            .filter(|(parent, _)| *parent == server)
+            .map(|(_, session)| session)
+            .collect()
+    }
+
+    /// The pids of the Claudes this server's panes ran, given their sessions. Claude's
+    /// shared `claude daemon run` runs the same binary, in a session of its own.
+    fn claudes_in(&self, sessions: &[u32]) -> Vec<u32> {
+        self.started()
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .filter(|pid| parent_and_session(*pid).is_some_and(|(_, s)| sessions.contains(&s)))
+            .filter(|pid| runs_claude(*pid))
+            .collect()
+    }
+
+    /// The pids of the running processes whose environment names this server's
+    /// socket, such as its panes' shells and Claudes, and that environment.
+    fn started(&self) -> Vec<(u32, Vec<(String, String)>)> {
         let socket = self.socket.to_str().unwrap();
         let mut found = vec![];
         for entry in std::fs::read_dir("/proc").unwrap().flatten() {
             let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
             };
-            if std::fs::read_link(entry.path().join("exe")).ok().as_deref() != Some(&built) {
-                continue;
-            }
             let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
                 continue;
             };
@@ -3603,6 +3649,8 @@ impl IsolatedServer {
 
 impl Drop for IsolatedServer {
     fn drop(&mut self) {
+        // Read while the server runs: its panes' shells have another parent once it's gone.
+        let panes = self.pane_sessions();
         // A view whose pty hangs up spins instead of exiting, so end it first.
         let signal_all = |signal| {
             for (pid, _) in self.loopherds() {
@@ -3623,7 +3671,60 @@ impl Drop for IsolatedServer {
             self.send_server_stop(std::time::Instant::now() + std::time::Duration::from_secs(10));
         let _ = self.server.kill();
         let _ = self.server.wait();
+        // A Claude can outlive its server by a moment, and still save the human's `.claude.json`.
+        let gone_within = |tenths: u32| {
+            (0..tenths).any(|_| {
+                let gone = self.claudes_in(&panes).is_empty();
+                if !gone {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                gone
+            })
+        };
+        if !gone_within(100) {
+            for pid in self.claudes_in(&panes) {
+                // SAFETY: kill takes no pointers.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+            gone_within(20);
+        }
+        // Anything else may be a daemon the human's shell started for all their sessions.
+        for (pid, _) in self.started() {
+            let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            eprintln!("left running: {pid} {}", name.trim());
+        }
     }
+}
+
+/// The parent and session of process `pid`; none once it is gone.
+fn parent_and_session(pid: u32) -> Option<(u32, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    let mut fields = fields.split_whitespace().skip(1);
+    Some((fields.next()?.parse().ok()?, fields.nth(1)?.parse().ok()?))
+}
+
+/// Whether `pid` runs Claude Code: a native install's `…/claude/versions/<version>`, or
+/// npm's package, by its own binary or by node running its script.
+fn runs_claude(pid: u32) -> bool {
+    let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let in_package = |path: &Path| {
+        path.to_string_lossy()
+            .contains("/@anthropic-ai/claude-code")
+    };
+    if exe.to_string_lossy().contains("/claude/versions/") || in_package(&exe) {
+        return true;
+    }
+    let node = exe
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("node"));
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let cmdline = String::from_utf8_lossy(&cmdline);
+    let script = cmdline.split('\0').skip(1).find(|a| !a.starts_with('-'));
+    // npm's `bin/claude` is a symlink to the package's script.
+    node && script.is_some_and(|s| std::fs::canonicalize(s).is_ok_and(|s| in_package(&s)))
 }
 
 #[test]
@@ -3717,6 +3818,124 @@ fn an_isolated_servers_drop_kills_it_even_when_server_stop_cannot_spawn() {
     drop(server);
 
     assert!(!proc_dir.exists(), "the server outlived its drop");
+}
+
+/// A bash at the path a native install runs Claude from. `cp` writes it, since a file this
+/// process had open for writing can fail to run while another test forks.
+#[cfg(target_os = "linux")]
+fn bash_as_claude(root: &Path) -> PathBuf {
+    let versions = root.join("claude/versions");
+    std::fs::create_dir_all(&versions).unwrap();
+    let claude = versions.join("2.1.358");
+    let copied = Command::new("cp")
+        .args(["-L", "/bin/bash"])
+        .arg(&claude)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    claude
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_file(file: &Path) {
+    let given_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !file.exists() {
+        assert!(
+            std::time::Instant::now() < given_up,
+            "no {}",
+            file.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")] // /proc
+#[test]
+fn an_isolated_servers_drop_waits_for_its_panes_claude_to_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("herdr.sock");
+    // Saves a file a moment after its server is gone, as an exiting Claude may.
+    let claude = "echo > ready; while kill -0 $1 2>/dev/null; do sleep 0.1; done; \
+                  sleep 0.5; echo > saved";
+    let server = Command::new("bash")
+        .args(["-c", "\"$1\" -c \"$2\" claude $$ & wait", "herdr"])
+        .arg(bash_as_claude(root.path()))
+        .arg(claude)
+        .current_dir(root.path())
+        .env("HERDR_SOCKET_PATH", &socket)
+        .spawn()
+        .unwrap();
+    let server = IsolatedServer {
+        home,
+        socket,
+        server,
+        env: vec![],
+    };
+    wait_for_file(&root.path().join("ready"));
+
+    drop(server);
+
+    assert!(
+        root.path().join("saved").exists(),
+        "the server's drop left its Claude running"
+    );
+}
+
+#[cfg(target_os = "linux")] // /proc
+#[test]
+fn an_isolated_servers_drop_leaves_daemons_its_panes_started_running() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("herdr.sock");
+    let daemon = |mut command: Command, ready: &str| {
+        let ready = root.path().join(ready);
+        let child = command
+            .args(["-c", "echo > \"$1\"; read -r _", "daemon"])
+            .arg(&ready)
+            .env("HERDR_SOCKET_PATH", &socket)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_file(&ready);
+        KillChild(Some(child))
+    };
+    // One in the pane's session that isn't Claude, and Claude's own, which has left it.
+    let mut claude_daemon = Command::new("setsid");
+    claude_daemon.arg(bash_as_claude(root.path()));
+    let mut daemons = [
+        daemon(Command::new("bash"), "other"),
+        daemon(claude_daemon, "claude-daemon"),
+    ];
+    // Its pane's shell ends with it, as herdr's do.
+    let server = Command::new("bash")
+        .args([
+            "-c",
+            "(echo > pane; while kill -0 $$ 2>/dev/null; do sleep 0.1; done) & wait",
+        ])
+        .current_dir(root.path())
+        .env("HERDR_SOCKET_PATH", &socket)
+        .spawn()
+        .unwrap();
+    wait_for_file(&root.path().join("pane"));
+    let server = IsolatedServer {
+        home,
+        socket: socket.clone(),
+        server,
+        env: vec![],
+    };
+    assert!(!server.pane_sessions().is_empty());
+    let started = std::time::Instant::now();
+
+    drop(server);
+
+    let took = started.elapsed();
+    for daemon in &mut daemons {
+        let exited = daemon.0.as_mut().unwrap().try_wait().unwrap();
+        assert!(exited.is_none(), "the drop ended a daemon: {exited:?}");
+    }
+    // The drop gives a Claude 10 s.
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }
 
 #[test]
