@@ -69,7 +69,8 @@ refuses.
   on slots (a task whose name an unreleased member holds counts as
   neither), and unready counts `backlog`'s lines. A failing command shows
   `claimable unknown (<error>)` (or `unready unknown`) and `status` still
-  succeeds. `--json` gives each herd `claimable` and `unready`, integers or
+  succeeds; a herd whose `repo` is a member's clone shows that for both, and
+  neither command runs (D445). `--json` gives each herd `claimable` and `unready`, integers or
   null without a `backlog`, with `claimable_error` or `unready_error` beside
   a failed one (D60, D61). A member of an `attended = true` template, one
   the human sits in, reads `(attended)` and `--json` gives it `attended`:

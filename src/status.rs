@@ -215,7 +215,8 @@ pub struct Queues<'a> {
 }
 
 /// Counts the tasks of each herd whose queue has a `backlog`, adding a herd
-/// the view left out. Herd files that can't be read or listed are left to
+/// the view left out. One whose repo is a member's clone runs neither command
+/// there and shows that as why (D445). Herd files that can't be read or listed are left to
 /// `herds` and the pause warning.
 fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: Option<&str>) {
     let Ok(names) = queues.paths.definitions.names() else {
@@ -228,15 +229,27 @@ fn add_tasks(herds: &mut Vec<Herd>, queues: &Queues, ledger: &dyn Ledger, only: 
         let Some(backlog) = &queue.backlog else {
             continue;
         };
-        let claimable = run_source(&queue, queues.timeout).and_then(|(tasks, _)| {
-            claimable(ledger, queues.paths, &queue, &name, &[], &tasks).map(|c| c.count)
-        });
-        let unready = run_in_repo(backlog, &queue.repo, queues.timeout)
-            .map(|(tasks, _)| tasks.lines().filter(|l| !l.trim().is_empty()).count());
-        let tasks = QueueTasks(Some(Tasks {
-            claimable: claimable.map_err(|e| reason("source", &queue.source, &e)),
-            unready: unready.map_err(|e| reason("backlog", backlog, &e)),
-        }));
+        let tasks = match crate::spawn::refuse_clone_as_herd_repo(ledger, &queue.repo) {
+            Ok(()) => {
+                let claimable = run_source(&queue, queues.timeout).and_then(|(tasks, _)| {
+                    claimable(ledger, queues.paths, &queue, &name, &[], &tasks).map(|c| c.count)
+                });
+                let unready = run_in_repo(backlog, &queue.repo, queues.timeout)
+                    .map(|(tasks, _)| tasks.lines().filter(|l| !l.trim().is_empty()).count());
+                Tasks {
+                    claimable: claimable.map_err(|e| reason("source", &queue.source, &e)),
+                    unready: unready.map_err(|e| reason("backlog", backlog, &e)),
+                }
+            }
+            Err(e) => {
+                let why = printable(&format!("repo: {e:#}"));
+                Tasks {
+                    claimable: Err(why.clone()),
+                    unready: Err(why),
+                }
+            }
+        };
+        let tasks = QueueTasks(Some(tasks));
         match herds.binary_search_by(|h| h.name.as_str().cmp(&name)) {
             Ok(i) => herds[i].tasks = tasks,
             Err(i) => herds.insert(
@@ -3776,6 +3789,60 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_herd_whose_repo_is_a_member_clone_shows_why_its_tasks_cant_be_counted_beside_the_others() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let herds = root.path().join("config/herds");
+        std::fs::create_dir_all(&herds).unwrap();
+        for (herd, repo) in [("cloned", &clone), ("plain", &repo)] {
+            let file = format!(
+                "repo = {:?}\n[template.t]\nparams = [\"n\"]\nname = \"zz-{{n}}\"\nprompt = \"go\"\n\
+                 [queue]\ntemplate = \"t\"\nsource = \"touch ran-source; echo 2\"\n\
+                 backlog = \"touch ran-backlog; echo 7\"\nmax = 2\n",
+                repo.display().to_string()
+            );
+            std::fs::write(herds.join(format!("{herd}.toml")), file).unwrap();
+        }
+        let paths = Paths::under(&root.path().join("config"));
+        let queues = Queues {
+            paths: &paths,
+            timeout: Duration::from_secs(20),
+        };
+        let mut shown = vec![];
+
+        add_tasks(&mut shown, &queues, &MemLedger::default(), None);
+
+        let tasks = |i: usize| {
+            let herd: &Herd = &shown[i];
+            (herd.name.as_str(), herd.tasks.0.clone().unwrap())
+        };
+        let why = format!(
+            "repo: {} is a member's clone, not a main checkout",
+            clone.display()
+        );
+        let refused = Tasks {
+            claimable: Err(why.clone()),
+            unready: Err(why),
+        };
+        let counted = Tasks {
+            claimable: Ok(1),
+            unready: Ok(1),
+        };
+        assert_eq!(
+            [tasks(0), tasks(1)],
+            [("cloned", refused), ("plain", counted)]
+        );
+        for ran in ["ran-source", "ran-backlog"] {
+            assert!(!clone.join(ran).exists(), "{ran} in the clone");
+            assert!(
+                repo.join(ran).exists(),
+                "{ran} not in the other herd's repo"
+            );
+        }
     }
 
     fn two_members_waiting_on_their_lead(dir: &Path) -> FakeHerdr {

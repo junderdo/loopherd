@@ -972,23 +972,25 @@ fn tag_actor(
 
 /// Whether a later round of this watch may ask about a failed unlock not yet
 /// asked about, in its lead's herd or, for the shepherd, any it reads with no
-/// open lead. No watch would, once `drained` ends this one.
+/// open lead. No watch would, once `drained` ends this one. A herd whose repo
+/// is a member's clone has none to come, as its rounds end before asking (D445).
 fn question_to_come(ledger: &dyn Ledger, req: &Request, reader: &Reader) -> Result<bool> {
     let Some(paths) = req.herd_files else {
         return Ok(false);
     };
+    let entries = ledger.entries()?;
     let to_come = |herd: &str| {
         // As a round does, takes an unreadable lock ledger for one with nothing to ask.
         crate::lfs_lock::has_stranded(&paths.state, herd).unwrap_or(false)
             && herd::repo(paths, herd).map_or(true, |repo| {
-                crate::lfs_lock::may_ask(req.lfs, &paths.state, &repo, herd)
+                clone_refusal(&entries, ledger.host(), &repo).is_none()
+                    && crate::lfs_lock::may_ask(req.lfs, &paths.state, &repo, herd)
             })
     };
     let scope = match reader {
         Reader::Lead { herd, .. } => return Ok(to_come(herd)),
         Reader::Shepherd(scope) => scope,
     };
-    let entries = ledger.entries()?;
     // An unreadable folder of herd files is warned of by the round.
     let herds = paths.definitions.names().unwrap_or_default();
     Ok((herds.iter())
@@ -1308,8 +1310,9 @@ impl HerdRound<'_> {
     /// a `recovered` one; one that runs out of the round's [`CHECK_EVERY`] is
     /// no event, except a source run past it for a question that is
     /// [due](HerdRound::question_due), or [due once
-    /// drained](HerdRound::drained_question_due). A paused herd has no claimable events
-    /// (D23). An attended member's `merged` already fired, or in the other
+    /// drained](HerdRound::drained_question_due). A herd whose repo is a
+    /// member's clone has only its `failing` event, and nothing runs there
+    /// (D445). A paused herd has no claimable events (D23). An attended member's `merged` already fired, or in the other
     /// watch's fired file as `other_said` reads it, is no event.
     fn run(
         &self,
@@ -1329,6 +1332,11 @@ impl HerdRound<'_> {
         let Ok((checks, queue)) = loaded else {
             return Ok(vec![]);
         };
+        // First, as all below runs in the repo or is for a feed that refuses it too.
+        let refusal = clone_refusal(&ledger.entries()?, ledger.host(), &checks.repo);
+        if let Some(why) = refusal {
+            return Ok(vec![repo_failing(herd, &why)]);
+        }
         let waiting = self.poll_locks(ledger, fired, warned, warn);
         let mut listed = queue.is_none().then(Listed::default);
         let budget = self.budget;
@@ -1342,7 +1350,7 @@ impl HerdRound<'_> {
         let after_merge = queue.as_ref().is_some_and(|q| !q.after_merge.is_empty());
         let mut events = vec![];
         let mut failing = vec![];
-        let mut passing = vec![];
+        let mut passing = vec![(REPO.to_string(), REPO.to_string())];
         let mut retiring = vec![];
         let mut low = None;
         let mut out = None;
@@ -2034,7 +2042,14 @@ impl Unled<'_> {
                 }
             };
             self.failing.remove(&herd);
-            let (streaks, merges) = self.attended_merges(&entries, &herd, &checks, &budget);
+            if let Some(why) = clone_refusal(&entries, ledger.host(), &checks.repo) {
+                attended.push((herd.clone(), vec![repo_failing(&herd, &why)], vec![]));
+                continue;
+            }
+            let (mut streaks, merges) = self.attended_merges(&entries, &herd, &checks, &budget);
+            if self.fired.keys.contains(&repo_failing(&herd, "").key) {
+                streaks.insert(0, repo_recovered(&herd));
+            }
             attended.push((herd, streaks, merges));
         }
         self.rounds.retain(|herd, _| unled.contains(herd));
@@ -2298,6 +2313,37 @@ impl Event {
             covers: None,
             waiting: None,
         }
+    }
+}
+
+/// What a herd's `failing` and `recovered` lines call its `repo`.
+const REPO: &str = "repo";
+
+/// Why none of a herd's commands may run in its `repo`: it is a member's clone (D445).
+fn clone_refusal(
+    entries: &BTreeMap<String, AgentRecord>,
+    here: Option<&str>,
+    repo: &Path,
+) -> Option<String> {
+    let refused = crate::spawn::refuse_clone_among(entries, here, repo).err();
+    refused.map(|e| format!("{e:#}"))
+}
+
+fn repo_failing(herd: &str, why: &str) -> Event {
+    Event {
+        key: format!("{herd} {} {REPO}", line::FAILING),
+        ..Event::new(format!(
+            "{herd} {}  {REPO} {}",
+            line::FAILING,
+            printable(why)
+        ))
+    }
+}
+
+fn repo_recovered(herd: &str) -> Event {
+    Event {
+        key: format!("{herd} {} {REPO}", line::RECOVERED),
+        ..Event::new(format!("{herd} {}  {REPO}", line::RECOVERED))
     }
 }
 
@@ -10209,6 +10255,32 @@ mod tests {
         assert_eq!(world.shepherd().unwrap(), ["all drained"]);
     }
 
+    #[test]
+    fn a_failed_unlock_of_a_herd_in_a_member_clone_holds_off_no_drained() {
+        for lead in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut world = Checked::drained();
+            let _broker = world.with_a_drained_herd();
+            if !lead {
+                world.retire("lead-cards");
+            }
+            let server = FakeLfs::new("o");
+            world.stranded(&server);
+            let clone = world.in_a_member_clone(root.path());
+            let me = server.as_user("me");
+
+            let refused = world.once_on(&me, lead).unwrap();
+            assert_eq!(refused, [clone_refused(&clone)], "lead {lead}");
+            let drained = if lead { "cards drained" } else { "all drained" };
+            assert_eq!(world.once_on(&me, lead).unwrap(), [drained]);
+            assert_eq!(world.lock_questions(), 0);
+
+            world.back_in_its_repo(&clone);
+            world.once_on(&me, lead);
+            assert_eq!(world.lock_questions(), 1, "never asked once allowed");
+        }
+    }
+
     impl Checked {
         /// A paused herd whose only member left is its idle lead.
         fn drained() -> Checked {
@@ -10957,6 +11029,122 @@ mod tests {
             world.loop_found().failed,
             ["backlog \"exit 3\": failed (exit status: 3)"]
         );
+    }
+
+    impl Checked {
+        /// Makes the herd's repo a member's clone under `root`, each of its
+        /// commands leaving a file there, and gives the clone.
+        fn in_a_member_clone(&self, root: &Path) -> PathBuf {
+            let repo = crate::worktree::testing::repo_with_origin(root);
+            let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+            self.edit_herd(|h| {
+                h.replace(&toml_path(self.repo.path()), &toml_path(&clone))
+                    .replace("\"test -f done-{n}\"", "\"touch ran-done; false\"")
+                    .replace("\"test -f merged-{n}\"", "\"touch ran-merged; false\"")
+                    .replace("\"cat tasks\"", "\"touch ran-source\"")
+                    .replace("\"cat unready\"", "\"touch ran-backlog\"")
+            });
+            clone
+        }
+
+        /// Points the herd's repo back at its own checkout, whose checks don't pass.
+        fn back_in_its_repo(&self, clone: &Path) {
+            self.edit_herd(|h| h.replace(&toml_path(clone), &toml_path(self.repo.path())));
+        }
+    }
+
+    fn toml_path(path: &Path) -> String {
+        format!("{:?}", path.display().to_string())
+    }
+
+    fn clone_refused(clone: &Path) -> String {
+        format!(
+            "cards failing  repo {} is a member's clone, not a main checkout",
+            clone.display()
+        )
+    }
+
+    fn assert_ran_nothing_in(clone: &Path) {
+        for ran in ["ran-source", "ran-backlog", "ran-done", "ran-merged"] {
+            assert!(!clone.join(ran).exists(), "{ran} in the clone");
+        }
+    }
+
+    #[test]
+    fn a_herd_whose_repo_is_a_member_clone_says_so_once_and_runs_nothing_there_until_it_moves() {
+        for led in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut world = Checked::with_backlog("");
+            if !led {
+                world.retire("lead-cards");
+            }
+            let clone = world.in_a_member_clone(root.path());
+            let once = |world: &Checked| match led {
+                true => world.once("w9:p0"),
+                false => world.shepherd(),
+            };
+
+            assert_eq!(once(&world).unwrap(), [clone_refused(&clone)], "led {led}");
+            assert_eq!(once(&world), None, "woke twice in one streak, led {led}");
+            assert_ran_nothing_in(&clone);
+
+            world.back_in_its_repo(&clone);
+            assert_eq!(once(&world).unwrap(), ["cards recovered  repo"]);
+            assert!(world.repo.path().join("ran-source").exists());
+        }
+    }
+
+    #[test]
+    fn a_herds_repo_is_refused_by_the_ledger_once_its_member_removed_the_clones_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let mut world = Checked::with_backlog("");
+        let clone = world.in_a_member_clone(root.path());
+        crate::worktree::testing::git_in(&clone, &["config", "--unset", "loopherd.checkout"]);
+        let other = AgentRecord {
+            repo: root.path().join("proj/proj"),
+            worktree: Some(clone.clone()),
+            retired: true,
+            ..member("x-1", "w9:p8", Some("others"))
+        };
+        world.ledger.0.insert("x-1".into(), other);
+
+        assert_eq!(world.once("w9:p0").unwrap(), [clone_refused(&clone)]);
+        assert_ran_nothing_in(&clone);
+    }
+
+    #[test]
+    fn the_shepherd_runs_no_attended_merged_check_of_a_led_herd_in_a_member_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let world = Checked::with_backlog("").attended(true);
+        let clone = world.in_a_member_clone(root.path());
+
+        let said = world.shepherd_rounds(&[false, false]);
+        assert_eq!(said.unwrap(), [clone_refused(&clone)]);
+        assert_eq!(world.shepherd_rounds(&[false, false]), None, "said twice");
+        assert_ran_nothing_in(&clone);
+
+        world.back_in_its_repo(&clone);
+        let said = world.shepherd_rounds(&[false, false]);
+        assert_eq!(said.unwrap(), ["cards recovered  repo"]);
+    }
+
+    #[test]
+    fn a_loop_check_of_a_herd_in_a_member_clone_runs_nothing_and_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let mut world = Checked::with_backlog("");
+        world.retire("lead-cards");
+        let clone = world.in_a_member_clone(root.path());
+        for worker_open in [true, false] {
+            if !worker_open {
+                world.retire("lh-1");
+            }
+            let found = world.loop_found();
+            let why = clone_refused(&clone).replace("cards failing  ", "");
+            assert_eq!(found.failed, [why]);
+            assert_eq!(found.out_of_work, None);
+            assert!(found.merged.is_empty());
+            assert_ran_nothing_in(&clone);
+        }
     }
 
     #[test]

@@ -469,7 +469,17 @@ pub fn refuse_member_clone(ledger: &dyn Ledger, req: &SpawnRequest) -> Result<()
 /// clone marker, before anything runs in it. A `repo` that is no git checkout
 /// has no marker to read.
 pub fn refuse_clone_as_herd_repo(ledger: &dyn Ledger, repo: &Path) -> Result<()> {
-    refuse_recorded_clone(ledger, repo)?;
+    refuse_clone_among(&ledger.entries().context("ledger")?, ledger.host(), repo)
+}
+
+/// [`refuse_clone_as_herd_repo`] by a ledger's `entries` already read on the
+/// host `here`.
+pub fn refuse_clone_among(
+    entries: &BTreeMap<String, AgentRecord>,
+    here: Option<&str>,
+    repo: &Path,
+) -> Result<()> {
+    refuse_recorded_among(entries, here, repo)?;
     match has_dot_git(repo) {
         true => refuse_marked_clone(repo),
         false => Ok(()),
@@ -477,8 +487,14 @@ pub fn refuse_clone_as_herd_repo(ledger: &dyn Ledger, repo: &Path) -> Result<()>
 }
 
 fn refuse_recorded_clone(ledger: &dyn Ledger, repo: &Path) -> Result<()> {
-    let entries = ledger.entries().context("ledger")?;
-    let here = ledger.host();
+    refuse_recorded_among(&ledger.entries().context("ledger")?, ledger.host(), repo)
+}
+
+fn refuse_recorded_among(
+    entries: &BTreeMap<String, AgentRecord>,
+    here: Option<&str>,
+    repo: &Path,
+) -> Result<()> {
     let runs = entries
         .values()
         .flat_map(|record| std::iter::once(record).chain(&record.earlier))
