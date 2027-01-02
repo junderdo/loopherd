@@ -109,8 +109,10 @@ done = "gh issue view {number} --repo my-org/my-app --json state --jq .state | g
 # `git merge-base --is-ancestor` check misses squash merges; this form catches them.
 # It prints each merged PR's number on a line of its own, so `after_merge` runs
 # again for a later one. With --head it finds PRs from this branch only. Where
-# members stack PRs from several branches, find them by the prefix they share:
-# `--search head:{type}/{number}-` in place of `--head {branch}`.
+# members stack PRs from several branches, find them by the prefix they share
+# instead. The first list shows a merge at once but holds only the newest PRs; the
+# search finds older ones, but alone it can list a merge too late for `after_merge`:
+# merged = "(gh pr list --repo my-org/my-app --state merged --limit 100 --json number,headRefName --jq '.[] | select(.headRefName | startswith(\"'{type}/{number}-'\")) | .number'; gh pr list --repo my-org/my-app --search head:{type}/{number}- --state merged --json number --jq '.[].number') | grep ."
 merged = "gh pr list --repo my-org/my-app --head {branch} --state merged --json number --jq '.[].number' | grep ."
 # The member's first message. Besides params it takes {name}, {branch},
 # {worktree}, {pane}, {requested_by}, who asked for it (D325), and {shepherd},

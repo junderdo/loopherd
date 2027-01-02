@@ -60,7 +60,9 @@ name = "research-{card}"
 branch = "{type}/LH-{card}-{slug}"
 args = ["--model", "sonnet"]
 done = "scripts/trello show LH-{card} | grep -qx 'list: Done'"
-merged = "GH_TOKEN=$(gh auth token --user <gh-user>) gh pr list --search head:{type}/LH-{card}- --state merged --json number --jq '.[].number' | grep ."
+# Asks twice (D471): the newest 100 merged PRs list a merge at once, and the
+# search, which can list one late, finds those merged longer ago.
+merged = "export GH_TOKEN=$(gh auth token --user <gh-user>); (gh pr list --state merged --limit 100 --json number,headRefName --jq '.[] | select(.headRefName | startswith(\"'{type}/LH-{card}-'\")) | .number'; gh pr list --search head:{type}/LH-{card}- --state merged --json number --jq '.[].number') | grep ."
 prompt = """
 You're {name}, working on branch {branch} in {worktree}.
 
@@ -94,7 +96,7 @@ params = ["card", "type", "slug"]
 name = "grill-batch-{card}"
 branch = "{type}/LH-{card}-{slug}"
 done = "s=$(scripts/trello show LH-{card} | head -4); echo \"$s\" | grep -qx 'list: Done' || (echo \"$s\" | grep -qx 'list: Backlog' && echo \"$s\" | grep -q '^labels: .*need-human')"
-merged = "GH_TOKEN=$(gh auth token --user <gh-user>) gh pr list --search head:{type}/LH-{card}- --state merged --json number --jq '.[].number' | grep ."
+merged = "export GH_TOKEN=$(gh auth token --user <gh-user>); (gh pr list --state merged --limit 100 --json number,headRefName --jq '.[] | select(.headRefName | startswith(\"'{type}/LH-{card}-'\")) | .number'; gh pr list --search head:{type}/LH-{card}- --state merged --json number --jq '.[].number') | grep ."
 prompt_file = "docs/agents/grill-batch-prompt.md"
 # Each round is a released life; `stats` shows them as one run (D273).
 fold = true

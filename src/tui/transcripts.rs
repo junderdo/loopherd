@@ -9,17 +9,22 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
 use super::POLL;
 use crate::context::{Turn, turn_of};
-use crate::continuation::{FileId, MAX_HOPS, Next, file_id, live_for, next_of, transcript_of};
+use crate::continuation::{
+    FileId, MAX_HOPS, Next, TAIL_LEN, file_id, live_for, next_of, transcript_of,
+};
 use crate::ledger::AgentRecord;
 
 /// How much a first read takes at a time, going back from the end.
 const BLOCK: u64 = 64 * 1024;
+
+/// The longest a transcript that isn't found goes without being searched for.
+const MAX_WAIT: Duration = Duration::from_secs(16);
 
 /// Which of some sessions run in the background (D398), from one listing run
 /// in a repo. It can take seconds.
@@ -55,8 +60,18 @@ struct Chain {
     refused: Option<String>,
     /// A continuation found, but not followed until a listing answers.
     unsettled: Option<Transcript>,
+    missing: Option<Missing>,
     /// The last turn as last told.
     turn: Option<Turn>,
+}
+
+/// A session whose transcript the last search didn't find, and when to search
+/// again. A search looks in every project folder, and there is one per member
+/// worktree, so each that finds nothing doubles the wait, up to [`MAX_WAIT`].
+struct Missing {
+    session: String,
+    search_at: Instant,
+    wait: Duration,
 }
 
 /// Asks which sessions run in the background on a thread of its own, one
@@ -130,6 +145,9 @@ struct Transcript {
 /// A transcript's content when it was `stamp`.
 struct Seen {
     stamp: Stamp,
+    /// Its last [`TAIL_LEN`] bytes, to tell an append from a rewrite. One that
+    /// keeps them in place goes unseen (D217).
+    tail: Vec<u8>,
     /// What follows its last newline: a record still being written.
     partial: Vec<u8>,
     found: Found,
@@ -241,7 +259,7 @@ impl Transcripts {
                     ..Chain::default()
                 });
             let claude_dir = record.claude_config_dir.as_deref().unwrap_or(claude_dir);
-            chain.turn = self.last_turn(&mut chain, entries, record, claude_dir);
+            chain.turn = self.last_turn(&mut chain, entries, record, claude_dir, now);
             turns.extend(chain.turn.clone().map(|turn| (name.to_string(), turn)));
             self.members.insert(name.to_string(), chain);
         }
@@ -258,9 +276,11 @@ impl Transcripts {
         entries: &BTreeMap<String, AgentRecord>,
         record: &AgentRecord,
         claude_dir: &Path,
+        now: Instant,
     ) -> Option<Turn> {
         if chain.links.is_empty() {
-            chain.links.push(self.find(claude_dir, &chain.recorded)?);
+            let found = self.find(claude_dir, &chain.recorded, &mut chain.missing, now)?;
+            chain.links.push(found);
         }
         let mut at = 0;
         loop {
@@ -284,7 +304,8 @@ impl Transcripts {
                     break;
                 }
                 let unsettled = chain.unsettled.take().filter(|t| t.session == next);
-                let Some(found) = unsettled.or_else(|| self.find(claude_dir, &next)) else {
+                let find = || self.find(claude_dir, &next, &mut chain.missing, now);
+                let Some(found) = unsettled.or_else(find) else {
                     break;
                 };
                 let from = &chain.links[at].session;
@@ -311,11 +332,30 @@ impl Transcripts {
         chain.links.last()?.turn()
     }
 
-    fn find(&mut self, claude_dir: &Path, session: &str) -> Option<Transcript> {
+    /// Searches for `session`'s transcript, unless `missing` says it is too
+    /// soon to search again.
+    fn find(
+        &mut self,
+        claude_dir: &Path,
+        session: &str,
+        missing: &mut Option<Missing>,
+        now: Instant,
+    ) -> Option<Transcript> {
+        let earlier = missing.as_ref().filter(|m| m.session == session);
+        if earlier.is_some_and(|m| now < m.search_at) {
+            return None;
+        }
+        let wait = earlier.map_or(POLL, |m| (m.wait * 2).min(MAX_WAIT));
         self.reads.lookups += 1;
+        let path = transcript_of(claude_dir, session);
+        *missing = path.is_none().then(|| Missing {
+            session: session.to_string(),
+            search_at: now + wait,
+            wait,
+        });
         Some(Transcript {
             session: session.to_string(),
-            path: transcript_of(claude_dir, session)?,
+            path: path?,
             seen: None,
         })
     }
@@ -332,7 +372,7 @@ impl Transcript {
     }
 
     /// Reads what the file gained since the last read, or finds its last turn
-    /// afresh when it did anything but grow; nothing when it is unchanged.
+    /// afresh when it was rewritten; nothing when it is unchanged.
     fn refresh(&mut self, reads: &mut Reads) -> io::Result<()> {
         let meta = fs::metadata(&self.path)?;
         if !meta.is_file() {
@@ -345,19 +385,34 @@ impl Transcript {
         }
         let mut file = File::open(&self.path)?;
         let stamp = Stamp::of(&file.metadata()?);
-        let seen = self.seen.take();
-        self.seen = Some(match seen.filter(|s| stamp.grew_from(&s.stamp)) {
-            Some(seen) => seen.appended(&mut file, stamp, reads)?,
-            None => Seen::from_end(&mut file, stamp, reads)?,
+        let grown = self.seen.take().filter(|s| stamp.grew_from(&s.stamp));
+        self.seen = Some(match grown {
+            Some(seen) if seen.tail_is_in(&mut file, reads)? => {
+                seen.appended(&mut file, stamp, reads)?
+            }
+            _ => Seen::from_end(&mut file, stamp, reads)?,
         });
         Ok(())
     }
 }
 
 impl Seen {
+    /// Whether the last bytes read are still in place, so the file was
+    /// appended to, not rewritten.
+    fn tail_is_in(&self, file: &mut File, reads: &mut Reads) -> io::Result<bool> {
+        let end = self.stamp.len;
+        let mut tail = vec![];
+        read_at(file, end - self.tail.len() as u64..end, &mut tail, reads)?;
+        Ok(tail == self.tail)
+    }
+
     fn appended(self, file: &mut File, stamp: Stamp, reads: &mut Reads) -> io::Result<Seen> {
         let mut lines = self.partial;
+        let known = lines.len();
         read_at(file, self.stamp.len..stamp.len, &mut lines, reads)?;
+        let mut tail = self.tail;
+        tail.extend_from_slice(last_bytes(&lines[known..]));
+        let tail = last_bytes(&tail).to_vec();
         let mut found = Found::default();
         for line in lines.rsplit(|b| *b == b'\n') {
             found.look_at(line);
@@ -368,6 +423,7 @@ impl Seen {
         let complete = (lines.iter().rposition(|b| *b == b'\n')).map_or(0, |end| end + 1);
         Ok(Seen {
             stamp,
+            tail,
             partial: lines.split_off(complete),
             found: Found {
                 turn: found.turn.or(self.found.turn),
@@ -381,6 +437,7 @@ impl Seen {
     fn from_end(file: &mut File, stamp: Stamp, reads: &mut Reads) -> io::Result<Seen> {
         let mut found = Found::default();
         let mut partial = None;
+        let mut tail = None;
         // The blocks of the line being put together, its end first.
         let mut pieces: Vec<Vec<u8>> = vec![];
         let mut whole = |pieces: &mut Vec<Vec<u8>>| {
@@ -395,6 +452,7 @@ impl Seen {
             let start = end.saturating_sub(BLOCK);
             let mut block = vec![];
             read_at(file, start..end, &mut block, reads)?;
+            tail.get_or_insert_with(|| last_bytes(&block).to_vec());
             while let Some(newline) = block.iter().rposition(|b| *b == b'\n') {
                 pieces.push(block.split_off(newline + 1));
                 block.pop();
@@ -411,10 +469,15 @@ impl Seen {
         }
         Ok(Seen {
             stamp,
+            tail: tail.unwrap_or_default(),
             partial: partial.unwrap_or_default(),
             found,
         })
     }
+}
+
+fn last_bytes(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.len().saturating_sub(TAIL_LEN)..]
 }
 
 fn read_at(
@@ -561,6 +624,11 @@ mod tests {
         Reads { bytes, lookups: 0 }
     }
 
+    /// A read of `appended` bytes, and of the tail before them.
+    fn gained(appended: u64) -> Reads {
+        bytes(appended + TAIL_LEN as u64)
+    }
+
     /// A record that is no turn and no continuation, `len` bytes with its newline.
     fn filler(len: usize) -> String {
         let empty = r#"{"type":"attachment","text":""}"#.len() + 1;
@@ -590,9 +658,9 @@ mod tests {
         }
         w.read("a");
         let appended = w.turn("s", 80_000);
-        assert_eq!(w.read("a"), (Some(80_000), bytes(appended)));
+        assert_eq!(w.read("a"), (Some(80_000), gained(appended)));
         let appended = w.append("s", &filler(10_000));
-        assert_eq!(w.read("a"), (Some(80_000), bytes(appended)));
+        assert_eq!(w.read("a"), (Some(80_000), gained(appended)));
     }
 
     #[test]
@@ -605,7 +673,7 @@ mod tests {
         assert_eq!(w.tokens("a"), Some(70_000));
         assert_eq!(w.read("a"), (Some(70_000), NOTHING));
         w.append("s", rest);
-        assert_eq!(w.read("a"), (Some(80_000), bytes(100)));
+        assert_eq!(w.read("a"), (Some(80_000), gained(100)));
     }
 
     #[test]
@@ -649,10 +717,10 @@ mod tests {
     fn a_transcript_without_a_turn_yet_gives_none_until_it_has_one() {
         let mut w = World::new(&[("a", "s")]);
         assert_eq!(w.tokens("a"), None);
-        w.append("s", &filler(100));
+        let whole = w.append("s", &filler(100));
         assert_eq!(w.tokens("a"), None);
         let appended = w.turn("s", 70_000);
-        assert_eq!(w.read("a"), (Some(70_000), bytes(appended)));
+        assert_eq!(w.read("a"), (Some(70_000), bytes(whole + appended)));
     }
 
     #[test]
@@ -663,6 +731,80 @@ mod tests {
         assert_eq!(w.tokens("a"), Some(80_000));
         fs::write(w.path("s"), turn_records("s", AT, 30_000)).unwrap();
         assert_eq!(w.tokens("a"), Some(30_000));
+    }
+
+    #[test]
+    fn a_transcript_rewritten_in_place_to_a_longer_file_is_read_afresh() {
+        let mut w = World::new(&[("a", "s")]);
+        w.turn("s", 800_000);
+        assert_eq!(w.tokens("a"), Some(800_000));
+        // Its last turn ends before what was already read does.
+        let old = fs::metadata(w.path("s")).unwrap().len() as usize;
+        let rewritten = turn_records("s", AT, 30_000) + &filler(old);
+        fs::write(w.path("s"), rewritten).unwrap();
+        assert_eq!(w.tokens("a"), Some(30_000));
+        let appended = w.turn("s", 40_000);
+        assert_eq!(w.read("a"), (Some(40_000), gained(appended)));
+    }
+
+    /// How many of `polls` reads, a [`POLL`] apart, searched for a transcript.
+    fn searches(w: &mut World, polls: u32, tokens: Option<u64>) -> u64 {
+        let reads = (0..polls).map(|_| w.read("a"));
+        let searched = reads.map(|(found, reads)| {
+            assert_eq!(found, tokens);
+            reads.lookups
+        });
+        searched.sum()
+    }
+
+    /// Reads a [`POLL`] apart until `a`'s last turn has `tokens`, for at most
+    /// [`MAX_WAIT`].
+    fn found_soon(w: &mut World, tokens: u64) {
+        let polls = MAX_WAIT.as_secs() / POLL.as_secs();
+        assert!((0..polls).any(|_| w.tokens("a") == Some(tokens)));
+    }
+
+    #[test]
+    fn a_missing_transcript_is_searched_for_ever_less_often_and_found_soon_after_it_appears() {
+        let mut w = World::new(&[("a", "s")]);
+        // At 0, 2, 6, 14, 30 and 46 seconds.
+        assert_eq!(searches(&mut w, 30, None), 6);
+        w.turn("s", 70_000);
+        found_soon(&mut w, 70_000);
+        assert_eq!(w.read("a"), (Some(70_000), NOTHING));
+    }
+
+    #[test]
+    fn a_missing_continuation_is_searched_for_ever_less_often_and_found_soon_after_it_appears() {
+        for polls_until_answered in [0, 10] {
+            let mut w = World::new(&[("a", "s")]);
+            let asking = w.listings_answered_here();
+            w.turn("s", 70_000);
+            w.append("s", &continued_in("t"));
+            // One search more, for `s`.
+            assert_eq!(searches(&mut w, 30, Some(70_000)), 7);
+            w.turn("t", 20_000);
+            let polls = MAX_WAIT.as_secs() / POLL.as_secs();
+            assert!((0..polls).any(|_| searches(&mut w, 1, Some(70_000)) == 1));
+
+            // Found, it isn't searched for again while its listing runs.
+            let (asked, answer) = asking.recv().unwrap();
+            assert_eq!(asked, sessions(&["t"]));
+            assert_eq!(searches(&mut w, polls_until_answered, Some(70_000)), 0);
+            answer.send(sessions(&[])).unwrap();
+            w.listed();
+            assert_eq!(w.read("a").0, Some(20_000));
+            assert_eq!(w.read("a"), (Some(20_000), NOTHING));
+        }
+    }
+
+    #[test]
+    fn a_new_session_is_looked_for_at_once_while_the_last_ones_transcript_is_missing() {
+        let mut w = World::new(&[("a", "s")]);
+        searches(&mut w, 30, None);
+        w.turn("t", 20_000);
+        w.entries.get_mut("a").unwrap().session_id = Some("t".into());
+        assert_eq!(w.tokens("a"), Some(20_000));
     }
 
     #[test]
@@ -710,7 +852,7 @@ mod tests {
         assert_eq!(w.tokens("a"), Some(20_000));
         assert_eq!(w.read("a"), (Some(20_000), NOTHING));
         let appended = w.turn("t", 30_000);
-        assert_eq!(w.read("a"), (Some(30_000), bytes(appended)));
+        assert_eq!(w.read("a"), (Some(30_000), gained(appended)));
 
         // Resumed, it goes on in its own transcript.
         w.turn("s", 75_000);

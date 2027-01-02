@@ -16,5 +16,5 @@ attended = true
 name = "grill-{card}"
 branch = "{type}/LH-{card}-{slug}"
 done = "scripts/trello show LH-{card} | grep -qx 'list: Done'"
-merged = "GH_TOKEN=$(gh auth token --user <gh-user>) gh pr list --search head:{type}/LH-{card}- --state merged --json number --jq '.[].number' | grep ."
+merged = "export GH_TOKEN=$(gh auth token --user <gh-user>); (gh pr list --state merged --limit 100 --json number,headRefName --jq '.[] | select(.headRefName | startswith(\"'{type}/LH-{card}-'\")) | .number'; gh pr list --search head:{type}/LH-{card}- --state merged --json number --jq '.[].number') | grep ."
 prompt_file = "docs/agents/grill-prompt.md"
