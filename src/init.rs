@@ -37,9 +37,9 @@ const OTHER_ISSUE: &str = include_str!("init/other-issue.toml");
 const PLACEHOLDER_SOURCE: &str = include_str!("init/placeholder-source.toml");
 const MERGED_GITHUB: &str = include_str!("init/merged-github.toml");
 /// How [`MERGED_GITHUB`]'s command ends, printing each merged PR's number (D471).
-const NAMED_MERGES: &str = "--jq '.[].number' | grep .";
+pub(crate) const NAMED_MERGES: &str = "--jq '.[].number' | grep .";
 /// How it ended before, printing none.
-const UNNAMED_MERGES: &str = "--jq 'length > 0' | grep -qx true";
+pub(crate) const UNNAMED_MERGES: &str = "--jq 'length > 0' | grep -qx true";
 const LEAD: &str = include_str!("init/lead.md");
 const GROOM: &str = include_str!("init/groom.toml");
 const GITHUB_WAYFINDING: &str = include_str!("init/github-wayfinding.toml");

@@ -1164,7 +1164,7 @@ fn led(merged: &str) -> String {
     )
 }
 
-const MERGED_BY_HAND: &str = "merged = \"gh pr list --head {branch} --state merged --json number --jq length | grep -qx 1\"\n";
+const MERGED_BY_HAND: &str = "merged = \"gh pr list --head {branch} --state merged --json number --jq '.[].number' | grep .\"\n";
 
 #[test]
 fn after_installing_it_runs_the_installed_binary_s_herd_upgrade() {

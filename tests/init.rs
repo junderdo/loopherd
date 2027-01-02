@@ -14212,10 +14212,7 @@ fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now(
             .map(|f| fs::read_to_string(fixture.herds().join(f)).unwrap())
             .collect()
     };
-    let today: Vec<String> = read()
-        .iter()
-        .map(|f| without_named_merges(&without_https_only(f)))
-        .collect();
+    let today: Vec<String> = read().iter().map(|f| without_https_only(f)).collect();
     fixture.write_herd_fixture("github-before-gh-account.txt");
     let checks_before = fs::read_to_string(&herd_file).unwrap();
 
@@ -14248,6 +14245,57 @@ fn herd_upgrade_rewrites_a_pre_gh_account_herds_prompts_to_what_init_writes_now(
         ),
         "herd widgets is up to date\r\n"
     );
+}
+
+#[test]
+fn herd_upgrade_has_merged_checks_print_pr_numbers_as_init_writes_them_now() {
+    for old in [
+        "--jq 'length > 0' | grep -qx true\"",
+        "--jq length | grep -qx 1\"",
+    ] {
+        let fixture = Fixture::new(&["acme"]);
+        assert_ok(&fixture.init(&WITH_EVERY_TEMPLATE));
+        let herd_file = fixture.herds().join("widgets.toml");
+        let today = fs::read_to_string(&herd_file).unwrap();
+        let before = today.replace("--jq '.[].number' | grep .\"", old);
+        assert_ne!(before, today);
+        fs::write(&herd_file, before).unwrap();
+
+        let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], "\n") else {
+            return;
+        };
+
+        assert_ok(&out);
+        assert_eq!(fs::read_to_string(&herd_file).unwrap(), today, "{old}");
+        let diff = fixture.init(&["--diff"]);
+        assert_ok(&diff);
+        assert_eq!(text(&diff.stdout), "", "{old}");
+    }
+}
+
+/// A yes to each: the batch grill is rendered after the issue template's check changes.
+#[test]
+fn a_template_herd_upgrade_adds_beside_old_merged_checks_prints_pr_numbers_too() {
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "wayfinding"]));
+    let herd_file = fixture.herds().join("widgets.toml");
+    let today = fs::read_to_string(&herd_file).unwrap();
+    fs::write(&herd_file, without_named_merges(&today)).unwrap();
+
+    let Some(out) = fixture.loopherd_on_terminal(&["herd", "upgrade", "widgets"], &"y\n".repeat(8))
+    else {
+        return;
+    };
+
+    assert_ok(&out);
+    let herd = herd_toml(&fixture);
+    for template in ["issue", "wayfinding", "grill-batch"] {
+        let merged = herd["template"][template]["merged"].as_str().unwrap();
+        assert!(
+            merged.ends_with("--jq '.[].number' | grep ."),
+            "{template}: {merged}"
+        );
+    }
 }
 
 #[test]
