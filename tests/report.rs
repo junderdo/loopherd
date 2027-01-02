@@ -676,7 +676,11 @@ fn reports_refuses_an_unknown_herd_by_name() {
 const HOME: &str = if cfg!(windows) { "APPDATA" } else { "HOME" };
 
 fn reports_with_no_config_dir(state: &Path, herd: &str) -> Output {
-    loopherd(state, None, &["reports", "--herd", herd, "--all"])
+    with_no_config_dir(state, &["reports", "--herd", herd, "--all"])
+}
+
+fn with_no_config_dir(state: &Path, args: &[&str]) -> Output {
+    loopherd(state, None, args)
         .env_remove("HOME")
         .env_remove("APPDATA")
         .env_remove("XDG_CONFIG_HOME")
@@ -697,6 +701,21 @@ fn reports_of_a_herd_with_no_config_dir_blames_the_config_dir_not_the_name() {
         String::from_utf8_lossy(&out.stderr),
         format!(
             "loopherd reports: herd nope: no config dir (set {HOME}, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR)\n"
+        )
+    );
+}
+
+#[test]
+fn a_shepherd_reply_with_no_config_dir_names_every_variable_that_sets_it() {
+    let state = tempfile::tempdir().unwrap();
+
+    let out = with_no_config_dir(state.path(), &["shepherd", "reply", "prs/1", "hi"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!(
+            "loopherd shepherd reply: no config dir (set {HOME}, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR)\n"
         )
     );
 }

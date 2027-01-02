@@ -262,7 +262,7 @@ pub struct NoConfigDir;
 
 impl std::fmt::Display for NoConfigDir {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "no config dir ({})", crate::dirs::Unset::Config.fix())
+        crate::dirs::Unset::Config.fmt(f)
     }
 }
 

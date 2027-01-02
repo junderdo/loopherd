@@ -77,7 +77,8 @@ pub fn runs_commands(repo: &Path) -> bool {
 }
 
 /// A dir that can't be found because the variable it comes from is unset.
-/// Its message names that variable, and [`Unset::fix`] says what to set.
+/// Its message names that variable, or every one that sets the config dir.
+/// A caller that prints [`Unset::fix`] itself pairs it with [`Unset::problem`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unset {
     Home,
@@ -95,6 +96,14 @@ impl Unset {
         }
     }
 
+    /// What's wrong, without the [`fix`](Unset::fix).
+    pub fn problem(self) -> String {
+        match self {
+            Unset::Config => "no config dir".into(),
+            Unset::Home | Unset::State => format!("{} is not set", self.var()),
+        }
+    }
+
     /// The variables any one of which, set, finds the dir.
     pub fn fix(self) -> String {
         match self {
@@ -109,7 +118,10 @@ impl Unset {
 
 impl std::fmt::Display for Unset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} is not set", self.var())
+        match self {
+            Unset::Config => write!(f, "{} ({})", self.problem(), self.fix()),
+            Unset::Home | Unset::State => f.write_str(&self.problem()),
+        }
     }
 }
 
@@ -226,9 +238,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn on_unix_every_unset_dir_names_home_and_config_its_overrides() {
-        for unset in [Unset::Home, Unset::State, Unset::Config] {
+        for unset in [Unset::Home, Unset::State] {
             assert_eq!(unset.to_string(), "HOME is not set");
         }
+        assert_eq!(
+            Unset::Config.to_string(),
+            "no config dir (set HOME, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR)"
+        );
         assert_eq!(Unset::Home.fix(), "set HOME");
         assert_eq!(Unset::State.fix(), "set HOME");
         assert_eq!(
@@ -244,7 +260,10 @@ mod tests {
         assert_eq!(Unset::Home.fix(), "set USERPROFILE");
         assert_eq!(Unset::State.to_string(), "LOCALAPPDATA is not set");
         assert_eq!(Unset::State.fix(), "set LOCALAPPDATA or XDG_STATE_HOME");
-        assert_eq!(Unset::Config.to_string(), "APPDATA is not set");
+        assert_eq!(
+            Unset::Config.to_string(),
+            "no config dir (set APPDATA, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR)"
+        );
         assert_eq!(
             Unset::Config.fix(),
             "set APPDATA, XDG_CONFIG_HOME or LOOPHERD_CONFIG_DIR"

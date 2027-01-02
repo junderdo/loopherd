@@ -202,15 +202,18 @@ pub fn checks(
             }
         }
         Err(e) if herd.is_some() => bail!("can't find herd files: {e:#}"),
-        Err(e) => checks.push(Check {
-            name: "config and state".into(),
-            status: Status::Warning,
-            detail: format!("not checked: {e:#}"),
-            fix: Some(
-                e.downcast_ref::<crate::dirs::Unset>()
-                    .map_or("set HOME".into(), |u| u.fix()),
-            ),
-        }),
+        Err(e) => {
+            let (problem, fix) = match e.downcast_ref::<crate::dirs::Unset>() {
+                Some(unset) => (unset.problem(), unset.fix()),
+                None => (format!("{e:#}"), "set HOME".into()),
+            };
+            checks.push(Check {
+                name: "config and state".into(),
+                status: Status::Warning,
+                detail: format!("not checked: {problem}"),
+                fix: Some(fix),
+            });
+        }
     }
     Ok(checks)
 }
@@ -11788,6 +11791,20 @@ mod tests {
             )
         );
         assert!(m.checks(Some("h"), &herdr()).is_err());
+    }
+
+    #[test]
+    fn a_config_dir_that_cannot_be_found_lists_its_variables_once() {
+        let mut m = machine(&ALL);
+        m.setup = Err(crate::dirs::Unset::Config.into());
+        let (out, _) = run(&m, &herdr());
+        assert_eq!(
+            out.lines().next().unwrap(),
+            format!(
+                "warning config and state: not checked: no config dir; fix: {}",
+                crate::dirs::Unset::Config.fix()
+            )
+        );
     }
 
     #[test]
