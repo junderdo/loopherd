@@ -1220,10 +1220,14 @@ request without a paired device's token is `unauthorized` first.
   open. A tab changes only its own drafts in storage, so a second tab's
   stay. A message for a shepherd is kept the same way, until it
   is sent or cleared, whichever herds the state shows; while none of them is
-  that shepherd's, the page shows the text with a button that discards it. A
-  message about no herd also keeps the herd it was sent to, and a resend goes
-  there while that herd is still the shepherd's, since a write ID is known only
-  to one herd's log.
+  that shepherd's, a paired page shows the text with a button that discards it,
+  off while the text is being sent. Such a message also keeps the herd it was
+  sent to and what it was about, and a resend repeats both while that herd is
+  still the shepherd's, since a write ID is known only to one herd's log. Both
+  are dropped once the text or the pick is changed by hand, or the authority's
+  refusal shows that the herd's log lacks the message: `unknown_herd`,
+  `host_not_connected` or `host_out_of_date`, or any other `4xx` when no earlier
+  try went unanswered.
 - **`GET /v1/phone/state`** answers `{"version": …, "now": …, "herds": [herd, …]}`,
   `now` being the host's clock and `herds` one entry per herd with a log,
   built from its snapshot:

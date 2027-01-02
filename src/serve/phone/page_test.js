@@ -482,43 +482,140 @@ test("a message sent as its section's last herd leaves is no longer shown once i
   assert.deepEqual(page.unsent(), []);
 });
 
+/** A fetch keeping each request posted, which fails unless `answers` has an answer for its herd. */
+function posting(answers = {}) {
+  const posts = [];
+  const fetch = async (path, { method, body }) => {
+    if (method !== "POST") return stall();
+    const to = path.split("/")[4];
+    posts.push({ herd: to, write_id: JSON.parse(body).write_id, about: JSON.parse(body).request.about });
+    if (!answers[to]) throw new TypeError("network down");
+    return answers[to]();
+  };
+  return { posts, fetch, answers };
+}
+
+/** Taps Send on `page`'s first section, its box as it is, and waits out the retries; the one request it made. */
+async function sendsOnce(page, { posts }) {
+  posts.length = 0;
+  page.submit(0);
+  for (const ms of [0, 1000, 2000]) await page.elapse(ms);
+  assert.ok(posts.length, "a request was made");
+  for (const post of posts) assert.deepEqual(post, posts[0], "one send is one request");
+  return posts[0];
+}
+
+function type(page, text) {
+  page.box().value = text;
+  page.box().oninput();
+}
+
+const refusedWith = (status, code) => () => answered(status, async () => ({ code, message: code }));
+
 test("a message about no herd whose replies were lost is sent again to the herd first tried while its section has it", async () => {
   const stored = new Map();
-  const tried = [];
-  const fetch = async (path, { body }) => {
-    tried.push({ herd: path.split("/")[4], write_id: JSON.parse(body).write_id });
-    throw new TypeError("network down");
-  };
-  const sendAgain = async (page) => {
-    tried.length = 0;
-    page.submit(0);
-    for (const ms of [0, 1000, 2000]) await page.elapse(ms);
-    assert.match(page.toast(), /network down/);
-    assert.equal(new Set(tried.map(({ herd, write_id }) => `${herd} ${write_id}`)).size, 1, "one send is one herd and one write ID");
-    return tried[0];
-  };
-  const page = load(stored, { fetch });
+  const network = posting();
+  const page = load(stored, network);
   page.render([herd("web")]);
-  page.box().value = "pause everything";
-  page.box().oninput();
-  const first = await sendAgain(page);
+  type(page, "pause everything");
+  const first = await sendsOnce(page, network);
   assert.equal(first.herd, "web");
 
   const joined = [herd("api"), herd("web")];
-  page.render(joined);
-  assert.deepEqual(await sendAgain(page), first);
-  const reloaded = load(stored, { fetch });
+  const reloaded = load(stored, network);
   reloaded.render(joined);
-  assert.deepEqual(await sendAgain(reloaded), first, "after a reload");
+  assert.deepEqual(await sendsOnce(reloaded, network), first, "after a reload");
+  page.render(joined);
+  assert.deepEqual(await sendsOnce(page, network), first);
 
   reloaded.render([herd("api")]);
-  assert.equal((await sendAgain(reloaded)).herd, "api", "with the herd first tried gone");
+  assert.equal((await sendsOnce(reloaded, network)).herd, "api", "with the herd first tried gone");
 
-  page.box().value = "pause all of it";
-  page.box().oninput();
-  const changed = await sendAgain(page);
+  type(page, "pause all of it");
+  const changed = await sendsOnce(page, network);
   assert.equal(changed.herd, "api", "a changed text is a new message");
   assert.notEqual(changed.write_id, first.write_id);
+});
+
+test("a message whose replies were lost is sent again about what it was, though the remembered pick differs by then", async () => {
+  const both = [herd("api"), herd("web")];
+  for (const [name, sentWith, pickedSince] of [
+    ["the picked herd was missing as it was sent", [both[0]], null],
+    ["another tab picked since", both, "web"],
+  ]) {
+    const stored = new Map(pickedSince ? [] : [["loopherd-about", JSON.stringify({ shepherd: "web" })]]);
+    const network = posting();
+    const page = load(stored, network);
+    page.render(sentWith);
+    type(page, "merge it");
+    const first = await sendsOnce(page, network);
+    assert.deepEqual([first.herd, first.about], ["api", undefined], name);
+
+    if (pickedSince) stored.set("loopherd-about", JSON.stringify({ shepherd: pickedSince }));
+    page.render(both);
+    const picker = page.box().form.querySelector("select");
+    assert.equal(picker.value, "", `${name}: the picker says what the resend is about`);
+    assert.deepEqual(await sendsOnce(page, network), first, name);
+
+    picker.value = "web";
+    picker.onchange();
+    const repicked = await sendsOnce(page, network);
+    assert.deepEqual([repicked.herd, repicked.about], ["web", "web"], `${name}: a pick by hand is a new message`);
+    assert.notEqual(repicked.write_id, first.write_id);
+  }
+});
+
+test("a message its herd refused goes to the section's first herd next, unless a lost reply may have stored it", async () => {
+  const away = refusedWith(409, "host_not_connected");
+  const limited = refusedWith(429, "rate_limited");
+  const broken = refusedWith(500, "internal");
+  for (const [name, answers, next] of [
+    ["refused as its host is away", [away], "api"],
+    ["refused for another reason", [limited], "api"],
+    ["refused as its host is away, which the authority says only of a message it lacks, after a lost reply", [null, away], "api"],
+    ["refused for another reason after a lost reply", [null, limited], "web"],
+    ["answered with a server error", [broken], "web"],
+  ]) {
+    const network = posting();
+    const page = load(new Map(), network);
+    page.render([herd("web")]);
+    type(page, "pause everything");
+    for (const answer of answers) {
+      network.answers.web = answer;
+      assert.equal((await sendsOnce(page, network)).herd, "web", name);
+    }
+    page.render([herd("api"), herd("web")]);
+    assert.equal((await sendsOnce(page, network)).herd, next, name);
+  }
+});
+
+test("a refusal after a lost try of the same send may come from a herd that has the message", async () => {
+  const network = posting();
+  const page = load(new Map(), network);
+  page.render([herd("web")]);
+  type(page, "pause everything");
+  page.submit(0);
+  await page.elapse(0);
+  network.answers.web = refusedWith(429, "rate_limited");
+  await page.elapse(1000);
+  assert.match(page.toast(), /rate_limited/);
+  page.render([herd("api"), herd("web")]);
+  assert.equal((await sendsOnce(page, network)).herd, "web");
+});
+
+test("a message can't be discarded while it is being sent", async () => {
+  const network = posting();
+  const page = load(new Map(), network);
+  page.render([herd("api")]);
+  type(page, "pause everything");
+  page.submit(0);
+  page.render([herd("api", { keeper: bob })]);
+  assert.equal(page.button("Discard").disabled, true);
+  for (const ms of [0, 1000, 2000]) await page.elapse(ms);
+  assert.match(page.toast(), /network down/);
+  assert.equal(page.button("Discard").disabled, false, "once the send has given up");
+  page.button("Discard").onclick();
+  assert.deepEqual(page.unsent(), []);
 });
 
 const scanned = () => new Map([["loopherd-token", "t"], ["loopherd-device", "olive's phone"]]);

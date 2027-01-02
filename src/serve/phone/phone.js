@@ -107,7 +107,12 @@ function pairing(code, unchecked) {
   main.replaceChildren(...[unchecked ? uncheckedPairing() : null, certificate, form].filter(Boolean));
 }
 
-class Refused extends Error {}
+class Refused extends Error {
+  constructor(message, status, code) {
+    super(message);
+    Object.assign(this, { status, code });
+  }
+}
 
 async function api(method, path, body, signal) {
   const headers = { Authorization: "Bearer " + localStorage.getItem(TOKEN) };
@@ -124,17 +129,30 @@ async function api(method, path, body, signal) {
   }
   // Aborted while its body was read, a reply says nothing of what was asked.
   signal?.throwIfAborted();
-  if (!reply.ok) throw new Refused(json.message || "HTTP " + reply.status);
+  if (!reply.ok) throw new Refused(json.message || "HTTP " + reply.status, reply.status, json.code);
   return json;
 }
 
+// The authority gives these only for a write its log doesn't hold.
+const LACKS_WRITE = ["unknown_herd", "host_not_connected", "host_out_of_date"];
+
+// Whether a write that failed with `error` may be in the log all the same; `triedBefore`, an earlier try of it got no reply.
+function mayHaveLanded(error, triedBefore) {
+  if (LACKS_WRITE.includes(error.code)) return false;
+  const refused = error instanceof Unauthorized || (error instanceof Refused && error.status < 500);
+  return triedBefore || !refused;
+}
+
 // A network failure may or may not have landed the write, so it is sent again under the same ID, which the authority applies once.
-async function write(path, body) {
+async function write(path, body, triedBefore) {
   for (let tries = 1; ; tries++) {
     try {
       return await api("POST", path, body);
     } catch (error) {
-      if (error instanceof Unauthorized || error instanceof Refused || tries >= 3) throw error;
+      if (error instanceof Unauthorized || error instanceof Refused || tries >= 3) {
+        error.mayHaveLanded = mayHaveLanded(error, triedBefore || tries > 1);
+        throw error;
+      }
       await sleep(1000 * tries);
     }
   }
@@ -172,14 +190,16 @@ async function showAnswer(herd, seq, what) {
 }
 
 // Resolves once the authority has the request or has failed to take it, saying which; the host's answer comes later as a toast.
-async function send(herd, request, what, write_id = newWriteId()) {
+// `onNotStored` runs if the herd's log surely lacks it; `triedBefore`, an earlier send of it there may have landed.
+async function send(herd, request, what, write_id = newWriteId(), { triedBefore = false, onNotStored } = {}) {
   toast(`${what}: sending…`);
   try {
-    const { seq } = await write(requestsPath(herd), { write_id, request });
+    const { seq } = await write(requestsPath(herd), { write_id, request }, triedBefore);
     toast(`${what}: sent, waiting for the host…`);
     showAnswer(herd, seq, what);
     return true;
   } catch (error) {
+    if (!error.mayHaveLanded) onNotStored?.();
     sendFailed(error, what);
     return false;
   }
@@ -263,9 +283,13 @@ function shownText(key) {
   return Array.from(main.querySelectorAll("textarea")).find((text) => text.dataset.key === key);
 }
 
+function shownUnsent(key) {
+  return Array.from(main.querySelectorAll(".unsent")).find((node) => node.dataset.key === key);
+}
+
 function showSending(key) {
-  const text = shownText(key);
-  if (text) text.form.querySelector("button").disabled = sending.has(key);
+  const holder = shownText(key)?.form ?? shownUnsent(key);
+  if (holder) holder.querySelector("button").disabled = sending.has(key);
 }
 
 // A draft keeps the write ID it was sent under, so sending the same text again after a lost reply applies once.
@@ -290,7 +314,7 @@ async function sendDraft(key, submit) {
 
 function dropDraft(key) {
   reviseDraft(key, () => delete drafts[key]);
-  Array.from(main.querySelectorAll(".unsent")).find((node) => node.dataset.key === key)?.remove();
+  shownUnsent(key)?.remove();
 }
 
 function textForm(key, placeholder, label, submit, ...above) {
@@ -414,7 +438,8 @@ function aboutPicker(id, herds, key) {
   const picker = el("select", { ariaLabel: "About" },
     el("option", { value: "", textContent: "about: no herd in particular" }),
     names.map((name) => el("option", { value: name, textContent: `about: ${name}` })));
-  const picked = saved(ABOUT)[id];
+  // A message that may have landed is sent again as it was, whatever was picked or missing since.
+  const picked = drafts[key]?.herd ? drafts[key].about : saved(ABOUT)[id];
   picker.value = names.includes(picked) ? picked : "";
   picker.onchange = () => {
     save(ABOUT, { ...saved(ABOUT), [id]: picker.value });
@@ -571,8 +596,16 @@ function shepherdView({ id, title, herds }) {
     // Each herd's log knows only its own write IDs, so a resend goes to the herd first tried, whose log may already hold the message.
     const draft = drafts[key];
     const to = about || (names.includes(draft.herd) ? draft.herd : names[0]);
-    reviseDraft(key, () => (draft.herd = to));
-    return send(to, request, `message ${title}`, write_id);
+    const triedBefore = draft.herd === to;
+    reviseDraft(key, () => Object.assign(draft, { herd: to, about }));
+    const onNotStored = () => {
+      if (drafts[key] !== draft) return;
+      reviseDraft(key, () => {
+        delete draft.herd;
+        delete draft.about;
+      });
+    };
+    return send(to, request, `message ${title}`, write_id, { triedBefore, onNotStored });
   };
   const form = textForm(key, `Message for ${title}`, "Send", submit, picker);
   form.querySelector("textarea").maxLength = MAX_MESSAGE;
@@ -599,7 +632,7 @@ function unsentView(key, text) {
   const node = el("section", { className: "unsent" },
     el("div", { className: "muted", textContent: `Your draft for ${title}, which has no herd here now:` }),
     el("div", { className: "message", textContent: text }),
-    el("button", { type: "button", textContent: "Discard", onclick: () => dropDraft(key) }));
+    el("button", { type: "button", textContent: "Discard", disabled: sending.has(key), onclick: () => dropDraft(key) }));
   node.dataset.key = key;
   return node;
 }
