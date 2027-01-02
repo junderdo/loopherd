@@ -1,8 +1,9 @@
 //! A `HerdLog` reached over the authority's TLS socket. It accepts only the certificate whose fingerprint it was pinned to, or, for an authority paired through this machine's roots, any certificate that chains to one.
 
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -61,11 +62,17 @@ impl std::fmt::Display for LookupFailed {
 
 impl std::error::Error for LookupFailed {}
 
+/// Looks an authority's host name up.
+type Lookup = Arc<dyn Fn() -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
 /// Where an authority listens, and the name its certificate is checked against.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Address {
-    /// Every address the host resolved to, in the order to try them.
-    sockets: Vec<SocketAddr>,
+    /// Every address the host resolved to, in the order to try them, or the one a
+    /// later lookup found and the authority proved its own. Clones share it.
+    sockets: Arc<Mutex<Vec<SocketAddr>>>,
+    /// Looks the host up again; `None` for an address that came from no name.
+    lookup: Option<Lookup>,
     /// `<host>:<port>` as the URL gave it, for `Host` headers.
     host_port: String,
     name: ServerName<'static>,
@@ -77,11 +84,20 @@ impl Address {
     /// The authority at `https://<host>:<port>`, its host looked up now.
     pub fn of_url(url: &str) -> Result<Self> {
         let host_port = url.trim_start_matches("https://").trim_end_matches('/');
-        let sockets = host_port
-            .to_socket_addrs()
-            .map_err(|e| LookupFailed(format!("look up {host_port}: {e}")))?
-            .collect();
-        Self::at(host_port, sockets)
+        let named = host_port.to_string();
+        Self::looked_up_by(
+            host_port,
+            Arc::new(move || Ok(named.to_socket_addrs()?.collect())),
+        )
+    }
+
+    /// The authority at `host_port`, its host looked up now with `lookup`.
+    pub(super) fn looked_up_by(host_port: &str, lookup: Lookup) -> Result<Self> {
+        let sockets = lookup().map_err(|e| LookupFailed(format!("look up {host_port}: {e}")))?;
+        Ok(Address {
+            lookup: Some(lookup),
+            ..Self::at(host_port, sockets)?
+        })
     }
 
     fn at(host_port: &str, sockets: Vec<SocketAddr>) -> Result<Self> {
@@ -95,7 +111,8 @@ impl Address {
             .trim_start_matches('[')
             .trim_end_matches(']');
         Ok(Address {
-            sockets,
+            sockets: Arc::new(Mutex::new(sockets)),
+            lookup: None,
             host_port: host_port.to_string(),
             // A scoped IPv6 literal such as fe80::1%2 is no server name; its address still is.
             name: ServerName::try_from(host.to_string())
@@ -104,18 +121,40 @@ impl Address {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn sockets(&self) -> &[SocketAddr] {
-        &self.sockets
+    pub(super) fn sockets(&self) -> Vec<SocketAddr> {
+        self.sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// This address, connected to at `socket` instead.
     #[cfg(test)]
     pub(super) fn connecting_to(self, socket: SocketAddr) -> Self {
         Address {
-            sockets: vec![socket],
+            sockets: Arc::new(Mutex::new(vec![socket])),
+            lookup: None,
             ..self
         }
+    }
+
+    /// The addresses a new lookup of the host finds beside `tried`; none when this `round` already made its one.
+    fn found_beside(&self, tried: &[SocketAddr], round: &Round) -> Vec<SocketAddr> {
+        let Some(lookup) = &self.lookup else {
+            return Vec::new();
+        };
+        if round.looked_up.replace(true) {
+            return Vec::new();
+        }
+        let mut found = lookup().unwrap_or_default();
+        found.retain(|socket| !tried.contains(socket));
+        found
+    }
+
+    /// Keeps only `socket`, which proved to be the authority. An address that
+    /// merely accepts connections would hide every later lookup.
+    fn keep(&self, socket: SocketAddr) {
+        *self.sockets.lock().unwrap_or_else(PoisonError::into_inner) = vec![socket];
     }
 
     pub(super) fn waiting_at_most(self, io_timeout: Duration) -> Self {
@@ -123,10 +162,26 @@ impl Address {
     }
 }
 
+/// One request, or one [`Follow::next`] with all its reconnects: it looks its authority's host up again at most once.
+#[derive(Default)]
+struct Round {
+    looked_up: Cell<bool>,
+}
+
+impl Round {
+    /// A round that makes no lookup.
+    fn without_lookup() -> Self {
+        Round {
+            looked_up: Cell::new(true),
+        }
+    }
+}
+
 impl From<SocketAddr> for Address {
     fn from(socket: SocketAddr) -> Self {
         Address {
-            sockets: vec![socket],
+            sockets: Arc::new(Mutex::new(vec![socket])),
+            lookup: None,
             host_port: socket.to_string(),
             name: ServerName::IpAddress(socket.ip().into()),
             io_timeout: IO_TIMEOUT,
@@ -187,11 +242,16 @@ impl RemoteLog {
     }
 
     pub(super) fn tls_stream(&self) -> Result<Stream, LogError> {
-        tls_stream(&self.address, &self.tls)
+        tls_stream(&self.address, &self.tls, &Round::default())
     }
 
     pub(super) fn socket(&self, herd: &str) -> Result<Socket, LogError> {
         self.open(herd, None)
+    }
+
+    /// [`RemoteLog::socket`], opened as one of `round`'s tries.
+    fn socket_in(&self, round: &Round, herd: &str) -> Result<Socket, LogError> {
+        self.unless_turned_away(|| self.upgraded(round, herd, None))
     }
 
     /// What `ask` hears over a new connection, or, while the authority has
@@ -222,10 +282,15 @@ impl RemoteLog {
 
     /// Opens a socket to `herd`'s log; a refusal of the upgrade names `write_id`, the write it was opened for.
     pub(super) fn open(&self, herd: &str, write_id: Option<&str>) -> Result<Socket, LogError> {
-        self.unless_turned_away(|| self.upgraded(herd, write_id))
+        self.unless_turned_away(|| self.upgraded(&Round::default(), herd, write_id))
     }
 
-    fn upgraded(&self, herd: &str, write_id: Option<&str>) -> Result<Socket, LogError> {
+    fn upgraded(
+        &self,
+        round: &Round,
+        herd: &str,
+        write_id: Option<&str>,
+    ) -> Result<Socket, LogError> {
         let mut request = format!("wss://{}{}", self.address.host_port, log_path(herd))
             .into_client_request()
             .map_err(transport)?;
@@ -235,7 +300,7 @@ impl RemoteLog {
                 .parse()
                 .map_err(transport)?,
         );
-        let stream = self.tls_stream()?;
+        let stream = tls_stream(&self.address, &self.tls, round)?;
         let config = WebSocketConfig::default().max_frame_size(Some(MAX_FRAME));
         let (socket, _) = tungstenite::client::client_with_config(request, stream, Some(config))
             .map_err(|e| handshake_error(e, self.address.io_timeout, herd, write_id))?;
@@ -275,6 +340,7 @@ impl RemoteLog {
             ping_after: PING_AFTER,
             socket: None,
             stop: FollowStop::default(),
+            round: Round::default(),
         }
     }
 
@@ -300,6 +366,8 @@ pub struct Follower {
     ping_after: Duration,
     socket: Option<FollowedSocket>,
     stop: FollowStop,
+    /// The [`Follow::next`] under way.
+    round: Round,
 }
 
 /// An open follow, and whether it was ever pinged.
@@ -346,7 +414,7 @@ impl Follower {
                     return Err(LogError::Transport("the follow was stopped".into()));
                 }
                 let mut followed = FollowedSocket {
-                    socket: self.log.socket(&self.herd)?,
+                    socket: self.log.socket_in(&self.round, &self.herd)?,
                     pinged: false,
                     ping_due: None,
                     ping_after: self.ping_after,
@@ -422,6 +490,7 @@ impl Follow for Follower {
     /// Transport failures and unreadable frames reconnect; refusals, such as a cursor the log
     /// won't read after, come back as they are.
     fn next(&mut self) -> Result<Followed, LogError> {
+        self.round = Round::default();
         let mut tries = 0;
         loop {
             match self.read_frame_or_restart() {
@@ -523,8 +592,9 @@ impl Pairing {
     /// through this machine's roots. A refusal never names the fingerprint
     /// the server presented, so it can't be pasted back as a pin.
     pub fn connect(address: Address, pin: Option<[u8; 32]>) -> Result<Self> {
-        let mut stream = tls_stream(&address, &client_config(None)?)?;
-        shake_hands(&mut stream)?;
+        // Any certificate passes this config, so it can't prove a newly found address.
+        let mut stream = tls_stream(&address, &client_config(None)?, &Round::without_lookup())?;
+        shake_hands(&mut stream, address.io_timeout)?;
         let Some([leaf, intermediates @ ..]) = stream.conn.peer_certificates() else {
             anyhow::bail!("the authority showed no certificate");
         };
@@ -571,7 +641,8 @@ impl Pairing {
             body.len()
         );
         let checked = client_config(Some(self.certificate)).map_err(Refusal::transport)?;
-        let mut stream = tls_stream(&self.address, &checked).map_err(Refusal::transport)?;
+        let mut stream =
+            tls_stream(&self.address, &checked, &Round::default()).map_err(Refusal::transport)?;
         let (status, reply) = exchange(&mut stream, &request).map_err(Refusal::transport)?;
         match (status, reply["token"].as_str()) {
             (200, Some(token)) => Ok(token.to_string()),
@@ -642,8 +713,53 @@ fn trusted_roots() -> Option<Arc<WebPkiServerVerifier>> {
         .ok()
 }
 
-fn tls_stream(address: &Address, tls: &Arc<ClientConfig>) -> Result<Stream, LogError> {
-    let tcp = connect_to_any(&address.sockets).map_err(transport)?;
+/// Connects to the first kept address that answers. When none does, looks the
+/// host up again, once a `round`, and keeps the first new address whose
+/// handshake shows the certificate `tls` asks for; until one does, the kept ones stay.
+/// The new addresses share the time one read may wait, so that however many a
+/// lookup names, the kept ones are soon tried again.
+fn tls_stream(
+    address: &Address,
+    tls: &Arc<ClientConfig>,
+    round: &Round,
+) -> Result<Stream, LogError> {
+    let kept = address.sockets();
+    let mut failed = match connect_to_any(&kept, CONNECT_TIMEOUT) {
+        Ok(tcp) => return tls_over(tcp, address, tls),
+        Err(e) => transport(e),
+    };
+    let found = address.found_beside(&kept, round);
+    let share = address.io_timeout / u32::try_from(found.len().max(1)).unwrap_or(u32::MAX);
+    for socket in found {
+        match proven_stream(socket, address, tls, share) {
+            Ok(stream) => {
+                address.keep(socket);
+                return Ok(stream);
+            }
+            Err(e) => failed = e,
+        }
+    }
+    Err(failed)
+}
+
+/// A stream to `socket` whose handshake is done `within` that time, so its certificate passed `tls`.
+fn proven_stream(
+    socket: SocketAddr,
+    address: &Address,
+    tls: &Arc<ClientConfig>,
+    within: Duration,
+) -> Result<Stream, LogError> {
+    let tcp = connect_to_any(&[socket], within.min(CONNECT_TIMEOUT)).map_err(transport)?;
+    let mut stream = tls_over(tcp, address, tls)?;
+    shake_hands(&mut stream, within).map_err(|e| e.downcast().unwrap_or_else(transport))?;
+    Ok(stream)
+}
+
+fn tls_over(
+    tcp: TcpStream,
+    address: &Address,
+    tls: &Arc<ClientConfig>,
+) -> Result<Stream, LogError> {
     tcp.set_read_timeout(Some(address.io_timeout))
         .map_err(transport)?;
     tcp.set_write_timeout(Some(address.io_timeout))
@@ -652,12 +768,12 @@ fn tls_stream(address: &Address, tls: &Arc<ClientConfig>) -> Result<Stream, LogE
     Ok(StreamOwned::new(conn, tcp))
 }
 
-/// Connects to the first of `sockets` that answers, or fails with the last one's error.
-fn connect_to_any(sockets: &[SocketAddr]) -> std::io::Result<TcpStream> {
+/// Connects to the first of `sockets` that answers within `timeout`, or fails with the last one's error.
+fn connect_to_any(sockets: &[SocketAddr], timeout: Duration) -> std::io::Result<TcpStream> {
     let mut outcome = Err(std::io::ErrorKind::AddrNotAvailable.into());
     for socket in sockets {
         outcome = retry_port_clashes(
-            || TcpStream::connect_timeout(socket, CONNECT_TIMEOUT),
+            || TcpStream::connect_timeout(socket, timeout),
             CONNECT_BACKOFF,
         );
         if outcome.is_ok() {
@@ -667,13 +783,87 @@ fn connect_to_any(sockets: &[SocketAddr]) -> std::io::Result<TcpStream> {
     outcome
 }
 
-fn shake_hands(stream: &mut Stream) -> Result<()> {
-    match stream.conn.complete_io(&mut stream.sock) {
-        Ok(_) => Ok(()),
+/// Finishes the handshake, all of it within `bound`. Success means the
+/// certificate passed the stream's config.
+fn shake_hands(stream: &mut Stream, bound: Duration) -> Result<()> {
+    let (read_timeout, write_timeout) = (stream.sock.read_timeout()?, stream.sock.write_timeout()?);
+    let mut bounded = Bounded {
+        sock: &mut stream.sock,
+        until: Instant::now() + bound,
+        heard: false,
+    };
+    let outcome = stream.conn.complete_io(&mut bounded);
+    let heard = bounded.heard;
+    match outcome {
+        // `complete_io` doesn't promise that `Ok` means a finished handshake.
+        Ok(_) if stream.conn.is_handshaking() => Err(closed_during_handshake().into()),
+        Ok(_) => {
+            stream.sock.set_read_timeout(read_timeout)?;
+            stream.sock.set_write_timeout(write_timeout)?;
+            Ok(())
+        }
+        Err(e) if is_timeout(&e) && heard => Err(transport(format!(
+            "it didn't finish the TLS handshake within {bound:?}"
+        ))
+        .into()),
         Err(e) if is_timeout(&e) => {
             Err(transport("it accepted the connection but never answered").into())
         }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(closed_during_handshake().into())
+        }
         Err(e) => Err(e.into()),
+    }
+}
+
+fn closed_during_handshake() -> LogError {
+    transport("it closed the connection during the TLS handshake")
+}
+
+/// A socket whose reads and writes all end by `until`, however little each one
+/// brings. Out of time is always `TimedOut`: rustls's `complete_io` takes a
+/// `WouldBlock` after some bytes as `Ok`, with the handshake unfinished.
+struct Bounded<'a> {
+    sock: &'a mut TcpStream,
+    until: Instant,
+    /// Whether the peer sent anything.
+    heard: bool,
+}
+
+impl Bounded<'_> {
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        match self.until.saturating_duration_since(Instant::now()) {
+            Duration::ZERO => Err(std::io::ErrorKind::TimedOut.into()),
+            left => Ok(Some(left)),
+        }
+    }
+}
+
+fn as_timed_out(error: std::io::Error) -> std::io::Error {
+    match is_timeout(&error) {
+        true => std::io::ErrorKind::TimedOut.into(),
+        false => error,
+    }
+}
+
+impl Read for Bounded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // macOS refuses a timeout on a socket the peer reset; the read itself then says so.
+        let _ = self.sock.set_read_timeout(self.left()?);
+        let read = self.sock.read(buf).map_err(as_timed_out)?;
+        self.heard |= read > 0;
+        Ok(read)
+    }
+}
+
+impl Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.sock.set_write_timeout(self.left()?);
+        self.sock.write(buf).map_err(as_timed_out)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
     }
 }
 
@@ -1037,7 +1227,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::Pairing;
     use super::{
-        Address, CONNECT_TRIES, client_config, retry_port_clashes, shake_hands, tls_stream,
+        Address, CONNECT_TRIES, Round, client_config, retry_port_clashes, shake_hands, tls_stream,
     };
 
     /// Retries a connect that fails `failures` times with `kind`, then succeeds; returns the outcome and the tries made.
@@ -1104,13 +1294,12 @@ mod tests {
     fn an_authority_that_accepts_but_never_answers_is_unreachable() {
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = silent.local_addr().unwrap().into();
-        let mut stream = tls_stream(&address, &client_config(None).unwrap()).unwrap();
-        stream
-            .sock
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
+        let mut stream =
+            tls_stream(&address, &client_config(None).unwrap(), &Round::default()).unwrap();
         assert_eq!(
-            shake_hands(&mut stream).unwrap_err().to_string(),
+            shake_hands(&mut stream, Duration::from_millis(50))
+                .unwrap_err()
+                .to_string(),
             "the authority is unreachable: it accepted the connection but never answered"
         );
     }
@@ -1143,7 +1332,8 @@ mod tests {
         let serving = TcpListener::bind("127.0.0.1:0").unwrap();
         let second = serving.local_addr().unwrap();
         let address = resolving_to(&[REFUSING, second]);
-        let stream = tls_stream(&address, &client_config(None).unwrap()).unwrap();
+        let stream =
+            tls_stream(&address, &client_config(None).unwrap(), &Round::default()).unwrap();
         assert_eq!(stream.sock.peer_addr().unwrap(), second);
     }
 
@@ -1154,7 +1344,8 @@ mod tests {
         let serving = TcpListener::bind("127.0.0.1:0").unwrap();
         let second = serving.local_addr().unwrap();
         let address = resolving_to(&[unanswering.local_addr().unwrap(), second]);
-        let stream = tls_stream(&address, &client_config(None).unwrap()).unwrap();
+        let stream =
+            tls_stream(&address, &client_config(None).unwrap(), &Round::default()).unwrap();
         assert_eq!(stream.sock.peer_addr().unwrap(), second);
     }
 
@@ -1163,7 +1354,7 @@ mod tests {
     fn a_connect_that_fails_at_every_address_reports_the_last_error() {
         let (unanswering, _queued) = unanswering_listener();
         let address = resolving_to(&[unanswering.local_addr().unwrap(), REFUSING]);
-        let error = tls_stream(&address, &client_config(None).unwrap())
+        let error = tls_stream(&address, &client_config(None).unwrap(), &Round::default())
             .err()
             .unwrap();
         assert!(error.to_string().contains("refused"), "{error}");

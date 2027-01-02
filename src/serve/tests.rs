@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1603,6 +1603,356 @@ fn listing_the_herds_of_an_authority_that_stalls_says_it_is_unreachable_once() {
         remote.herds().unwrap_err().to_string(),
         "the authority is unreachable: it didn't answer within 500ms"
     );
+}
+
+/// An address whose host resolves to each of `answers` in turn, then to the last one for good, and the lookups made.
+fn resolving(answers: &[&[SocketAddr]]) -> (Address, Arc<AtomicUsize>) {
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let counted = lookups.clone();
+    let answers: Vec<Vec<SocketAddr>> = answers.iter().map(|answer| answer.to_vec()).collect();
+    let lookup = move || {
+        let made = counted.fetch_add(1, Ordering::SeqCst);
+        Ok(answers[made.min(answers.len() - 1)].clone())
+    };
+    let address = Address::looked_up_by("authority.test:7443", Arc::new(lookup)).unwrap();
+    (address, lookups)
+}
+
+/// Another machine, which takes connections on the authority's port but has its own certificate.
+fn stranger(dir: &Path) -> SocketAddr {
+    stalling_authority(dir).0.sockets()[0]
+}
+
+/// A machine that reads the start of each connection, then has `answer` write what it says; it keeps the connection open unless `answer` takes it down.
+fn answering(answer: impl Fn(&mut TcpStream, &[u8]) + Send + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let mut tcp = tcp.unwrap();
+            let mut hello = vec![0; 16 << 10];
+            let read = tcp.read(&mut hello).unwrap_or(0);
+            answer(&mut tcp, &hello[..read]);
+            let _ = tcp.read_to_end(&mut Vec::new());
+        }
+    });
+    addr
+}
+
+/// A machine that stops in the middle of its first TLS record.
+fn stalling_in_a_record() -> SocketAddr {
+    answering(|tcp, _| drop(tcp.write_all(&[0x16, 3, 3, 0, 0x40, 2])))
+}
+
+/// A machine with the authority's own certificate, in `dir`, that holds back the last byte of its side of the handshake.
+fn stalling_before_its_last_byte(dir: &Path) -> SocketAddr {
+    let tls = Identity::load_or_create(dir)
+        .unwrap()
+        .server_config()
+        .unwrap();
+    answering(move |tcp, mut hello| {
+        let mut conn = rustls::ServerConnection::new(tls.clone()).unwrap();
+        while !hello.is_empty() {
+            conn.read_tls(&mut hello).unwrap();
+        }
+        conn.process_new_packets().unwrap();
+        let mut flight = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut flight).unwrap();
+        }
+        assert!(flight.len() > 500, "no certificate in {flight:?}");
+        drop(tcp.write_all(&flight[..flight.len() - 1]));
+    })
+}
+
+/// What a log says, and how long it took, when its kept address refuses and the lookup finds only `found`, which must not be kept.
+fn refused_then_finding(found: SocketAddr, certificate: Certificate) -> (String, Duration) {
+    refused_then_finding_all(&[found], certificate)
+}
+
+fn refused_then_finding_all(found: &[SocketAddr], certificate: Certificate) -> (String, Duration) {
+    let kept = REFUSING.parse().unwrap();
+    let (address, lookups) = resolving(&[&[kept], found]);
+    let address = address.waiting_at_most(SHORT_ANSWER);
+    let remote = RemoteLog::new(address.clone(), certificate, TOKEN).unwrap();
+    let started = Instant::now();
+    let failed = remote.herds().unwrap_err();
+    let took = started.elapsed();
+    assert!(matches!(failed, LogError::Transport(_)), "{failed:?}");
+    assert_eq!(address.sockets(), [kept], "{failed}");
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+    (failed.to_string(), took)
+}
+
+const UNPAIRED: Certificate = Certificate::Pinned([0; 32]);
+
+#[test]
+fn a_found_address_that_refuses_is_not_kept() {
+    refused_then_finding("127.0.0.3:0".parse().unwrap(), UNPAIRED);
+}
+
+#[test]
+fn a_found_address_that_closes_the_handshake_is_not_kept() {
+    let closes = answering(|tcp, _| drop(tcp.shutdown(std::net::Shutdown::Both)));
+    let (said, _) = refused_then_finding(closes, UNPAIRED);
+    assert_eq!(
+        said,
+        "the authority is unreachable: it closed the connection during the TLS handshake"
+    );
+}
+
+#[test]
+fn a_found_address_that_says_goodbye_during_the_handshake_is_not_kept() {
+    // rustls ignores a close_notify it can't authenticate yet.
+    let close_notify = [0x15, 3, 3, 0, 2, 1, 0];
+    let leaves = answering(move |tcp, _| drop(tcp.write_all(&close_notify)));
+    let (said, _) = refused_then_finding(leaves, UNPAIRED);
+    assert_eq!(said, UNFINISHED);
+}
+
+#[test]
+fn a_found_address_that_speaks_no_tls_is_not_kept() {
+    let portal = answering(|tcp, _| drop(tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")));
+    let (said, _) = refused_then_finding(portal, UNPAIRED);
+    assert!(said.contains("corrupt message"), "{said}");
+}
+
+#[test]
+fn a_found_address_with_another_certificate_is_not_kept() {
+    let dir = TempDir::new().unwrap();
+    let (said, _) = refused_then_finding(stranger(dir.path()), UNPAIRED);
+    assert!(said.contains("certificate isn't the paired one"), "{said}");
+}
+
+#[test]
+fn a_found_address_that_stays_silent_is_not_kept() {
+    let (said, _) = refused_then_finding(answering(|_, _| {}), UNPAIRED);
+    assert_eq!(
+        said,
+        "the authority is unreachable: it accepted the connection but never answered"
+    );
+}
+
+const UNFINISHED: &str =
+    "the authority is unreachable: it didn't finish the TLS handshake within 500ms";
+
+#[test]
+fn a_found_address_that_stalls_partway_through_the_handshake_is_not_kept() {
+    let (said, _) = refused_then_finding(stalling_in_a_record(), UNPAIRED);
+    assert_eq!(said, UNFINISHED);
+
+    let dir = TempDir::new().unwrap();
+    let paired = Identity::load_or_create(dir.path()).unwrap().fingerprint;
+    let stalls = stalling_before_its_last_byte(dir.path());
+    let (said, _) = refused_then_finding(stalls, Certificate::Pinned(paired));
+    assert_eq!(said, UNFINISHED);
+}
+
+#[test]
+fn a_found_address_that_drips_its_handshake_is_given_up_within_the_bound() {
+    let drips = answering(|tcp, _| {
+        let _ = tcp.write_all(&[0x16, 3, 3, 4, 0]);
+        for _ in 0..1024 {
+            std::thread::sleep(Duration::from_millis(20));
+            if tcp.write_all(&[2]).is_err() {
+                break;
+            }
+        }
+    });
+    let (said, took) = refused_then_finding(drips, UNPAIRED);
+    assert_eq!(said, UNFINISHED);
+    assert!(took < Duration::from_secs(10), "took {took:?}");
+}
+
+#[test]
+fn the_addresses_one_lookup_finds_share_the_bound() {
+    let stall = [stalling_in_a_record(), stalling_in_a_record()];
+    let (said, _) = refused_then_finding_all(&stall, UNPAIRED);
+    assert_eq!(said, UNFINISHED.replace("500ms", "250ms"));
+}
+
+#[test]
+fn a_found_authority_waits_as_long_after_the_handshake_as_any() {
+    let dir = TempDir::new().unwrap();
+    let running = serving_one_event(dir.path());
+    let (address, _) = resolving(&[&[REFUSING.parse().unwrap()], &[running.addrs()[0]]]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+
+    let (found, kept) = (remote.tls_stream().unwrap(), remote.tls_stream().unwrap());
+
+    for timeout in [TcpStream::read_timeout, TcpStream::write_timeout] {
+        assert_eq!(timeout(&found.sock).unwrap(), timeout(&kept.sock).unwrap());
+    }
+}
+
+#[test]
+fn pairing_with_an_authority_that_stalls_partway_through_the_handshake_says_so() {
+    let dir = TempDir::new().unwrap();
+    for stalls in [
+        stalling_in_a_record(),
+        stalling_before_its_last_byte(dir.path()),
+    ] {
+        let address = Address::from(stalls).waiting_at_most(SHORT_ANSWER);
+        let failed = Pairing::connect(address, None).err().unwrap();
+        assert_eq!(failed.to_string(), UNFINISHED);
+    }
+}
+
+/// An authority holding event 1 of alpha.
+fn serving_one_event(dir: &Path) -> Running {
+    let (log, running) = served_log(dir);
+    log.append("alpha", "w1", json!(1)).unwrap();
+    running
+}
+
+fn assert_event_1(followed: Result<Followed, LogError>) {
+    assert!(
+        matches!(&followed, Ok(Followed::Event(event)) if event.seq == 1),
+        "{followed:?}"
+    );
+}
+
+/// Nothing can listen on port 0, and 127.0.0.2 refuses it even under WSL2's mirrored networking.
+const REFUSING: &str = "127.0.0.2:0";
+
+#[test]
+fn an_authority_whose_host_moved_is_looked_up_again_and_reached_from_then_on() {
+    let dir = TempDir::new().unwrap();
+    let running = serve_with_token(dir.path(), Arc::new(InProcessLog::new(bodies)), TOKEN);
+    let (address, lookups) = resolving(&[&[REFUSING.parse().unwrap()], &[running.addrs()[0]]]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+    let mut follower = remote.follow("alpha", 0);
+
+    remote.append("alpha", "w1", json!(1)).unwrap();
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+
+    assert!(matches!(follower.next(), Ok(Followed::Event(event)) if event.seq == 1));
+    remote.herds().unwrap();
+    assert_eq!(lookups.load(Ordering::SeqCst), 2, "the new address is kept");
+}
+
+#[test]
+fn a_follower_looks_its_moved_authority_up_again() {
+    let dir = TempDir::new().unwrap();
+    let running = serving_one_event(dir.path());
+    let (address, _) = resolving(&[&[REFUSING.parse().unwrap()], &[running.addrs()[0]]]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+
+    assert_event_1(remote.follow("alpha", 0).next());
+}
+
+/// A passing outage, such as a VPN's, while the lookup names another machine.
+#[cfg(unix)]
+fn returns_to_its_authority_after_a_lookup_named(stranger: SocketAddr) {
+    use std::os::fd::AsRawFd;
+    let dir = TempDir::new().unwrap();
+    let running = serving_one_event(dir.path());
+    let down = bound_but_closed();
+    let kept = down.local_addr().unwrap();
+    let (address, lookups) = resolving(&[&[kept], &[stranger]]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let address = address.waiting_at_most(SHORT_ANSWER);
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+    let mut follower = remote.follow("alpha", 0);
+    assert!(matches!(follower.next(), Err(LogError::Transport(_))));
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+
+    assert_eq!(unsafe { libc::listen(down.as_raw_fd(), 16) }, 0);
+    relaying_to(down, running.addrs()[0]);
+
+    assert_event_1(follower.next());
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_follower_returns_to_its_authority_after_a_lookup_named_a_stranger() {
+    let other = TempDir::new().unwrap();
+    returns_to_its_authority_after_a_lookup_named(stranger(other.path()));
+}
+
+#[test]
+#[cfg(unix)]
+fn a_follower_returns_to_its_authority_after_a_lookup_named_a_machine_that_stalls() {
+    returns_to_its_authority_after_a_lookup_named(stalling_in_a_record());
+}
+
+/// A socket holding a port of 127.0.0.1 that refuses connections until it is listened on.
+#[cfg(unix)]
+fn bound_but_closed() -> TcpListener {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0);
+    let socket = unsafe { TcpListener::from_raw_fd(fd) };
+    let mut at: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    at.sin_family = libc::AF_INET as libc::sa_family_t;
+    at.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+    let size = std::mem::size_of_val(&at) as libc::socklen_t;
+    let bound = unsafe { libc::bind(fd, (&raw const at).cast(), size) };
+    assert_eq!(bound, 0);
+    socket
+}
+
+/// Hands every connection `listener` takes on to `to`.
+#[cfg(unix)]
+fn relaying_to(listener: TcpListener, to: SocketAddr) {
+    std::thread::spawn(move || {
+        for near in listener.incoming() {
+            let (near, far) = (near.unwrap(), TcpStream::connect(to).unwrap());
+            relay(near.try_clone().unwrap(), far.try_clone().unwrap());
+            relay(far, near);
+        }
+    });
+}
+
+#[test]
+fn a_lookup_that_names_a_stranger_changes_nothing_kept_and_the_next_one_still_counts() {
+    let (dir, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let running = serving_one_event(dir.path());
+    let kept = REFUSING.parse().unwrap();
+    let (address, lookups) =
+        resolving(&[&[kept], &[stranger(other.path())], &[running.addrs()[0]]]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address.clone(), certificate, TOKEN).unwrap();
+    let mut followers = [remote.follow("alpha", 0), remote.follow("alpha", 0)];
+
+    assert!(matches!(remote.herds(), Err(LogError::Transport(_))));
+    assert_eq!(address.sockets(), [kept]);
+
+    for follower in &mut followers {
+        assert_event_1(follower.next());
+    }
+    assert_eq!(address.sockets(), running.addrs());
+    assert_eq!(lookups.load(Ordering::SeqCst), 3, "the followers share it");
+}
+
+#[test]
+fn only_the_address_that_proved_to_be_the_authority_is_kept() {
+    let (dir, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let running = serving_one_event(dir.path());
+    let found = [stranger(other.path()), running.addrs()[0]];
+    let (address, _) = resolving(&[&[REFUSING.parse().unwrap()], &found]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address.clone(), certificate, TOKEN).unwrap();
+
+    assert_event_1(remote.follow("alpha", 0).next());
+    assert_eq!(address.sockets(), running.addrs());
+}
+
+#[test]
+fn a_follower_looks_an_unreachable_authority_up_once_a_round() {
+    let refusing = REFUSING.parse().unwrap();
+    let (address, lookups) = resolving(&[&[refusing]]);
+    let remote = RemoteLog::new(address, Certificate::Pinned([0; 32]), TOKEN).unwrap();
+    let mut follower = remote.follow("alpha", 0);
+
+    for looked_up in [2, 3] {
+        assert!(matches!(follower.next(), Err(LogError::Transport(_))));
+        assert_eq!(lookups.load(Ordering::SeqCst), looked_up);
+    }
 }
 
 /// Asserts `failed` is the transport error of an authority that gave no answer within `bound`.
