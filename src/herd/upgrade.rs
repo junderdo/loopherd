@@ -19,6 +19,7 @@ use prompt::{Anchored, Place, Placed, PromptEdit, Reworded};
 mod gh_account;
 mod groom_quotes;
 mod leftovers;
+mod merged_numbers;
 mod prompt;
 mod squash;
 
@@ -233,7 +234,7 @@ static MIGRATIONS: [Migration; 20] = [
         lead_reads_at_start: false,
         state: merged_repo,
     },
-    // Before the templates below, each rendered with the check [template.issue] then has.
+    // Before the templates below, so that each is offered with the check it will have.
     Migration {
         id: "merged-pr-numbers",
         explanation: "Has each template's merged check print its merged PRs' numbers,\n\
@@ -1202,52 +1203,13 @@ fn name_merges(doc: &mut DocumentMut) -> bool {
             .and_then(|t| t.get_mut("merged"))
             .and_then(Item::as_value_mut);
         if let Some(merged) = merged
-            && let Some(new) = naming_merges(merged)
+            && let Some(new) = merged_numbers::naming_merges(merged)
         {
             *merged = new;
             named = true;
         }
     }
     named
-}
-
-/// `old`, a check counting the PRs `gh pr list` finds, printing their numbers
-/// instead, in its own quoting where that can hold it; none for any other check.
-fn naming_merges(old: &Value) -> Option<Value> {
-    use crate::init::{NAMED_MERGES, UNNAMED_MERGES};
-    let check = old.as_str()?;
-    let (list, form) = [UNNAMED_MERGES, "--jq length | grep -qx 1"]
-        .into_iter()
-        .find_map(|form| Some((check.trim_end().strip_suffix(form)?, form)))?;
-    let (_, flags) = list.rsplit_once("gh pr list ")?;
-    // Else the fields counted are another command's, or hold no number to print.
-    let lists_numbers = flags
-        .trim_end()
-        .rsplit_once("--json")
-        .is_some_and(|(before, fields)| {
-            !before.contains([';', '|', '&'])
-                && fields
-                    .trim_start_matches([' ', '='])
-                    .split(',')
-                    .any(|field| field == "number")
-        });
-    if !lists_numbers {
-        return None;
-    }
-    let after = &check[list.len() + form.len()..];
-    let new = format!("{list}{NAMED_MERGES}{after}");
-    let as_quoted = || {
-        let Value::String(formatted) = old else {
-            return None;
-        };
-        let raw = formatted.as_repr()?.as_raw().as_str()?;
-        let (before, after) = raw.rsplit_once(form)?;
-        let value: Value = format!("{before}{NAMED_MERGES}{after}").parse().ok()?;
-        (value.as_str() == Some(new.as_str())).then_some(value)
-    };
-    let mut value = as_quoted().unwrap_or_else(|| Value::from(new.as_str()));
-    *value.decor_mut() = old.decor().clone();
-    Some(value)
 }
 
 /// Offers `herd`, or every herd, its pending migrations, writing to `out`.
@@ -2383,6 +2345,125 @@ merge = false # the human merges
                 "{check}"
             );
             assert_eq!(text(&paths), herd);
+        }
+    }
+
+    const OLD_ENDINGS: [&str; 2] = [
+        "--jq length | grep -qx 1",
+        "--jq 'length > 0' | grep -qx true",
+    ];
+
+    /// Every order of `items`.
+    fn orders<'a>(items: &[&'a str]) -> Vec<Vec<&'a str>> {
+        if items.is_empty() {
+            return vec![vec![]];
+        }
+        let mut all = vec![];
+        for (at, first) in items.iter().enumerate() {
+            let rest = [&items[..at], &items[at + 1..]].concat();
+            all.extend(
+                orders(&rest)
+                    .into_iter()
+                    .map(|o| [vec![*first], o].concat()),
+            );
+        }
+        all
+    }
+
+    #[test]
+    fn an_old_merged_check_is_offered_whatever_the_order_of_its_flags() {
+        let flags = [
+            "--repo o/r",
+            "--head {branch}",
+            "--state merged",
+            "--json number",
+            "--limit 1",
+        ];
+        for order in orders(&flags) {
+            let list = format!("gh pr list {}", order.join(" "));
+            for old in OLD_ENDINGS {
+                assert_eq!(
+                    merged_after(&format!("\"{list} {old}\"")),
+                    format!("\"{list} --jq '.[].number' | grep .\""),
+                );
+            }
+        }
+    }
+
+    /// Whether an upgrade has `list`, ending in each old form, print numbers:
+    /// the same for both, and nothing but the ending changed.
+    fn is_named(list: &str) -> bool {
+        let named = OLD_ENDINGS.map(|old| {
+            let herd = unled_with(&format!("merged = \'\'\'{list} {old}\'\'\'\n"));
+            let (_dir, paths) = herds(&herd);
+            answered(&paths, Some("h"), "\n", &[]);
+            let after = text(&paths);
+            let new = herd.replace(
+                &format!("{list} {old}\'\'\'"),
+                &format!("{list} --jq '.[].number' | grep .\'\'\'"),
+            );
+            assert!(after == herd || after == new, "{after}");
+            after == new
+        });
+        assert_eq!(named[0], named[1], "{list}");
+        named[0]
+    }
+
+    #[test]
+    fn an_old_merged_check_is_offered_however_the_shell_lets_it_be_spelled() {
+        for list in [
+            "gh pr list -R o/r --json 'number'",
+            "gh pr list -R o/r --json \"number\" --state merged",
+            "gh pr list -R o/r --json=number --state merged",
+            "gh pr list -R o/r --json title,number,url --state merged",
+            "gh pr list -R o/r --json title --json number",
+            "gh pr list -R o/r --search 'a & b; c | d' --json number",
+            "gh pr list -R o/r --json number --search \"a & \\\"b\\\"; c\"",
+            "gh pr list -R o/r --search a\\&b --json number",
+            "gh pr  list   -R o/r\t--json  number ",
+            "gh pr ls -R o/r --json number",
+            "gh pr -R o/r list --json number",
+            "gh pr --repo=o/r list --json number",
+            "gh pr list \\\n  -R o/r \\\n  --json number \\\n ",
+            "gh pr list -R o/r --json number 2>/dev/null",
+            "gh pr list -R o/r --json number 2>&1",
+            "gh pr list -R o/r --json number &>/dev/null",
+            "gh pr list --repo $(cat repo; true) --json number",
+            "gh pr list --repo \"$(cat repo)\" --json number",
+            "GH_TOKEN=$(gh auth token --user me) gh pr list -R o/r --json number",
+            "GH_TOKEN=`gh auth token` gh pr list -R o/r --json number",
+            "export GH_TOKEN=x; gh pr list -R o/r --json number",
+            "cd /src && gh pr list -R o/r --json number",
+            "# PRs; not issues\ngh pr list -R o/r --json number",
+        ] {
+            assert!(is_named(list), "{list}");
+        }
+    }
+
+    #[test]
+    fn a_merged_check_counting_another_commands_list_is_left_alone() {
+        let prs = "gh pr list -R o/r --json number";
+        for separator in [";", "\n", " \n ", "&", "&&", "|", "||", "|&", " ; ", "\n\n"] {
+            let list = format!("{prs}{separator}gh issue list -R o/r --json number");
+            assert!(!is_named(&list), "{list}");
+            let list = format!("gh pr list -R o/r{separator}cat --json number");
+            assert!(!is_named(&list), "{list}");
+            let list = format!("{prs}{separator}cat");
+            assert!(!is_named(&list), "{list}");
+        }
+        for list in [
+            "gh issue list -R o/r --search 'gh pr list ' --json number",
+            "gh issue list -R o/r --search $(gh pr list -R o/r --json number) --json number",
+            "(gh pr list -R o/r --json number) cat",
+            "# gh pr list -R o/r --json number",
+            "gh pr list -R o/r --search '--json number'",
+            "gh pr list -R o/r --json numbers",
+            "gh pr list -R o/r --json title",
+            "gh pr list -R o/r",
+            "gh pr view -R o/r --json number",
+            "scripts/prs --json number",
+        ] {
+            assert!(!is_named(list), "{list}");
         }
     }
 

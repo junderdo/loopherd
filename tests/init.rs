@@ -14273,9 +14273,9 @@ fn herd_upgrade_has_merged_checks_print_pr_numbers_as_init_writes_them_now() {
     }
 }
 
-/// A yes to each: the batch grill is rendered after the issue template's check changes.
+/// The checks change before the batch grill is offered, so its diff shows the check it will have.
 #[test]
-fn a_template_herd_upgrade_adds_beside_old_merged_checks_prints_pr_numbers_too() {
+fn a_template_herd_upgrade_offers_beside_old_merged_checks_is_shown_printing_pr_numbers() {
     let fixture = Fixture::new(&["acme"]);
     assert_ok(&fixture.init(&["--with", "wayfinding"]));
     let herd_file = fixture.herds().join("widgets.toml");
@@ -14288,6 +14288,11 @@ fn a_template_herd_upgrade_adds_beside_old_merged_checks_prints_pr_numbers_too()
     };
 
     assert_ok(&out);
+    let shown = text(&out.stdout);
+    assert!(shown.contains("+[template.grill-batch]"), "{shown}");
+    for line in shown.lines().filter(|line| line.starts_with("+merged = ")) {
+        assert!(line.contains("--jq '.[].number' | grep ."), "{line}");
+    }
     let herd = herd_toml(&fixture);
     for template in ["issue", "wayfinding", "grill-batch"] {
         let merged = herd["template"][template]["merged"].as_str().unwrap();
