@@ -3440,6 +3440,74 @@ mod tests {
         );
     }
 
+    /// [`close`] as an answer on a machine with the private herd `machine`
+    /// and its member `name` has it.
+    fn close_answering(herdr: &FakeHerdr, ledger: &mut MemLedger) -> Vec<String> {
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
+        crate::private_names::answering(&answer, || close(herdr, ledger))
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_why_a_deleted_worktree_is_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, repo) = spawned_in_linked_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        let lock = ["worktree", "lock", "--reason", "machine has it"];
+        git_in(&repo, &[&lock[..], &[wt.to_str().unwrap()]].concat());
+        std::fs::remove_dir_all(&wt).unwrap();
+
+        let out = close_answering(&herdr, &mut ledger);
+
+        let kept = format!("kept {}: locked ([private] has it)", wt.display());
+        assert_eq!(out[2..], [kept]);
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_the_workspace_a_members_pane_is_in() {
+        let cwd = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "machine"), ("w2", "loopherd")]);
+        let pane = herdr.add_tab("w1", "a", cwd.path(), true);
+        let mut ledger = plain(cwd.path(), &pane);
+        ledger.0.get_mut("a").unwrap().workspace = "w2".into();
+
+        let out = close_answering(&herdr, &mut ledger);
+
+        let elsewhere = format!("no matching tab (pane {pane} is in workspace [private])");
+        assert_eq!(out[1], elsewhere);
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_what_a_reused_pane_hosts() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        ledger.0.get_mut("a").unwrap().session_id = None;
+        let pane = reused_after_restart(&herdr, &mut ledger, &wt, false);
+        let mut theirs = record("name");
+        theirs.session_id = Some("sess-theirs".into());
+        ledger.0.insert("name".into(), theirs);
+        let herdr = herdr.with_live_agent(None, Some("sess-theirs"), &pane);
+
+        let out = close_answering(&herdr, &mut ledger);
+
+        kept_reused(&out, &wt, "pane hosts [private]'s session");
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_a_reused_panes_tab_label() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let wt = root.path().join("proj/worktrees/feat-new");
+        herdr.close_tab("w1:t1").unwrap();
+        let pane = herdr.add_tab("w1", "machine", &wt, true);
+        ledger.0.get_mut("a").unwrap().pane_id = pane;
+
+        let out = close_answering(&herdr, &mut ledger);
+
+        kept_reused(&out, &wt, "it is labeled [private], not a");
+    }
+
     #[test]
     fn close_removes_a_deleted_worktrees_record_but_keeps_its_unmerged_branch() {
         let root = tempfile::tempdir().unwrap();
@@ -4213,6 +4281,27 @@ mod tests {
             "refused: tab w1:t1 isn't a's to close: a new member holds the released name"
         );
         assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_member_with_a_pane_in_a_confirmed_tab() {
+        let root = tempfile::tempdir().unwrap();
+        let (herdr, mut ledger, _) = spawned_in_worktree(root.path(), "feat/new");
+        let split = herdr.split("w1:t1", root.path());
+        let mut theirs = record("name");
+        theirs.pane_id = split.clone();
+        theirs.socket = Some(FAKE_SOCKET.into());
+        ledger.0.insert("name".into(), theirs);
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
+
+        let (result, _) = crate::private_names::answering(&answer, || {
+            close_confirming(&herdr, &mut ledger, "w1:t1", None)
+        });
+
+        let refused = format!("{:#}", result.unwrap_err());
+        let belongs = format!("pane {split} belongs to [private]");
+        assert!(refused.ends_with(&belongs), "{refused}");
     }
 
     #[test]

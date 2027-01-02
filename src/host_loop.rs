@@ -1572,6 +1572,24 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_to_a_request_that_panicked_gives_no_reason() {
+        let tell = json!({"verb": "tell", "member": "pr-9", "text": "rebase"});
+        let arrange = |laptop: Laptop| {
+            let pane = laptop.herdr.add_tab("w9", "pr-9", laptop.repo, false);
+            let herdr = std::mem::replace(laptop.herdr, FakeHerdr::new(&[]));
+            *laptop.herdr = herdr.with_live_agent(Some("pr-9"), None, &pane);
+            laptop.herdr.on_prompt = Some(Box::new(|_| panic!("no topsecret here")));
+            *laptop.own_pane = Some(pane);
+        };
+
+        let (answers, _) = answers_of(TOPSECRET, arrange, &[], &[("alpha", tell)]);
+
+        let said = "loopherd panicked running this request, which may have half run: the \
+                    machine's stderr says why";
+        assert_eq!(answers, [("alpha".into(), 1, said.into())]);
+    }
+
+    #[test]
     fn an_answer_cuts_a_private_name_from_this_machines_herdr_session() {
         let retire = json!({"verb": "retire", "member": "pr-9", "close": false, "force": false});
         let arrange = |laptop: Laptop| {

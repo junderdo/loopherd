@@ -3227,6 +3227,126 @@ args = ["--model", "opus"]
         assert!(ledger.0.is_empty());
     }
 
+    /// What a joined machine answers to an `add` of a worker, under `[worker]
+    /// sandbox = "<mode>"`, whose worktree is in a folder named for its private
+    /// herd, with what `arrange` does to the machine's paths and that worktree.
+    fn answer_to_an_add_beside_a_private_folder(
+        mode: &str,
+        arrange: impl FnOnce(&mut Paths, &Path),
+    ) -> String {
+        use crate::authority::{Authority, EmbeddedAuthority};
+        let (config, root) = worker_config(&format!("sandbox = \"{mode}\""));
+        let repo = root.path().join("proj/proj");
+        let claude_tmp = (root.path().join("topsecret")).join(crate::test_fakes::claude_uid_dir());
+        std::fs::create_dir_all(&claude_tmp).unwrap();
+        let worktree = claude_tmp.join("pr");
+        let linked = ["worktree", "add", "--quiet", worktree.to_str().unwrap()];
+        let linked = [&linked[..], &["feature/existing"]].concat();
+        crate::worktree::testing::git(&repo, &linked).unwrap();
+        let mut paths = config.paths();
+        arrange(&mut paths, &worktree);
+        let answer = crate::private_names::tests::answer(root.path(), "topsecret", "bobby", "");
+        let (state, herds) = (root.path().join("state"), root.path().join("config"));
+        let mut ledger = EmbeddedAuthority::new(&state, Some(&herds));
+        let mailboxes = crate::report::FileMailboxes::in_state(paths.state_dir());
+        // The herd answered is alpha, the one that machine follows.
+        let herd = std::fs::read_to_string(paths.herds_dir().join("prs.toml")).unwrap();
+        std::fs::write(paths.herds_dir().join("alpha.toml"), herd).unwrap();
+
+        let said = crate::private_names::answering(&answer, || {
+            let added = add(
+                &herdr(),
+                ledger.ledger_mut(),
+                &paths.locks(),
+                &mailboxes,
+                &paths,
+                &request("alpha", "pr", &["1050"]),
+                Some("w1"),
+            );
+            match added {
+                Ok(added) => {
+                    let (report, _) = added.spawned.report(&added.name);
+                    format!("{report}\n{}", added.warning.unwrap_or_default())
+                }
+                Err(e) => format!("{e:#}"),
+            }
+        });
+        let said = answer.told(&said);
+        said.replace(root.path().to_str().unwrap(), "<root>")
+            .replace(&crate::test_fakes::claude_uid_dir(), "<claude>")
+    }
+
+    fn with_loosening_settings(_: &mut Paths, worktree: &Path) {
+        let settings = r#"{"permissions": {"allow": ["Write"]}}"#;
+        fs::create_dir_all(worktree.join(".claude")).unwrap();
+        fs::write(worktree.join(".claude/settings.json"), settings).unwrap();
+    }
+
+    fn with_worktree_in_claudes_temp_dir(paths: &mut Paths, worktree: &Path) {
+        let base = worktree.parent().unwrap().parent().unwrap();
+        paths.env = crate::test_fakes::claude_tmpdir_env(base);
+    }
+
+    #[test]
+    fn an_answer_shows_the_worktree_of_an_add_that_ran_whole_in_a_settings_warning() {
+        let said = answer_to_an_add_beside_a_private_folder("prefer", with_loosening_settings);
+
+        let worktree = "<root>/topsecret/<claude>/pr";
+        assert!(said.contains(&format!("\nworktree {worktree}\n")), "{said}");
+        let warning = format!("is loosened by {worktree}/.claude/settings.json: permissions.allow");
+        assert!(said.contains(&warning), "{said}");
+        assert!(!said.contains("[private]"), "{said}");
+    }
+
+    #[test]
+    fn an_answer_shows_the_worktree_of_an_add_that_ran_whole_in_a_temp_dir_warning() {
+        let arrange = with_worktree_in_claudes_temp_dir;
+        let said = answer_to_an_add_beside_a_private_folder("prefer", arrange);
+
+        let worktree = "<root>/topsecret/<claude>/pr";
+        assert!(said.contains(&format!("\nworktree {worktree}\n")), "{said}");
+        let warning = format!("its worktree {worktree} is inside <root>/topsecret/<claude>, which");
+        assert!(said.contains(&warning), "{said}");
+        assert!(!said.contains("[private]"), "{said}");
+    }
+
+    #[test]
+    fn an_answer_cuts_the_worktree_of_an_add_its_sandbox_refused() {
+        let settings = answer_to_an_add_beside_a_private_folder("require", with_loosening_settings);
+        let arrange = with_worktree_in_claudes_temp_dir;
+        let temp_dir = answer_to_an_add_beside_a_private_folder("require", arrange);
+
+        let worktree = "<root>/[private]/<claude>/pr";
+        for (said, named) in [
+            (settings, format!("{worktree}/.claude/settings.json: ")),
+            (temp_dir, format!("its worktree {worktree} is inside ")),
+        ] {
+            assert!(said.contains(&named), "{said}");
+            assert!(!said.contains("topsecret"), "{said}");
+        }
+    }
+
+    #[test]
+    fn an_answer_cuts_each_private_herd_that_is_a_default_on_the_repo_too() {
+        let default = herd_on("/r", "default = true");
+        let config = Config::with(&[
+            ("a", &default),
+            ("alpha", &default),
+            ("topsecret", &default),
+        ]);
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "topsecret", "bobby", "");
+
+        let refused = crate::private_names::answering(&answer, || {
+            one_default(&config.paths(), "a", &parse(&default).unwrap()).unwrap_err()
+        });
+
+        assert_eq!(
+            refused.to_string(),
+            "default: herds alpha, [private] also set default = true for repo /r"
+        );
+    }
+
     #[test]
     fn add_refuses_a_credentials_herds_worker_with_its_sandbox_off_before_its_worktree() {
         for worker in ["sandbox = \"off\"", ""] {

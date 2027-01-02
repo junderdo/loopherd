@@ -48,6 +48,8 @@ pub struct Answer {
     public: RefCell<Vec<String>>,
     /// The names [`own_member`] was given.
     own_members: RefCell<BTreeSet<String>>,
+    /// What [`starting_in`] was given, while it runs.
+    starting: RefCell<Option<PathBuf>>,
 }
 
 /// The names an answer may not hold, and the paths that tell where they stand.
@@ -82,6 +84,7 @@ impl Answer {
             typed,
             public: RefCell::default(),
             own_members: RefCell::default(),
+            starting: RefCell::default(),
         }
     }
 
@@ -94,7 +97,7 @@ impl Answer {
             public: self.folders.clone(),
             ..Names::default()
         };
-        let mut followed = vec![];
+        let mut followed: Vec<PathBuf> = self.starting.borrow().iter().cloned().collect();
         for record in entries.values() {
             for run in std::iter::once(record).chain(&record.earlier) {
                 if self.place.is_private_member(run) {
@@ -104,6 +107,10 @@ impl Answer {
                         .worktrees
                         .extend(run.worktree.clone().into_iter().chain(real));
                 } else {
+                    // Of every followed herd, not only the one answered: all
+                    // are one authority's, and everyone on its account reads
+                    // them all. Were readers to differ by herd, only the
+                    // answered herd's would count.
                     let beside = worktree_path(&run.repo, "x");
                     names.public.push(run.repo.clone());
                     names.public.extend(beside.parent().map(Path::to_path_buf));
@@ -287,6 +294,19 @@ pub fn own_member(name: &str) {
             answer.own_members.borrow_mut().insert(name.to_string());
         }
     });
+}
+
+/// Runs `run`, which words what to say of a member of the request's herd once
+/// it has started in `worktree`. The herd's log then has its record, so the
+/// worktree's path is no secret, though the ledger doesn't hold it yet.
+pub fn starting_in<T>(worktree: &Path, run: impl FnOnce() -> T) -> T {
+    let Some(answer) = ANSWERING.with_borrow(Clone::clone) else {
+        return run();
+    };
+    answer.starting.replace(Some(worktree.to_path_buf()));
+    let ran = run();
+    answer.starting.take();
+    ran
 }
 
 /// Who holds a lock: `<herd>/<member>` as loopherd records it, else the name

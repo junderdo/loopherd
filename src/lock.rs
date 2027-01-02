@@ -56,7 +56,7 @@ pub fn open(path: &Path) -> io::Result<File> {
     options.create(true).truncate(false).read(true).write(true);
     let file = unfollowed(&mut options).open(path)?;
     if !file.metadata()?.is_file() {
-        let plain = format!("{} isn't a plain file", path.display());
+        let plain = format!("{} isn't a plain file", crate::private_names::path(path));
         return Err(io::Error::new(io::ErrorKind::InvalidInput, plain));
     }
     Ok(file)
