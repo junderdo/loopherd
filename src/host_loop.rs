@@ -1,7 +1,7 @@
 //! The host loop: runs the requests sent to this machine's herds and
 //! publishes its state files and herdr panes to their logs, as one writer
-//! (D328). On a machine joined to an authority, it sends its own members'
-//! writes instead.
+//! (D328). On a machine joined to an authority, it also sends the writes of its
+//! own members of followed herds.
 
 #[cfg(test)]
 mod both_jobs;
@@ -236,7 +236,8 @@ pub struct Job<'a> {
 
 /// Runs each of `jobs` on a thread of its own until `stop` is set, looking
 /// again every `poll` whether one that ended has more to do. One that fails or
-/// panics is warned of once and begun again after `retry`, and the others go on.
+/// panics is begun again after `retry`, and the others go on. It is warned of
+/// once, until it has run for longer than that or fails otherwise.
 pub fn run_jobs(jobs: &[Job], poll: Duration, retry: Duration, stop: &Arc<AtomicBool>) {
     let wait = |long: Duration| {
         let start = Instant::now();
@@ -247,7 +248,11 @@ pub fn run_jobs(jobs: &[Job], poll: Duration, retry: Duration, stop: &Arc<Atomic
     let keep_running = |job: &Job| {
         let mut said = None;
         while !stop.load(Ordering::SeqCst) {
+            let begun = Instant::now();
             let ran = catch_unwind(AssertUnwindSafe(|| (job.run)(stop)));
+            if begun.elapsed() > retry {
+                said = None;
+            }
             let ran = ran
                 .unwrap_or_else(|panic| bail!("it panicked: {}", requests::panic_message(&*panic)));
             let failure = (ran.err())
@@ -312,6 +317,10 @@ impl MembersHost<'_> {
             only_shares = place.only_shares().unwrap_or(only_shares);
             if only_shares {
                 followed.close_all_but(&BTreeSet::new());
+                self.watch.show(vec![]);
+                while self.watch.signals.try_recv().is_ok() {
+                    pushed.changed();
+                }
                 std::thread::sleep(self.poll);
                 continue;
             }

@@ -1,9 +1,8 @@
 //! One `loopherd host` on a machine that shares a herd and runs a member of a followed one (D508 item 12).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::bail;
 use serde_json::{Value, json};
@@ -16,6 +15,7 @@ use crate::herd_log::{HerdLog, InProcessLog};
 use crate::herdr::events::Subscription;
 use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
 use crate::joined::{Dirs, Members};
+use crate::report::{Body, Entry, Kind};
 use crate::share::Sharing;
 use crate::subagent_view::screens::MAIN_VIEW;
 use crate::tui::watcher::SharedWatch;
@@ -43,18 +43,19 @@ struct Laptop {
 impl Laptop {
     fn new() -> Laptop {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("herds")).unwrap();
         let config = format!("authority = \"{URL}\"\nhost = \"laptop\"\n[shared]\nzeta = true\n");
         std::fs::write(root.path().join("config.toml"), config).unwrap();
+        let mut stores = EmbeddedAuthority::at(root.path());
         for herd in ["mine", "zeta"] {
-            let file = root.path().join(format!("herds/{herd}.toml"));
-            std::fs::write(file, "repo = \"/r\"\n").unwrap();
+            let herds = stores.herds();
+            herds
+                .create(herd, "repo = \"/r\"\n", &[], &|| Ok(()))
+                .unwrap();
         }
         let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
         let defined =
             json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
         log.append("alpha", "desk-adopt-1", defined).unwrap();
-        let mut stores = EmbeddedAuthority::at(root.path());
         let mut herdr = FakeHerdr::new(&[("w9", "desk")]);
         for (name, herd, pane) in MEMBERS {
             let record = record(name, herd, pane, "laptop");
@@ -72,9 +73,27 @@ impl Laptop {
         }
     }
 
-    fn mailbox(&self, member: &str) -> PathBuf {
-        let folder = self.root.path().join("reports").join(member);
-        folder.join("mailbox.jsonl")
+    /// Puts a folder where `member`'s mailbox is.
+    fn make_unreadable(&self, member: &str) {
+        let stores = EmbeddedAuthority::at(self.root.path());
+        let body = Body::report(Kind::Done, "to be unreadable");
+        let entry = Entry::new(SystemTime::now(), body);
+        stores.mailboxes().append(member, &entry).unwrap();
+        let mut dirs = vec![self.root.path().to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if std::fs::read_to_string(&path)
+                    .is_ok_and(|text| text.contains("to be unreadable"))
+                {
+                    std::fs::remove_file(&path).unwrap();
+                    return std::fs::create_dir(path).unwrap();
+                }
+            }
+        }
+        panic!("{member} has no mailbox file");
     }
 
     /// Runs both jobs as `loopherd host` does until `holds`, and some passes more.
@@ -293,7 +312,7 @@ fn a_herd_of_one_job_that_cant_be_read_leaves_the_other_job_going() {
         ("pr-7", "zeta", "ledger.member_set", "z-1"),
     ] {
         let laptop = Laptop::new();
-        std::fs::create_dir_all(laptop.mailbox(unreadable)).unwrap();
+        laptop.make_unreadable(unreadable);
 
         laptop.host_until(&format!("{member} sent beside {unreadable}"), || {
             laptop.count(herd, kind, member) == 1
@@ -368,4 +387,19 @@ fn a_job_that_fails_or_panics_is_begun_again_while_the_other_goes_on() {
 
     assert!(failing.load(Ordering::SeqCst) >= 3);
     assert!(panicking.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
+fn a_machine_that_shares_and_follows_no_herd_reads_none_of_the_others_herds() {
+    let laptop = Laptop::new();
+    let config = laptop.root.path().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("follow = []\n{text}")).unwrap();
+    let asked = laptop.ask("alpha", "pr-7", "hi", Some("laptop"));
+
+    laptop.host_until("published", || !laptop.bodies("zeta").is_empty());
+
+    assert_eq!(laptop.answers("alpha", asked), Vec::<i64>::new());
+    assert_eq!(laptop.count("alpha", "member_set", "pr-7"), 0);
+    assert!(laptop.herdr.prompts().is_empty());
 }
