@@ -1404,12 +1404,14 @@ fn herd_checks(paths: &Paths, only: Option<&str>, runs: &Runs) -> Vec<Check> {
             }
             _ => {}
         }
+        // Nobody else on the authority this machine joined sees a herd it doesn't share (D508).
+        let private = local.joined() && !local.shared.contains_key(&herd);
         if let Ok(people @ 2..) = people
-            && !crate::herd::guards_by_credentials(paths, &herd).unwrap_or(false)
+            && !private
         {
-            checks.push(shared_host_credentials(paths, &herd, people));
-        }
-        if let Ok(people @ 2..) = people {
+            if !crate::herd::guards_by_credentials(paths, &herd).unwrap_or(false) {
+                checks.push(shared_host_credentials(paths, &herd, people));
+            }
             checks.extend(literal_account(paths, &herd, people));
         }
         let faults = crate::herd::gh_account::faults(paths, &local, &herd);
@@ -10746,9 +10748,13 @@ mod tests {
     }
 
     fn herd_pushing_as(m: &Machine, push: &str) {
-        let repo = m.herd("h");
+        named_herd_pushing_as(m, "h", push);
+    }
+
+    fn named_herd_pushing_as(m: &Machine, herd: &str, push: &str) {
+        let repo = m.herd(herd);
         m.herd_file(
-            "h",
+            herd,
             &format!(
                 "repo = {:?}\n[template.issue]\nparams = []\n\
                  prompt = \"Push with `GH_TOKEN=$(gh auth token --user {push}) git push`.\"\n\
@@ -10779,6 +10785,47 @@ mod tests {
                     file.display()
                 )
             ]
+        );
+    }
+
+    /// The names of `m`'s checks that warn of how many people share its authority.
+    fn warned_of_people(m: &Machine, herd: Option<&str>) -> Vec<String> {
+        let checks = m.checks(herd, &herdr()).unwrap().into_iter();
+        let warned = checks.filter(|c| c.detail.contains("people share this authority"));
+        warned.map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn on_a_joined_machine_only_a_shared_herd_is_warned_of_the_authoritys_people() {
+        let m = machine(&ALL);
+        named_herd_pushing_as(&m, "team", "acme");
+        named_herd_pushing_as(&m, "solo", "acme");
+        let config = m.paths().config_dir().to_path_buf();
+        let people = crate::test_fakes::cloud_people();
+        let _remote = crate::test_fakes::RemoteAuthority::hosting(&config, people, "p-alice");
+        let url = crate::config::hosted_authority(&m.config())
+            .unwrap()
+            .unwrap();
+        let joined = format!("authority = {url:?}\n{CONFIG}[shared]\nteam = true\n");
+        std::fs::write(m.config(), joined).unwrap();
+
+        let of_team = ["herd team people", "herd team prompt names acme"];
+        assert_eq!(warned_of_people(&m, None), of_team);
+        assert_eq!(warned_of_people(&m, Some("team")), of_team);
+        assert_eq!(warned_of_people(&m, Some("solo")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_herd_on_a_machine_that_serves_is_warned_of_the_authoritys_people() {
+        let m = machine(&ALL);
+        herd_pushing_as(&m, "acme");
+        add_people(&m, &["bob"]);
+        let serves = format!("{CONFIG}[authority]\nlisten = \"127.0.0.1:7443\"\n");
+        std::fs::write(m.config(), serves).unwrap();
+
+        assert_eq!(
+            warned_of_people(&m, None),
+            ["herd h people", "herd h prompt names acme"]
         );
     }
 
