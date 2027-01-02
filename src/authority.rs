@@ -3011,6 +3011,7 @@ fn c() {}
         ("main.rs", "run_host"),
         ("main.rs", "sharing_of"),
         ("share.rs", "publishing"),
+        ("share.rs", "listed_now"),
         // The names granted in the herds this host publishes (D510).
         ("grants.rs", "of"),
         ("main.rs", "refuse_before_conversion"),

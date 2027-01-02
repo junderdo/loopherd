@@ -2142,9 +2142,11 @@ fn shown_why(request: &SpawnRequest, why: &str) -> String {
         return why.into();
     };
     let worktree = worktree_path(&request.repo, slug);
+    // A name ends at the `/` of a branch, but not at the `-` that stands for it in the path.
+    let shown = worktree_path(&request.repo, &private_names::quoted(slug));
     why.replace(
         &worktree.display().to_string(),
-        &private_names::path(&worktree),
+        &private_names::path(&shown),
     )
 }
 

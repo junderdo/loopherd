@@ -32,7 +32,7 @@ pub use edit::{get, rewrite, set, unset};
 pub use files::{FileHerds, NewFiles};
 pub use keys::help as keys_help;
 pub use remove::{Records, Removal, remove};
-pub use rename::rename;
+pub use rename::{Steps, rename};
 pub use upgrade::{
     ByHand, Leftover, Members, NewTemplate, OnApply, Outcome, RepoEdit, RepoSetup, RoutedQueue,
     SQUASH_MERGE, Upgrade, WAYFINDING_SETUP, add_declined, lead_prompt_place, new_features,

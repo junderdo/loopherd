@@ -2592,3 +2592,34 @@ fn follow_refuses_a_name_of_this_machines_own_and_says_when_it_changes_nothing()
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("joined no authority"), "{err}");
 }
+
+#[test]
+fn a_private_herds_rename_stopped_once_its_file_moved_finishes_when_run_again() {
+    let laptop = with_a_private_herd(json!({}));
+    let herds = laptop.config().join("herds");
+    fs::rename(herds.join("mine.toml"), herds.join("fresh.toml")).unwrap();
+    let begun = json!({"old": "mine", "new": "fresh", "prompts": []});
+    fs::write(herds.join(".renaming.json"), begun.to_string()).unwrap();
+
+    let (out, err, code) = said(&laptop.run(&["herd", "rename", "mine", "fresh"], ""));
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!herds.join(".renaming.json").exists());
+}
+
+#[test]
+fn a_mistyped_herd_isnt_taken_for_one_another_machine_has() {
+    let laptop = with_a_private_herd(json!({})).synced();
+    for args in [
+        &["herd", "set", "mien", "max", "2"][..],
+        &["herd", "remove", "mien"],
+        &["herd", "rename", "mien", "fresh"],
+    ] {
+        let (_, err, code) = said(&laptop.run(args, ""));
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.contains("no herd mien here"), "{args:?}: {err}");
+        assert!(!err.contains("runs on the herd's host"), "{args:?}: {err}");
+    }
+    let (_, err, _) = said(&laptop.run(&["herd", "remove", "alpha"], ""));
+    assert!(err.contains("runs on the herd's host"), "{err}");
+}

@@ -67,6 +67,7 @@ pub(super) fn join_reaching(
         (None, None) => default_device_name()?,
     };
     let device = device.as_str();
+    let current_label = current.clone();
     if let Some(current) = current.filter(|current| current != device) {
         let relabelled: Vec<&str> = (join.members.values())
             .filter(|r| !r.retired && r.host.as_deref() == Some(current.as_str()))
@@ -191,6 +192,14 @@ pub(super) fn join_reaching(
     if !rejoined || paired.as_ref() != Some(&url) {
         place.forget_defined()?;
     }
+    // Asked through the pairing about to be replaced, as no list here names them.
+    let stopped = match &hosted {
+        Some(old) if !rejoined => Some((
+            old,
+            NoLongerPublished::ask(join, current_label.unwrap_or_default())?,
+        )),
+        _ => None,
+    };
     let kept = KeptToken {
         url: url.clone(),
         device: device.to_string(),
@@ -221,6 +230,9 @@ pub(super) fn join_reaching(
     let unshared = crate::config::set_joined_authority(&config, &url)?;
     crate::config::set_host(&config, device)?;
     writeln!(out, "joined {url} as {device}")?;
+    if let Some((old, stopped)) = stopped {
+        stopped.say(old, out)?;
+    }
     if !unshared.is_empty() {
         writeln!(
             out,
@@ -768,5 +780,52 @@ mod tests {
             );
         }
         assert!(pairings[0].is(&pairings[1]));
+    }
+}
+
+/// The herds here that a machine on the old `[authority] url` form published
+/// there until it joined another authority.
+#[derive(Default)]
+struct NoLongerPublished {
+    herds: Vec<String>,
+    /// Those the authority didn't answer for.
+    untold: Vec<String>,
+}
+
+impl NoLongerPublished {
+    fn ask(join: &Join, label: String) -> Result<NoLongerPublished> {
+        use crate::authority::Herds;
+        let (config, state) = (join.config_dir.to_path_buf(), join.state.to_path_buf());
+        let own = crate::addressed::OwnHerds::new(config, state, label);
+        let mut told = NoLongerPublished::default();
+        for herd in crate::herd::FileHerds::new(join.config_dir).names()? {
+            match own.shares(&herd) {
+                Ok(true) => told.herds.push(herd),
+                Ok(false) => {}
+                Err(_) => told.untold.push(herd),
+            }
+        }
+        Ok(told)
+    }
+
+    fn say(&self, old: &str, out: &mut dyn Write) -> Result<()> {
+        if !self.herds.is_empty() {
+            writeln!(
+                out,
+                "this machine no longer publishes {} to {old}, which keeps its copy; \
+                 `loopherd herd share <herd>` shares a herd on the authority joined now",
+                self.herds.join(", ")
+            )?;
+        }
+        if !self.untold.is_empty() {
+            writeln!(
+                out,
+                "couldn't ask whether it published {} to {old}; it publishes none of its herds \
+                 there any more, and `loopherd herd share <herd>` shares one on the authority \
+                 joined now",
+                self.untold.join(", ")
+            )?;
+        }
+        Ok(())
     }
 }

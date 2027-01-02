@@ -532,3 +532,33 @@ fn an_unfollow_makes_the_members_job_let_go_of_the_herd_and_leaves_the_publishin
         assert_eq!(publishing.count(), 1, "{ever:?}");
     }
 }
+
+#[test]
+fn a_herd_taken_off_the_list_is_let_go_of_while_another_goes_on_being_published() {
+    let laptop = Laptop::new();
+    let config = laptop.root.path().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}mine = true\n")).unwrap();
+    let open = |herd: &str| {
+        let job = format!("publishing {herd}");
+        laptop.follows.lock().unwrap().now.contains(&job)
+    };
+    let delisted = Cell::new(false);
+
+    laptop.host_until("mine let go of", || {
+        if !delisted.get() && open("mine") && open("zeta") {
+            crate::config::remove_share(&config, "mine").unwrap();
+            delisted.set(true);
+        }
+        delisted.get() && !open("mine")
+    });
+
+    assert!(
+        laptop
+            .follows
+            .lock()
+            .unwrap()
+            .ever
+            .contains(&"publishing zeta".into())
+    );
+}

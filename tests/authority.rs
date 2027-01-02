@@ -5171,3 +5171,105 @@ fn a_running_host_lets_go_of_an_unfollowed_herd_so_requests_to_it_there_are_refu
     assert_eq!(code, Some(0), "{out}{err}");
     until("alpha", true);
 }
+
+/// Makes `repo` in `machine`'s folder a repo with a commit, and its own origin so that
+/// nothing leaves this machine; returns what runs `init --herd <herd>` in it.
+fn init_in_a_repo(machine: &Machine) -> impl Fn(&str) -> (String, String, Option<i32>) + '_ {
+    let repo = machine.0.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let commit = "-c user.name=t -c user.email=t@example.com commit -q --allow-empty -m made";
+    for args in ["init -q", commit, "remote add origin .", "fetch -q origin"] {
+        let args = args.split(' ');
+        let made = Command::new("git").args(args).current_dir(&repo).status();
+        assert!(made.unwrap().success());
+    }
+    move |herd| {
+        let args = ["init", "--herd", herd, "--no-github", "--tracker", "local"];
+        let args = [&args[..], &["--check", "true"]].concat();
+        let init = machine.loopherd(&args).current_dir(&repo).output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+        (text(&init.stdout), text(&init.stderr), init.status.code())
+    }
+}
+
+#[test]
+fn a_shared_herds_old_name_can_be_used_again_here_and_a_followed_ones_cant() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let hosting = hosting_on(&laptop, &desktop, &url);
+    let other = Machine::new();
+    std::fs::create_dir_all(other.config().join("herds")).unwrap();
+    define(&other, "mine");
+    join_from(&other, &desktop, &url);
+    // Before it ever synced, so only the authority's list tells.
+    let (_, err, code) = other.run_loopherd(&["herd", "rename", "mine", "alpha"], "");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("this machine follows a herd alpha"), "{err}");
+
+    drop(hosting);
+    let renamed = |old: &str, new: &str| {
+        let (out, err, code) = laptop.run_loopherd(&["herd", "rename", old, new], "");
+        assert_eq!(code, Some(0), "{old} to {new}: {out}{err}");
+    };
+    renamed("alpha", "gamma");
+    renamed("gamma", "alpha");
+
+    // Once its host synced the old name too, as a herd gone.
+    let _hosting = start_hosting(&laptop);
+    renamed("alpha", "gamma");
+    let cursors = laptop.state().join("authority/cursors");
+    let synced = || {
+        let places = std::fs::read_dir(&cursors).into_iter().flatten();
+        places
+            .flatten()
+            .any(|place| place.path().join("alpha").exists())
+    };
+    let start = Instant::now();
+    while !synced() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never synced");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    renamed("gamma", "alpha");
+    let (out, err, code) = laptop.run_loopherd(&["herd", "remove", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let (out, err, code) = init_in_a_repo(&laptop)("alpha");
+    assert_eq!(code, Some(0), "{out}{err}");
+    let private = "alpha is private to this machine; `loopherd herd share alpha` publishes it to";
+    assert!(out.contains(private), "{out}");
+}
+
+#[test]
+fn a_conversion_leaves_out_a_herd_another_device_publishes_and_says_to_rename_it() {
+    let desktop = Machine::new();
+    // What the device tower published, before this `serve` started.
+    let logs = log_of(&desktop, "beta").parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&logs).unwrap();
+    let defined =
+        serde_json::json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+    let line = serde_json::json!({"write_id": "tower-adopt-1", "body": defined});
+    for herd in ["beta", "gamma"] {
+        std::fs::write(log_of(&desktop, herd), format!("{line}\n")).unwrap();
+    }
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+
+    let (_hosting, said) = hosting_until(&laptop, "sharing herds of this machine's");
+
+    assert!(said.contains("alpha = true"), "{said}");
+    assert!(said.contains("tower publishes a herd beta"), "{said}");
+    let rename = "`loopherd herd rename beta <name>`";
+    assert!(said.contains(rename), "{said}");
+    assert!(!said.contains("herd share beta`"), "{said}");
+    let config = config_of(&laptop);
+    let shared = config.split_once("[shared]\n").unwrap().1;
+    assert_eq!(shared.trim(), "alpha = true", "{config}");
+
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "gamma"], "");
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("tower publishes a herd gamma"), "{err}");
+    assert!(laptop.config().join("herds/alpha.toml").exists());
+}

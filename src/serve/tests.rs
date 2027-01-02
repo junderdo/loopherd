@@ -7246,3 +7246,42 @@ fn a_feed_sent_to_an_away_laptops_herd_is_refused_and_runs_once_when_sent_again_
     assert_eq!(runs().trim(), "ran");
     assert_eq!(answers(&*log), [Some(0)]);
 }
+
+#[test]
+fn joining_another_url_from_the_old_form_names_the_herds_no_longer_published() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    for reachable in [true, false] {
+        let old_dir = TempDir::new().unwrap();
+        let old_log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let old = serve_with_token(old_dir.path(), old_log.clone(), TOKEN);
+        let old_url = format!("https://{}", old.addrs()[0]);
+        let laptop = TempDir::new().unwrap();
+        for herd in ["alpha", "beta"] {
+            define_herd(laptop.path(), herd);
+        }
+        let _ = trust(dir.path()).revoke("laptop-2");
+        let (joined, _) = joining(&old, laptop.path(), &[], &typed_code(&old_dir));
+        joined.unwrap();
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        old_log
+            .append("alpha", "laptop-2-adopt-1", defined)
+            .unwrap();
+        let config = laptop.path().join("config.toml");
+        let old_form = format!("host = \"laptop-2\"\n[authority]\nurl = \"{old_url}\"\n");
+        std::fs::write(&config, old_form).unwrap();
+        if !reachable {
+            trust(old_dir.path()).revoke("laptop-2").unwrap();
+        }
+
+        let (joined, said) = joining(&running, laptop.path(), &[], &typed_code(&dir));
+
+        joined.unwrap();
+        let named = match reachable {
+            true => format!("no longer publishes alpha to {old_url}"),
+            false => format!("whether it published alpha, beta to {old_url}"),
+        };
+        assert!(said.contains(&named), "{said}");
+        assert_eq!(said.contains("beta"), !reachable, "{said}");
+    }
+}

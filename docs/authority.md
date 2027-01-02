@@ -406,7 +406,8 @@ a phone message to `alpha` is claimed and answered under that name, whichever
 of this machine's shepherds does it.
 
 **Two herds with one name.** `init` and `herd rename` refuse a followed
-herd's name. If a followed herd and a herd file here still come to share one,
+herd's name. The old name of a herd this machine shared and has since renamed
+or removed is free again. If a followed herd and a herd file here still come to share one,
 the one this machine had first is used, and `loopherd doctor` fails
 `herd <name> clash`, naming both. Joining an authority again after leaving it
 counts as new, so a herd made here in between is the one used.
@@ -1166,7 +1167,9 @@ the herd's own.
 
 If it stops partway it says whether anything went up. If nothing did, the
 herd is private again. Otherwise `loopherd host` goes on sending the rest,
-and running the command again waits for it.
+and running the command again waits for it. While the authority has the
+command wait out a rate limit, `loopherd host` goes on publishing the other
+shared herds.
 
 `config.toml` lists what this machine shares, each herd with when you shared
 it:
@@ -1221,7 +1224,12 @@ An older `join --host` wrote `[authority] url`, and `loopherd host` then
 published each herd on the machine. After the update it rewrites that form and
 prints what it wrote: `authority = "<url>"`, `follow = []`, and in `[shared]`
 each herd here that this machine already publishes, as `true`. A herd it
-never published becomes private, and is named with the command that shares it.
+never published becomes private, and is named with the command that shares it,
+or, where another device publishes a herd of its name, with the one that
+renames it. Your comments in the `[authority]` table stay.
+
+Joining another authority instead, from that form, stops publishing those
+herds: `join` names them, or the herds it couldn't ask the old authority about.
 
 A herd it published whose herd file is gone here is removed on the authority
 first, and named.

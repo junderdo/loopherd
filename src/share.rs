@@ -118,11 +118,15 @@ enum Published {
     Listed,
 }
 
+/// Herds a conversion leaves private, each with who else publishes one of its
+/// name there, if anyone does.
+pub type LeftPrivate = BTreeMap<String, Option<String>>;
+
 /// What [`Serving::convert`] wrote: every herd defined here, by what it is now.
 #[derive(Debug, PartialEq)]
 pub struct Converted {
     pub shared: BTreeSet<String>,
-    pub private: Vec<String>,
+    pub private: LeftPrivate,
     /// The herds `[shared]` listed for another authority, now off it.
     pub set_aside: Vec<String>,
 }
@@ -172,10 +176,12 @@ impl Serving {
                 *self.published.lock().unwrap() = Published::Listed;
                 return Ok(None);
             }
-            ServeList::Left => private.extend(std::mem::take(&mut shared)),
+            ServeList::Left => {
+                let left = std::mem::take(&mut shared).into_iter();
+                private.extend(left.map(|herd| (herd, None)));
+            }
             ServeList::Never => {}
         }
-        private.sort();
         let set_aside = crate::config::start_sharing(&config, &shared)?;
         *self.published.lock().unwrap() = Published::Listed;
         Ok(Some(Converted {
@@ -186,14 +192,15 @@ impl Serving {
     }
 
     /// The herds defined here that `log` holds as published by `serve`, and the others.
-    fn published_to(&self, log: &dyn HerdLog) -> Result<(BTreeSet<String>, Vec<String>)> {
+    fn published_to(&self, log: &dyn HerdLog) -> Result<(BTreeSet<String>, LeftPrivate)> {
         let listed = log.herds().map_err(|e| anyhow!(e))?;
-        let (mut shared, mut private) = (BTreeSet::new(), vec![]);
+        let (mut shared, mut private) = (BTreeSet::new(), BTreeMap::new());
         for herd in self.definitions.names()? {
             let whose = requests::whose(&Writer::Authority, log, &listed, &herd);
             match whose.map_err(|e| anyhow!(e))? {
                 Whose::Own => drop(shared.insert(herd)),
-                Whose::Another(_) | Whose::Nobodys => private.push(herd),
+                Whose::Another(publisher) => drop(private.insert(herd, Some(publisher))),
+                Whose::Nobodys => drop(private.insert(herd, None)),
             }
         }
         Ok((shared, private))
@@ -364,12 +371,25 @@ impl Sharing {
     /// Held for each write of a shared herd's state, so `loopherd host` and a
     /// command publishing one herd never number their events alike.
     pub fn publishing(&self) -> Result<Lock> {
-        let path = self.state.join("authority").join("publish.lock");
-        let dir = path.parent().unwrap_or(&self.state);
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+        hold_publishing(&self.state)
     }
+}
+
+/// What `[shared]` lists on the machine of `paths`, with [`Sharing::publishing`]
+/// held so that no command shares another herd meanwhile.
+pub fn listed_now(paths: &crate::herd::Paths) -> Result<(Lock, BTreeMap<String, Share>)> {
+    let held = hold_publishing(&paths.state)?;
+    let shares = crate::config::shares(&paths.config_dir().join("config.toml"))?;
+    Ok((held, shares))
+}
+
+/// [`Sharing::publishing`] of the machine whose state is in `state`.
+fn hold_publishing(state: &Path) -> Result<Lock> {
+    let path = state.join("authority").join("publish.lock");
+    let dir = path.parent().unwrap_or(state);
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+    Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
 }
 
 /// `$STATE/authority/host.json`: what the running `loopherd host` shares
@@ -582,8 +602,15 @@ pub fn cut(
                 let sent = list(&folded["mailboxes"][&name]);
                 // A log that dropped its oldest entries still numbers the rest from the first (D509).
                 let start = crate::herd_state::mailboxes::start(folded, &name);
+                let as_held = |entry: &&Value| {
+                    run_at(time(&entry["at"])).is_some_and(|run| run.goes == Goes::AsHeld)
+                };
+                let as_held = written.iter().filter(as_held).count();
                 let goes_up = |entry: &Value| goes_up(time(&entry["at"]));
-                let going = entries_going(written, sent, start, share, &goes_up);
+                let going = match sent.is_empty() {
+                    true => entries_after_dropped(written, start, as_held, &goes_up),
+                    false => entries_going(written, sent, start, share, &goes_up),
+                };
                 let others = |entry: &&Value| {
                     run_at(time(&entry["at"])).is_none_or(|run| !run.own)
                         && !goes_up(entry)
@@ -663,6 +690,23 @@ fn retired_as(mut held: Value, run: &Value) -> Value {
     held
 }
 
+/// The mailbox that brings a log that dropped all `start` entries it was sent
+/// in step with `written`, `as_held` of whose entries are of runs that went up
+/// before and no longer do. The log dropped those first, as they are the
+/// oldest, so only what it dropped beyond them is of what `goes_up` now.
+/// Entries the log dropped stand as `null`, as only their number counts.
+fn entries_after_dropped(
+    written: &[Value],
+    start: usize,
+    as_held: usize,
+    goes_up: &dyn Fn(&Value) -> bool,
+) -> Vec<Value> {
+    let going = written.iter().filter(|entry| goes_up(entry));
+    (std::iter::repeat_n(Value::Null, start))
+        .chain(going.skip(start.saturating_sub(as_held)).cloned())
+        .collect()
+}
+
 /// The mailbox that brings a log holding `sent`, its entries from `start` on,
 /// in step with `written`: what `goes_up`, and what the log holds already.
 /// Entries the log dropped may stand as `null`, as only their number counts.
@@ -675,7 +719,7 @@ fn entries_going(
 ) -> Vec<Value> {
     let holds = |entries: &[Value]| {
         let from_start = entries.get(start..);
-        !sent.is_empty() && from_start.is_some_and(|rest| rest.starts_with(sent))
+        from_start.is_some_and(|rest| rest.starts_with(sent))
     };
     if holds(written) {
         let (up, since) = written.split_at(start + sent.len());
@@ -684,7 +728,7 @@ fn entries_going(
     }
     let kept = |entry: &&Value| goes_up(entry) || sent.contains(entry);
     let kept: Vec<Value> = written.iter().filter(kept).cloned().collect();
-    if sent.is_empty() || share == Share::Whole || holds(&kept) {
+    if share == Share::Whole || holds(&kept) {
         return kept;
     }
     // What stayed here lies between the entries the log holds, and some of
@@ -752,7 +796,7 @@ mod tests {
         let (dir, log) = desk();
         let wrote = Serving::new(dir.path()).convert(&log).unwrap().unwrap();
         assert_eq!(wrote.shared, ["alpha".to_string()].into());
-        assert_eq!(wrote.private, ["beta"]);
+        assert_eq!(wrote.private, [("beta".to_string(), None)].into());
         assert_eq!(wrote.set_aside, Vec::<String>::new());
         let listed = "shared_on = \"serve\"\n\n[shared]\nalpha = true\n";
         assert_eq!(text(&dir), listed);
@@ -807,7 +851,7 @@ mod tests {
         let serving = Serving::new(dir.path());
         let wrote = serving.convert(&log).unwrap().unwrap();
         assert_eq!(wrote.shared, ["alpha".to_string()].into());
-        assert_eq!(wrote.private, ["beta"]);
+        assert_eq!(wrote.private, [("beta".to_string(), None)].into());
         assert_eq!(wrote.set_aside, ["beta"]);
         assert_eq!(shared(&serving), ["alpha"]);
 
@@ -815,7 +859,10 @@ mod tests {
         let empty = InProcessLog::new(crate::herd_state::fold);
         let wrote = Serving::new(dir.path()).convert(&empty).unwrap().unwrap();
         assert!(wrote.shared.is_empty());
-        assert_eq!(wrote.private, ["alpha", "beta"]);
+        assert_eq!(
+            wrote.private,
+            [("alpha".to_string(), None), ("beta".to_string(), None)].into()
+        );
         assert_eq!(wrote.set_aside, ["beta"]);
     }
 
@@ -836,7 +883,10 @@ mod tests {
         assert_eq!(shared(&serving), Vec::<String>::new());
         let wrote = serving.convert(&log).unwrap().unwrap();
         assert!(wrote.shared.is_empty());
-        assert_eq!(wrote.private, ["alpha", "beta"]);
+        assert_eq!(
+            wrote.private,
+            [("alpha".to_string(), None), ("beta".to_string(), None)].into()
+        );
         assert_eq!(wrote.set_aside, ["beta"]);
         assert_eq!(shared(&serving), Vec::<String>::new());
     }

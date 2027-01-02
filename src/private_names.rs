@@ -119,6 +119,15 @@ impl Answer {
                 names.members.insert(record.name.clone());
             }
         }
+        // A lead whose record is gone may have left its files, which name it.
+        for herd in &names.herds {
+            if let Ok(lead) = crate::lead::lead_name(herd)
+                && !entries.contains_key(&lead)
+                && self.authority.ledger().held_elsewhere(&lead).is_none()
+            {
+                names.members.insert(lead);
+            }
+        }
         followed.retain(|worktree| !names.worktrees.contains(worktree));
         names.public.extend(followed);
         names.files = (names.herds.iter())

@@ -1763,10 +1763,26 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
                 action: HerdAction::Remove { .. } | HerdAction::Rename { .. }
             }
         ) && place.lists(herd);
-        if unfinished || is_own(herd) {
+        // So is a private one's rename whose file moved, which left nothing under its name.
+        let moved = || -> Result<bool> {
+            Ok(matches!(
+                command,
+                Command::Herd {
+                    action: HerdAction::Rename { .. }
+                }
+            ) && !place.follows(herd)
+                && own.herds().unfinished_rename(herd)?.is_some())
+        };
+        if unfinished || is_own(herd) || moved()? {
             return whole(own);
         }
         place.refuse_unfollowed(herd)?;
+        if let Some(name) = host_only(command)
+            && place.knows_its_authority()
+            && !place.follows(herd)
+        {
+            bail!("no herd {herd} here; `{name}` of another machine's runs on that one (D277)");
+        }
         return Ok(Route::Joined);
     }
     match command {
@@ -3321,16 +3337,18 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                     if let Some(share) = served {
                         config::set_share(&config_of(&paths), &new, share)?;
                     }
-                    match &publishing {
-                        Some(publishing) => publishing.renames_to(&new),
-                        None => Ok(()),
-                    }
+                    Ok(())
+                };
+                let moved = || match &publishing {
+                    Some(publishing) => publishing.renamed_to(&new),
+                    None => Ok(()),
+                };
+                let steps = herd::Steps {
+                    moving: &moving,
+                    moved: &moved,
                 };
                 let ledger = authority.ledger_mut();
-                let lines = herd::rename(&paths, &CliHerdr, ledger, &stores, &old, &new, &moving);
-                if lines.is_err() && stores.herds().stored(&old)?.is_some() {
-                    share::command::forget_renaming(&paths.state, &old)?;
-                }
+                let lines = herd::rename(&paths, &CliHerdr, ledger, &stores, &old, &new, &steps);
                 if served.is_some() {
                     let gone = match lines.is_err() && stores.herds().stored(&old)?.is_some() {
                         true => &new,
@@ -6933,8 +6951,8 @@ fn say_converted(config: &Path, converted: &share::Converted) {
             listed.join(", ")
         ),
     }
-    for herd in private {
-        println!("{}", left_private(herd));
+    for (herd, publisher) in private {
+        println!("{}", left_private(herd, publisher.as_deref()));
     }
 }
 
@@ -6981,12 +6999,19 @@ fn convert_serving(
     }
 }
 
-/// Says that `herd`, which a conversion found unpublished, is private.
-fn left_private(herd: &str) -> String {
-    format!(
-        "{herd} isn't published from here, so it is private; \
-         `loopherd herd share {herd}` shares it"
-    )
+/// Says that `herd`, which a conversion found unpublished from here, is
+/// private, and how to share it where `publisher` may publish one of its name.
+fn left_private(herd: &str, publisher: Option<&str>) -> String {
+    match publisher {
+        None => format!(
+            "{herd} isn't published from here, so it is private; \
+             `loopherd herd share {herd}` shares it"
+        ),
+        Some(publisher) => format!(
+            "{publisher} publishes a herd {herd} there, so the one here is private; to share \
+             it, first give it another name with `loopherd herd rename {herd} <name>`"
+        ),
+    }
 }
 
 /// `why` without its rest that names a temp file, another one at each try.
@@ -7321,8 +7346,8 @@ impl Conversion<'_> {
                 false => shared.join(", "),
             }
         );
-        for herd in private {
-            println!("{}", left_private(&herd));
+        for (herd, publisher) in private {
+            println!("{}", left_private(&herd, publisher.as_deref()));
         }
         Tried::Converted
     }
@@ -7343,7 +7368,7 @@ impl Conversion<'_> {
         let mut told = OnAuthority::default();
         let grants = self.grants()?;
         for herd in &defined {
-            match whose(herd)? {
+            let publisher = match whose(herd)? {
                 requests::Whose::Own => {
                     match self.removing.contains(herd) {
                         true => told.removed.push(herd.clone()),
@@ -7351,14 +7376,18 @@ impl Conversion<'_> {
                     }
                     continue;
                 }
-                requests::Whose::Another(_) => grants.doubt(herd)?,
+                requests::Whose::Another(publisher) => {
+                    grants.doubt(herd)?;
+                    Some(publisher)
+                }
                 // A host before this kept the names of private herds too.
                 requests::Whose::Nobodys => {
                     self.hosting.forget(herd);
                     grants.leave_out(herd)?;
+                    None
                 }
-            }
-            told.private.push(herd.clone());
+            };
+            told.private.insert(herd.clone(), publisher);
         }
         if self.others.0 != pairing.device {
             self.others = (pairing.device.clone(), BTreeSet::new());
@@ -7404,7 +7433,7 @@ impl Conversion<'_> {
         let mirror =
             host_loop::mirror::Mirror::new(&authority, &pairing.log, &self.paths.home, device)
                 .sharing(Some(sharing.clone()));
-        let _held = sharing.publishing()?;
+        mirror.hold()?;
         let defined = self.paths.definitions.names()?;
         for herd in herds {
             if defined.contains(herd) && !self.removing.contains(herd) {
@@ -7435,7 +7464,7 @@ struct OnAuthority {
     /// Defined here, and published from here already.
     published: Vec<String>,
     /// Defined here, and not.
-    private: Vec<String>,
+    private: share::LeftPrivate,
     /// Published from here and not removed since, but defined here no more,
     /// or only by a herd made since its removal was begun.
     removed: Vec<String>,
@@ -8268,7 +8297,8 @@ fn init_or_diff(args: InitArgs, authority: Result<EmbeddedAuthority>) -> Result<
 
 /// Fails when this machine follows a herd `name` on the authority it joined,
 /// since one of its own couldn't be told apart (D508 item 7): as last synced,
-/// or as the authority lists its herds now, when it answers.
+/// or as the authority lists its herds now, when it answers. One published
+/// from here and since removed, or renamed, leaves its name free.
 ///
 /// On a machine that serves, when a device publishes one there, as last logged.
 fn refuse_followed_name(name: &str) -> Result<()> {
@@ -8276,13 +8306,28 @@ fn refuse_followed_name(name: &str) -> Result<()> {
         return refuse_served_name(name);
     };
     let place = joined::Place::from_env()?;
-    let listed = || -> Result<Vec<String>> {
-        let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
-        Ok(herd_log::HerdLog::herds(&serve::joined(&config)?.log)?)
+    let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+    let listed = || -> Result<(serve::Joined, bool)> {
+        let pairing = serve::joined(&config)?;
+        let herds = herd_log::HerdLog::herds(&pairing.log)?;
+        Ok((pairing, herds.iter().any(|herd| herd == name)))
     };
     let new = !place.defines(name) && place.may_follow(name);
-    let lists = || listed().is_ok_and(|herds| herds.iter().any(|herd| herd == name));
-    if place.follows(name) || (new && lists()) {
+    let follows = place.follows(name);
+    let taken = match follows || new {
+        false => false,
+        true if follows && !place.saw_removed(name) => true,
+        true => match listed() {
+            Ok((pairing, true)) => !removed_from_here(&pairing, name)
+                .with_context(|| format!("ask {} whose its herd {name} is", joined.url))?,
+            Ok((_, false)) => follows,
+            Err(_) => {
+                let device = serve::paired_device(&config);
+                follows && !device.is_some_and(|device| place.saw_removed_by(name, &device))
+            }
+        },
+    };
+    if taken {
         bail!(
             "refused: this machine follows a herd {name} on {}; pick another name, or stop \
              following that one (`loopherd authority unfollow {name}`)",
@@ -8290,6 +8335,14 @@ fn refuse_followed_name(name: &str) -> Result<()> {
         );
     }
     place.forget_unfollowed(name)
+}
+
+/// Whether the herd `name` that the authority lists was last published by this
+/// machine, and is removed there.
+fn removed_from_here(pairing: &serve::Joined, name: &str) -> Result<bool> {
+    let publisher = host_loop::requests::last_publisher(&pairing.log, name)?;
+    Ok(publisher == Some(Writer::Device(pairing.device.clone()))
+        && herd_log::HerdLog::snapshot(&pairing.log, name)?.state["herd"].is_null())
 }
 
 /// What `read` finds in the log of this machine's own `serve`, asked of it
