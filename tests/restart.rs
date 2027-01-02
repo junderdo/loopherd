@@ -158,6 +158,7 @@ fn restart_wait_refuses_without_the_claim_self_restart_hands_it() {
         .env("XDG_STATE_HOME", state.path())
         .env("LOOPHERD_RESTART_WAITER_FD", "0")
         .env("PATH", "")
+        .env_remove("HERDR_PANE_ID")
         .output()
         .unwrap();
     assert!(!out.status.success());
