@@ -265,7 +265,7 @@ impl MembersHost<'_> {
         let mut said: Vec<String> = vec![];
         let mut pushed = PushedAgents::default();
         while !stop.load(Ordering::SeqCst) && !self.shares() {
-            let agents = pushed.read(self.desk.herdr);
+            let agents = pushed.read(self.desk.herdr, self.desk.authority.ledger());
             let Passed {
                 panes,
                 applied,

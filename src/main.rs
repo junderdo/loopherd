@@ -3370,15 +3370,20 @@ impl Here {
         let config = paths.config_dir().to_path_buf();
         let pairing = serve::joined(&config).context("refused: this machine isn't paired")?;
         let url = pairing.url.clone();
+        let mut agents = herdr::Herdr::agents_within(&CliHerdr, Duration::from_secs(5))
+            .ok()
+            .flatten();
+        if let Some(agents) = &mut agents {
+            let entries = EmbeddedAuthority::from_env()?.ledger().entries()?;
+            matching::follow_continued(&CliHerdr, agents, entries.values());
+        }
         Ok(Here {
             sharing: sharing_of(paths, &pairing),
             place: joined::Place::from_env()?,
             places: host_places(paths, &pairing.key),
             home: paths.home.clone(),
             people: Box::new(move || serve::people_of(&config, &url)),
-            agents: herdr::Herdr::agents_within(&CliHerdr, Duration::from_secs(5))
-                .ok()
-                .flatten(),
+            agents,
             pairing,
         })
     }

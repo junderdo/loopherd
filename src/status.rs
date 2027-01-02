@@ -835,14 +835,20 @@ fn label_aged(member: &Member, aged: bool) -> String {
         true => format!(" {minutes}m"),
         false => String::new(),
     };
+    let mismatch = |status: String| match member.session_mismatch {
+        true => format!("{status}, {SESSION_MISMATCH}"),
+        false => status,
+    };
     match (member.retired.as_deref(), member.gone) {
         (Some("unknown"), _) => "retired".into(),
         (Some(at), _) => format!("retired {at}"),
         (None, true) => "gone".into(),
-        (None, false) if let Some(host) = &member.host => match &member.unreachable_since {
-            Some(since) => crate::away::unreachable(host, since, member.host_out_of_date),
-            None => format!("on {host}"),
-        },
+        (None, false) if let Some(host) = &member.host => {
+            mismatch(match &member.unreachable_since {
+                Some(since) => crate::away::unreachable(host, since, member.host_out_of_date),
+                None => format!("on {host}"),
+            })
+        }
         (None, false) => {
             let status = match member.stalled {
                 _ if member.trust_dialog => TRUST_DIALOG.into(),
@@ -850,10 +856,7 @@ fn label_aged(member: &Member, aged: bool) -> String {
                 None if member.in_review => "in review".into(),
                 None => member.status.as_str().into(),
             };
-            let status = match member.session_mismatch {
-                true => format!("{status}, {SESSION_MISMATCH}"),
-                false => status,
-            };
+            let status = mismatch(status);
             match member.waiting {
                 Some(Waiting { kind, minutes }) => {
                     format!("{status}, {} waiting{}", kind.as_str(), age(minutes))
