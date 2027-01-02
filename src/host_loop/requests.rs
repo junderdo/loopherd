@@ -727,6 +727,12 @@ fn publisher(write_id: &str) -> Option<&str> {
         .or_else(|| numbered.strip_suffix("sync-"))
 }
 
+/// Whether `write_id` names an event of a herd's first publish, `<prefix>adopt-<n>`.
+pub fn adopts(write_id: &str) -> bool {
+    let numbered = write_id.trim_end_matches(|c: char| c.is_ascii_digit());
+    numbered.len() < write_id.len() && numbered.ends_with("adopt-")
+}
+
 /// The verbs that start or end a member, an owner's alone.
 const MEMBER_VERBS: [&str; 6] = ["add", "retire", "release", "restart", "note", "reap"];
 
