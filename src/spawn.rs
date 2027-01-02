@@ -1339,6 +1339,21 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_cuts_a_private_member_working_in_a_kept_worktree() {
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "topsecret", "bobby", "");
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = herdr().with_agent_at("bobby", "w2:p7", dir.path());
+
+        let found = crate::private_names::answering(&answer, || live_agent_in(&herdr, dir.path()));
+
+        match found.unwrap() {
+            Some(LiveAgent::Inside(who)) => assert_eq!(who, "[private] in pane w2:p7"),
+            _ => panic!("no agent in it"),
+        }
+    }
+
+    #[test]
     fn a_kept_worktree_a_live_agent_works_in_is_not_moved_to_origins_branch() {
         let root = tempfile::tempdir().unwrap();
         let repo = repo_with_origin(root.path());

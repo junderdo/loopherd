@@ -379,9 +379,39 @@ mod tests {
 
         let err = remove(&path, aside::remove).unwrap_err();
 
-        let pid = format!("(pid {})", std::process::id());
-        assert!(format!("{err:#}").contains(&pid), "{err:#}");
+        let pid = format!(" (pid {})", std::process::id());
+        let err = format!("{err:#}");
+        assert!(err.contains(&pid), "{err}");
         assert!(path.exists());
+
+        // A private herd called what Windows calls this process.
+        let (named, _) = err.split_once(&pid).unwrap();
+        let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        let word = named.trim_end_matches(".exe");
+        let herd = &word[word.rfind(|c| !in_name(c)).map_or(0, |at| at + 1)..];
+        assert!(!herd.is_empty(), "{err}");
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), herd, "bobby", "");
+        let cut = crate::private_names::answering(&answer, || remove(&path, aside::remove));
+        let cut = format!("{:#}", cut.unwrap_err());
+        let whole = format!("{herd}{}{pid}", &named[word.len()..]);
+        assert!(err.contains(&whole), "{err}");
+        assert!(cut.contains(&whole.replacen(herd, "[private]", 1)), "{cut}");
+        assert!(!cut.contains(&whole), "{cut}");
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_folder_no_clone_can_be_moved_in() {
+        let root = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(root.path(), "topsecret", "bobby", "");
+        let denied = std::io::Error::from_raw_os_error(5);
+
+        let said = crate::private_names::answering(&answer, || {
+            unwritable_root(&root.path().join("topsecret/pr"), &denied)
+        });
+
+        assert!(said.contains("[private] to move the clone aside"), "{said}");
+        assert!(!said.contains("topsecret"), "{said}");
     }
 
     #[test]

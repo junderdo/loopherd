@@ -3420,7 +3420,7 @@ fn has_ref(repo: &Path, name: &str) -> bool {
 }
 
 /// Overrides [`REMOTE_TIMEOUT`], in seconds.
-const TIMEOUT_VAR: &str = "LOOPHERD_GIT_TIMEOUT";
+pub(crate) const TIMEOUT_VAR: &str = "LOOPHERD_GIT_TIMEOUT";
 
 /// How long a call to origin may take before loopherd gives up on it.
 pub const REMOTE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -7886,6 +7886,191 @@ mod tests {
             ),
             "{said}"
         );
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_why_a_worktree_cant_be_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let theirs = root.path().join("machine/x");
+        let elsewhere = ["worktree", "add", "--quiet", "-b", "feat/x"];
+        git_in(&repo, &[&elsewhere[..], &[path_str(&theirs)]].concat());
+        let locked = linked_worktree(&repo, "feat/y");
+        let lock = ["worktree", "lock", "--reason", "machine has it"];
+        git_in(&repo, &[&lock[..], &[path_str(&locked)]].concat());
+        let used = linked_worktree(&repo, "feat/z");
+        let taken = |branch: &str, user: Option<&str>| {
+            let in_use = |_: &Path| user.map(String::from);
+            let run = || match plan_clear(&repo, None, Some(branch), Fate::Drop, &in_use) {
+                Ok(Plan::Taken(why)) => why.replace('\\', "/"),
+                other => panic!("{other:?}"),
+            };
+            answered("machine", "name", run)
+        };
+
+        let said = taken("feat/x", None);
+        assert!(
+            said.ends_with("/[private]/x, a worktree loopherd didn't make"),
+            "{said}"
+        );
+        assert!(!said.contains("machine"), "{said}");
+        let said = taken("feat/y", None);
+        assert!(said.ends_with(" is locked ([private] has it)"), "{said}");
+        let used = used.display().to_string().replace('\\', "/");
+        assert_eq!(
+            taken("feat/z", Some("name")),
+            format!("{used} is in use by [private]")
+        );
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_what_a_git_call_of_any_kind_says() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let clone = ensure_worktree(&repo, "feat/x", None).unwrap();
+        let borrowed = Borrowed::new(&repo, &clone).unwrap();
+        let gone = root.path().join("machine/gone");
+        // An object named on two lines is answered twice.
+        let twice = vec![("t".to_string(), "HEAD\nHEAD".to_string())];
+        let said = answered("machine", "name", || {
+            let said = [
+                super::git(&repo, &["rev-parse", "machine"]).map(drop),
+                checkout_root(&gone).map(drop),
+                merge_base(&repo, std::slice::from_ref(&gone), "main", "gone").map(drop),
+                checked_out_branch(&repo, &gone).map(drop),
+            ];
+            said.map(|failed| format!("{:#}", failed.unwrap_err()))
+                .join("\0")
+        });
+        let calls = [
+            "git rev-parse: ",
+            "git rev-parse --git-dir: ",
+            "git merge-base main gone: ",
+            "git symbolic-ref HEAD: ",
+        ];
+        for (said, call) in said.split('\0').zip(calls) {
+            assert!(said.starts_with(call), "{said}");
+            assert!(said.contains("[private]"), "{said}");
+            assert!(!said.contains("machine"), "{said}");
+        }
+
+        let moved = Borrowed {
+            clone: gone,
+            ..borrowed
+        };
+        // No commit, after one that has git look for the clone's objects.
+        let no_commit = ["HEAD", "--none"].map(|c| (c.to_string(), Some(c.to_string())));
+        for (call, run) in [
+            (
+                "git cat-file answered 2 of 1 refs: ",
+                &(|| moved.peeled(&repo, twice.clone()).map(drop)) as &dyn Fn() -> Result<()>,
+            ),
+            ("git rev-list: ", &|| {
+                moved.unreached(&repo, no_commit.to_vec(), &[]).map(drop)
+            }),
+        ] {
+            let said = answered("machine", "name", || format!("{:#}", run().unwrap_err()));
+            assert!(said.starts_with(call), "{said}");
+            assert!(said.contains("[private]"), "{said}");
+            assert!(!said.contains("machine"), "{said}");
+        }
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_name_from_a_failed_merge_and_an_ignored_file() {
+        let said = answered("machine", "name", || {
+            [
+                merge_tree_failure("git 2.50", "fatal: machine"),
+                merge_tree_failure("git 2.37", "fatal: --write-tree machine"),
+                unclean_in("!! notes/machine/x\0").unwrap(),
+            ]
+            .join("\n")
+        });
+
+        assert_eq!(
+            said,
+            "git merge-tree failed under git 2.50: fatal: [private]\n\
+             git merge-tree --write-tree, new in git 2.38, failed under git 2.37: \
+             fatal: --write-tree [private]\n\
+             ignored file notes/[private]/x"
+        );
+    }
+
+    #[test]
+    fn an_answer_cuts_a_private_folder_of_a_path_that_wont_move_or_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("machine/gone");
+        let said = answered("machine", "name", || {
+            format!("{:#}", set_aside(&gone).unwrap_err())
+        });
+        let said = said.replace('\\', "/");
+        assert!(said.starts_with("remove "), "{said}");
+        assert!(said.contains("/[private]/gone: "), "{said}");
+        assert!(!said.contains("machine"), "{said}");
+
+        std::fs::create_dir_all(&gone).unwrap();
+        let _refused = testing::refuse_copy_deletes();
+        let left = answered("machine", "name", || set_aside(&gone).unwrap().unwrap());
+        let left = left.replace('\\', "/");
+        assert!(left.contains("/[private]/gone was moved to "), "{left}");
+        assert!(left.contains("/[private]/gone.removing-"), "{left}");
+        assert!(!left.contains("machine"), "{left}");
+    }
+
+    #[cfg(unix)]
+    const FAILING_GIT: &str = "LOOPHERD_TEST_FAILING_GIT";
+
+    /// Nothing in a repo makes `git check-attr` fail, so a child's git fails it.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_cuts_a_private_name_from_a_failed_check_attr() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = crate::on_path("git").unwrap();
+        let script = format!(
+            "#!/bin/sh\nfor arg; do\nif [ \"$arg\" = check-attr ]; then\n\
+             echo 'no name on machine' >&2\nexit 1\nfi\ndone\nexec '{}' \"$@\"\n",
+            git.display()
+        );
+        crate::test_fakes::executable(&dir.path().join("git"), script);
+        let path = std::env::var_os("PATH").unwrap();
+        let first = std::iter::once(dir.path().to_path_buf());
+        let path = std::env::join_paths(first.chain(std::env::split_paths(&path))).unwrap();
+
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "worktree::tests::print_a_failed_check_attr_in_child",
+            ])
+            .env(FAILING_GIT, "1")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let said = stdout.lines().find_map(|l| l.strip_prefix("said: "));
+        let said = said.unwrap_or_else(|| panic!("{out:?}"));
+        assert!(said.starts_with("git check-attr failed under "), "{said}");
+        assert!(said.ends_with(": no [private] on [private]"), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn print_a_failed_check_attr_in_child() {
+        if std::env::var_os(FAILING_GIT).is_none() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        commit_file(&repo, "f", "x");
+        let said = answered("machine", "name", || {
+            match driven_paths_in_base(&repo, &[], "HEAD~1", "HEAD~1", "HEAD").unwrap() {
+                InBase::Unknown(why) => why,
+                _ => "it didn't fail".into(),
+            }
+        });
+        println!("said: {said}");
     }
 
     #[test]

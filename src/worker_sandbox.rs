@@ -309,13 +309,17 @@ fn judge(
             let own = settings(paths, name, herd, worktree)?;
             // A worktree not yet checked out has no project settings to read.
             let repo = herd::repo(paths, herd)?;
-            let loosened = loosenings(
-                &paths.user_claude_dirs(),
-                &paths.home,
-                worktree,
-                &repo,
-                &own,
-            );
+            let find = || {
+                let claude_dirs = paths.user_claude_dirs();
+                let loosened = loosenings(&claude_dirs, &paths.home, worktree, &repo, &own);
+                (loosened, exposure(paths, herd, worktree, &own))
+            };
+            // Found as warnings, they're said only of a worker that started.
+            let refuses = loosened_refusal(name, herd, credentials, worker.sandbox, "start", "");
+            let (loosened, exposure) = match refuses {
+                Some(_) => find(),
+                None => private_names::starting_in(worktree, find),
+            };
             let why = settings_loosen(&loosened);
             if !loosened.is_empty()
                 && let Some(refused) =
@@ -323,7 +327,6 @@ fn judge(
             {
                 return Err(NotStarted(refused).into());
             }
-            let exposure = exposure(paths, herd, worktree, &own);
             if let Some(why) = &exposure
                 && let Some(refused) =
                     loosened_refusal(name, herd, credentials, worker.sandbox, "start", why)
