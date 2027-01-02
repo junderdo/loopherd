@@ -142,7 +142,7 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
 
   ```bash
   scripts/trello label LH-<n> +ready-for-agent      # each ready card
-  scripts/trello comment LH-<n> "<what's missing>"  # each needs-spec card
+  scripts/trello comment LH-<n> '<what's missing>'  # each needs-spec card
   scripts/trello archive LH-<n>                     # <reason>: each stale card the human confirms
   ```
 
@@ -154,8 +154,9 @@ Backlog cards into members `lh-<n>` on `<type>/LH-<n>-<slug>`.
 
   Once a worker has claimed it, retire that worker instead.
 
-  Comment text is double-quoted with any `"`, `$`, `` ` `` or `\` inside
-  it escaped by a backslash.
+  Single-quote comment text, write an apostrophe in it as `'\''` and
+  escape nothing else: in double quotes, a `$(…)` or backtick in it would
+  run.
 
 ## Grilling
 
@@ -219,7 +220,7 @@ A grill runs in one of two modes (D132, D298), picked by the human with the
     ```bash
     loopherd retire --force --close grill-<n>
     scripts/trello move LH-<n> Backlog
-    scripts/trello comment LH-<n> "attended grill retired for a batch grill (D298)"
+    scripts/trello comment LH-<n> 'attended grill retired for a batch grill (D298)'
     ```
 
   - **The human has answered some**: ask them whether to say "batch the
@@ -522,11 +523,12 @@ as the herd's gh account, as Gotchas says for pushing.
 
      ```bash
      GH_TOKEN=$(gh auth token --user <account>) gh issue edit <n> -R junderdo/loopherd --add-label duplicate
-     GH_TOKEN=$(gh auth token --user <account>) gh issue close <n> -R junderdo/loopherd --comment "<approved text>"
+     GH_TOKEN=$(gh auth token --user <account>) gh issue close <n> -R junderdo/loopherd --comment '<approved text>'
      ```
 
    A needs-info comment is `gh issue comment <n> -R junderdo/loopherd
-   --body "<approved text>"`, as `<account>`.
+   --body '<approved text>'`, as `<account>`. Here and in the close above,
+   write an apostrophe in the text as `'\''` and escape nothing else.
 5. **Closing an accepted issue** is the card's PR merging, through
    `Fixes #<n>`. If it merged without that line, close the issue by hand
    with an approved comment naming the PR.

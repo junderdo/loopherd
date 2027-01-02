@@ -60,15 +60,17 @@ git over https still works. A `gh`
 token that expires (what `gh auth login` makes since gh 2.108) can't be
 renewed from inside the sandbox, as gh's own folders aren't writable
 there, so your broker has gh renew it outside, every 3 minutes (D512).
-It renews only one account: on a joined machine the one `[gh_accounts]`
+It renews two accounts: gh's active one, which a plain `gh` or `git fetch`
+uses, and your herd's. That is on a joined machine the one `[gh_accounts]`
 names for your herd, else the herd's `gh_account`, else the login its
-templates' `done` or `merged` checks name, else gh's active one. When gh and `git fetch` fail with HTTP 401, your
-broker isn't running, its renewal failed, which it notes in your mailbox
-for the shepherd, or your gh is using another account than the herd's, as
-a plain `gh` uses the active one: ask for `loopherd revive --name <you>`,
-or for the human to run `gh auth login`, or `gh auth switch` to the
-herd's account. With `gh auth login --no-expiring` the human gets a token
-that never needs this. The
+templates' `done` or `merged` checks name. Both are on github.com, or the
+server `GH_HOST` names; an account on another server isn't renewed. When gh
+and `git fetch` fail with HTTP 401, your broker isn't running, its renewal
+failed, which it notes in your mailbox for the shepherd, by account, or your
+gh is using a third account or another server: ask for
+`loopherd revive --name <you>`, or for the human to run `gh auth login`.
+With `gh auth login --no-expiring` the human gets a token that never needs
+this. The
 sandbox gives you no Unix sockets (Seatbelt on macOS; on Linux and WSL2,
 Claude Code's seccomp filter, where present), so `herdr`, an ssh agent and WSL2's Windows programs fail
 inside it (`Operation not permitted`), unless your herd sets

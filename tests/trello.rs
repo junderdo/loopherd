@@ -333,19 +333,19 @@ fn a_groom_batchs_archive_line_runs_as_written_with_its_reason_as_a_shell_commen
 }
 
 #[test]
-fn a_groom_batchs_double_quoted_comment_line_keeps_apostrophes_quotes_and_dollars() {
+fn a_groom_batchs_single_quoted_comment_line_keeps_its_text_as_is_running_nothing() {
     let board = Board::new(&[Card(3, "Backlog", &[], "")]);
 
     let output = run_line(
         &board,
-        r#"scripts/trello comment LH-3 "Doesn't say which \"file\" or \$HOME path to change""#,
+        r#"scripts/trello comment LH-3 'Doesn'\''t say which "file", $HOME path, $(echo ran) or `echo ran` to change'"#,
     );
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         board.writes(),
         [
-            r#"POST /cards/card3/actions/comments text=Doesn't say which "file" or $HOME path to change"#
+            r#"POST /cards/card3/actions/comments text=Doesn't say which "file", $HOME path, $(echo ran) or `echo ran` to change"#
         ]
     );
 }
