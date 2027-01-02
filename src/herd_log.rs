@@ -4,7 +4,7 @@
 //! snapshot to follow from.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -295,6 +295,45 @@ pub enum Followed {
 pub trait Follow: Send {
     /// The next event or catch-up, blocking until one comes.
     fn next(&mut self) -> Result<Followed, LogError>;
+
+    /// Ends this follow once `stop` is, even while [`Follow::next`] blocks.
+    fn stopped_by(&mut self, _stop: &FollowStop) {}
+}
+
+/// Stops a [`Follow`] from another thread.
+#[derive(Clone, Default)]
+pub struct FollowStop(Arc<Mutex<Stopping>>);
+
+#[derive(Default)]
+struct Stopping {
+    stopped: bool,
+    /// The follow's open connection.
+    connection: Option<std::net::TcpStream>,
+}
+
+impl FollowStop {
+    /// Stops the follow, closing its connection, so the authority no longer counts it.
+    pub fn stop(&self) {
+        let mut stopping = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        stopping.stopped = true;
+        if let Some(connection) = stopping.connection.take() {
+            let _ = connection.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        let stopping = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        stopping.stopped
+    }
+
+    /// Has a stop close `connection`, at once when it came already.
+    pub fn closes(&self, connection: std::net::TcpStream) {
+        let mut stopping = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match stopping.stopped {
+            true => drop(connection.shutdown(std::net::Shutdown::Both)),
+            false => stopping.connection = Some(connection),
+        }
+    }
 }
 
 /// A log held in this process's memory.

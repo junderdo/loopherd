@@ -96,6 +96,12 @@ pub trait Herds: Send + Sync {
     fn hosted_on(&self, _herd: &str) -> Option<&str> {
         None
     }
+    /// Held while a member or lead of `herd` starts on this machine, until the
+    /// ledger has it, so the machine doesn't stop following the herd
+    /// meanwhile; fails when it no longer follows it.
+    fn hold_start(&self, _herd: &str) -> Result<Held> {
+        Ok(Held::new(()))
+    }
     /// Whether `herd` has a definition; fails for a name that can't be a herd's.
     fn defines(&self, herd: &str) -> Result<bool>;
     /// Whether anything is where `herd`'s definition goes, without reading

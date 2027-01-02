@@ -1,7 +1,9 @@
 //! One `loopherd host` on a machine that shares a herd and runs a member of a followed one (D508 item 12).
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::bail;
@@ -11,10 +13,10 @@ use super::requests::{People, Requests, Writer};
 use super::{HostLoop, Job, MembersHost, run_jobs};
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd::Paths;
-use crate::herd_log::{HerdLog, InProcessLog};
+use crate::herd_log::{Follow, Followed, HerdLog, InProcessLog, LogError};
 use crate::herdr::events::Subscription;
 use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
-use crate::joined::{Dirs, Members};
+use crate::joined::{Dirs, Follows, Members};
 use crate::report::{Body, Entry, Kind};
 use crate::share::Sharing;
 use crate::subagent_view::screens::MAIN_VIEW;
@@ -38,6 +40,30 @@ struct Laptop {
     log: Arc<InProcessLog>,
     herdr: FakeHerdr,
     subscriber: FakeSubscriber,
+    follows: Arc<Mutex<Opened>>,
+}
+
+/// The follows both jobs opened, each as its job and herd.
+#[derive(Default)]
+struct Opened {
+    ever: Vec<String>,
+    now: BTreeSet<String>,
+}
+
+/// A follow that hears nothing, open until dropped.
+struct Counted(String, Arc<Mutex<Opened>>);
+
+impl Follow for Counted {
+    fn next(&mut self) -> Result<Followed, LogError> {
+        std::thread::sleep(POLL);
+        Ok(Followed::CaughtUp(0))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().now.remove(&self.0);
+    }
 }
 
 impl Laptop {
@@ -70,6 +96,7 @@ impl Laptop {
             log,
             herdr,
             subscriber: FakeSubscriber::default(),
+            follows: Arc::default(),
         }
     }
 
@@ -94,6 +121,17 @@ impl Laptop {
             }
         }
         panic!("{member} has no mailbox file");
+    }
+
+    fn follows_of(&self, job: &'static str) -> Arc<Follows> {
+        let follows = self.follows.clone();
+        Arc::new(move |herd: &str, _: u64| {
+            let name = format!("{job} {herd}");
+            let mut opened = follows.lock().unwrap();
+            opened.ever.push(name.clone());
+            opened.now.insert(name.clone());
+            Box::new(Counted(name, follows.clone())) as Box<dyn Follow>
+        })
     }
 
     fn places(&self) -> std::path::PathBuf {
@@ -125,7 +163,7 @@ impl Laptop {
         let publish = |stop: &Arc<AtomicBool>| {
             let host = HostLoop {
                 log: &*self.log,
-                hosting: Some(crate::test_fakes::quiet_follows()),
+                hosting: Some(self.follows_of("publishing")),
                 label: Writer::Device("laptop".into()),
                 desk: crate::test_fakes::desk(
                     EmbeddedAuthority::at(dir),
@@ -145,7 +183,7 @@ impl Laptop {
         let host_members = |stop: &Arc<AtomicBool>| {
             let host = MembersHost {
                 log: self.log.clone(),
-                hosting: crate::test_fakes::quiet_follows(),
+                hosting: self.follows_of("members"),
                 key: KEY,
                 url: URL,
                 dirs,
@@ -449,4 +487,47 @@ fn a_machine_that_shares_and_follows_no_herd_reads_none_of_the_others_herds() {
     assert_eq!(laptop.answers("alpha", asked), Vec::<i64>::new());
     assert_eq!(laptop.count("alpha", "member_set", "pr-7"), 0);
     assert!(laptop.herdr.prompts().is_empty());
+}
+
+#[test]
+fn an_unfollow_makes_the_members_job_let_go_of_the_herd_and_leaves_the_publishing_job_alone() {
+    // With a followed herd left, and with none.
+    for left in [&["beta"][..], &[]] {
+        let laptop = Laptop::new();
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        laptop.log.append("beta", "desk-adopt-2", defined).unwrap();
+        let open = |followed: &[&str]| {
+            let members = followed.iter().map(|herd| format!("members {herd}"));
+            let wanted = members.chain(["publishing zeta".to_string()]).collect();
+            laptop.follows.lock().unwrap().now == wanted
+        };
+        // A runner that kept no place yet skips what was asked before it came.
+        let ready = || laptop.places().join("zeta.json").exists() && open(&["alpha", "beta"]);
+        let (unfollowed, asked) = (Cell::new(false), Cell::new(None));
+
+        laptop.host_until(&format!("alpha let go of beside {left:?}"), || {
+            if let Some(seq) = asked.get() {
+                return !laptop.answers("zeta", seq).is_empty();
+            }
+            if !unfollowed.get() && ready() {
+                let config = laptop.root.path().join("config.toml");
+                let left = left.iter().map(|herd| herd.to_string()).collect();
+                crate::config::set_follow(&config, &left).unwrap();
+                unfollowed.set(true);
+            }
+            if unfollowed.get() && open(left) {
+                laptop.ask("alpha", "pr-7", "late", Some("laptop"));
+                asked.set(Some(laptop.ask("zeta", "z-1", "still", None)));
+            }
+            false
+        });
+
+        assert_eq!(laptop.answers("zeta", asked.get().unwrap()), [0]);
+        let told = [("z-1".to_string(), "still".to_string())];
+        assert_eq!(laptop.herdr.prompts(), told);
+        let ever = laptop.follows.lock().unwrap().ever.clone();
+        let publishing = ever.iter().filter(|name| *name == "publishing zeta");
+        assert_eq!(publishing.count(), 1, "{ever:?}");
+    }
 }
