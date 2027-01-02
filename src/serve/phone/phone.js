@@ -281,11 +281,16 @@ async function sendDraft(key, submit) {
   sending.delete(key);
   showSending(key);
   if (!sent || drafts[key] !== draft) return;
-  reviseDraft(key, () => delete drafts[key]);
+  dropDraft(key);
   const text = shownText(key);
   if (!text) return;
   text.value = "";
   if (text.form.contains(document.activeElement)) document.activeElement.blur();
+}
+
+function dropDraft(key) {
+  reviseDraft(key, () => delete drafts[key]);
+  Array.from(main.querySelectorAll(".unsent")).find((node) => node.dataset.key === key)?.remove();
 }
 
 function textForm(key, placeholder, label, submit, ...above) {
@@ -563,7 +568,11 @@ function shepherdView({ id, title, herds }) {
     if (!names.length) return toast(`not sent: ${title} has no herd here any more`, true);
     if (about && !names.includes(about)) return toast(`not sent: ${about} is no longer ${title}'s, so pick what it is about again`, true);
     const request = { verb: "shepherd_tell", text, ...(about && { about }) };
-    return send(about || names[0], request, `message ${title}`, write_id);
+    // Each herd's log knows only its own write IDs, so a resend goes to the herd first tried, whose log may already hold the message.
+    const draft = drafts[key];
+    const to = about || (names.includes(draft.herd) ? draft.herd : names[0]);
+    reviseDraft(key, () => (draft.herd = to));
+    return send(to, request, `message ${title}`, write_id);
   };
   const form = textForm(key, `Message for ${title}`, "Send", submit, picker);
   form.querySelector("textarea").maxLength = MAX_MESSAGE;
@@ -573,6 +582,26 @@ function shepherdView({ id, title, herds }) {
     el("div", { className: "row" }, el("h2", { textContent: title }), unread),
     threads.get(id).length ? threadView(id, key) : null,
     form);
+}
+
+// The drafts of shepherds with no herd here, and so no box: one Send refused would otherwise be out of sight.
+function unsentViews(herds) {
+  const boxes = new Set(shepherdDraftKeys(herds));
+  return Object.entries(drafts)
+    .filter(([key, draft]) => key.startsWith(shepherdDraftKey("")) && !boxes.has(key) && draft.text.trim())
+    .map(([key, draft]) => unsentView(key, draft.text));
+}
+
+// Only the keeper's ID is in the key, and with no herd of theirs here nothing tells their name.
+function unsentView(key, text) {
+  const [shepherd, other] = key.slice(shepherdDraftKey("").length).split("/");
+  const title = other ? `another person's ${shepherd}` : shepherd;
+  const node = el("section", { className: "unsent" },
+    el("div", { className: "muted", textContent: `Your draft for ${title}, which has no herd here now:` }),
+    el("div", { className: "message", textContent: text }),
+    el("button", { type: "button", textContent: "Discard", onclick: () => dropDraft(key) }));
+  node.dataset.key = key;
+  return node;
 }
 
 function threadView(id, key) {
@@ -611,7 +640,7 @@ function render(herds) {
   const places = threadPlaces();
   shownQuestions = questions;
   settleDrafts(herds);
-  const fresh = el("main", {}, shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView) : el("p", { textContent: "No herds on this authority." }));
+  const fresh = el("main", {}, unsentViews(herds), shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView) : el("p", { textContent: "No herds on this authority." }));
   const texts = Array.from(fresh.querySelectorAll("textarea"));
   const open = new Set(Array.from(main.querySelectorAll("details.tell[open] textarea"), (t) => t.dataset.key));
   for (const text of texts) {

@@ -139,6 +139,10 @@ function load(stored = new Map(), { hash = "", fetch } = {}) {
       await new Promise(setImmediate);
       return sent;
     },
+    /** Taps Send in section `at`, its box as it is. */
+    submit: (at) => main.querySelectorAll(".shepherd")[at].querySelector("form").onsubmit({ preventDefault() {} }),
+    /** The texts shown for shepherds with no herd left to send them to. */
+    unsent: () => main.querySelectorAll(".unsent").map((node) => node.querySelector(".message").textContent),
     /** Runs each timer set for `ms` or less, and what follows from it. */
     elapse: async (ms) => {
       for (const [id, timer] of [...timers]) if (timer.ms <= ms && timers.delete(id)) timer.run();
@@ -161,9 +165,9 @@ const message = (seq, when, text = `m${seq}`) => ({ seq, from: "olive", at: when
 const reply = (seq, when, text = `r${seq}`) => ({ seq, message: 1, from: "shepherd", host: "desk", at: when, text });
 const olive = { id: "p-olive", name: "olive", mine: true };
 const bob = { id: "p-bob", name: "bob", mine: false };
-const herd = (name, { messages = [], replies = [], keeper = olive } = {}) => ({
+const herd = (name, { messages = [], replies = [], keeper = olive, shepherd = "shepherd" } = {}) => ({
   name, paused: null, queue: { templates: [], max: null }, members: [], mailbox: [],
-  shepherd: "shepherd", keeper, shepherd_messages: messages, shepherd_replies: replies,
+  shepherd, keeper, shepherd_messages: messages, shepherd_replies: replies,
 });
 
 test("a thread merges its herds' messages and replies by time, then herd, then seq", () => {
@@ -381,6 +385,14 @@ test("a message about no herd goes to a herd its section's keeper keeps", async 
   assert.deepEqual(await page.send(1, "pause yours"), [{ herd: "api", verb: "shepherd_tell", text: "pause yours" }]);
 });
 
+test("two shepherds of one other person are two sections, each with its own herds", async () => {
+  const page = load();
+  page.render([herd("api", { keeper: bob }), herd("web", { keeper: bob, shepherd: "shepherd-caelum" })]);
+  assert.deepEqual(page.headings(), ["bob's shepherd", "bob's shepherd-caelum"]);
+  assert.deepEqual(await page.send(0, "pause api"), [{ herd: "api", verb: "shepherd_tell", text: "pause api" }]);
+  assert.deepEqual(await page.send(1, "pause web"), [{ herd: "web", verb: "shepherd_tell", text: "pause web" }]);
+});
+
 test("each keeper's section holds its own draft", () => {
   const page = load();
   page.render([herd("api", { keeper: bob }), herd("web")]);
@@ -420,6 +432,93 @@ test("a message to a shepherd whose last herd left while it was typed isn't sent
   const page = typingWhile([herd("api")], "", [herd("api", { keeper: bob })]);
   assert.deepEqual(await page.send(0, "pause everything"), []);
   assert.match(page.toast(), /shepherd has no herd here any more/);
+});
+
+test("a message refused because its section has no herd left stays readable until it is discarded", async () => {
+  const stored = new Map();
+  const before = [herd("api")];
+  const after = [herd("api", { keeper: bob })];
+  const page = load(stored);
+  page.render(before);
+  const box = page.box();
+  page.document.activeElement = box;
+  page.render(after);
+  await page.send(0, "pause everything");
+  assert.match(page.toast(), /shepherd has no herd here any more/);
+
+  page.document.activeElement = null;
+  page.render(after);
+  assert.deepEqual(page.headings(), ["bob's shepherd"]);
+  assert.deepEqual(page.unsent(), ["pause everything"]);
+  page.render([]);
+  assert.deepEqual(page.unsent(), ["pause everything"], "with no herds at all");
+
+  const reloaded = load(stored);
+  reloaded.render(after);
+  assert.deepEqual(reloaded.unsent(), ["pause everything"], "after a reload");
+
+  page.render(before);
+  assert.deepEqual(page.unsent(), []);
+  assert.equal(page.box().value, "pause everything", "back in its box once its shepherd has a herd");
+
+  reloaded.button("Discard").onclick();
+  assert.deepEqual(reloaded.unsent(), []);
+  const discarded = load(stored);
+  discarded.render(after);
+  assert.deepEqual(discarded.unsent(), []);
+});
+
+test("a message sent as its section's last herd leaves is no longer shown once it has landed", async () => {
+  let land;
+  const page = load(new Map(), { fetch: (_path, { method }) => (method === "POST" ? new Promise((done) => (land = done)) : stall()) });
+  page.render([herd("api")]);
+  page.box().value = "pause everything";
+  page.box().oninput();
+  page.submit(0);
+  page.render([herd("api", { keeper: bob })]);
+  assert.deepEqual(page.unsent(), ["pause everything"]);
+  land(answered(200, async () => ({ seq: 1 })));
+  await page.elapse(0);
+  assert.deepEqual(page.unsent(), []);
+});
+
+test("a message about no herd whose replies were lost is sent again to the herd first tried while its section has it", async () => {
+  const stored = new Map();
+  const tried = [];
+  const fetch = async (path, { body }) => {
+    tried.push({ herd: path.split("/")[4], write_id: JSON.parse(body).write_id });
+    throw new TypeError("network down");
+  };
+  const sendAgain = async (page) => {
+    tried.length = 0;
+    page.submit(0);
+    for (const ms of [0, 1000, 2000]) await page.elapse(ms);
+    assert.match(page.toast(), /network down/);
+    assert.equal(new Set(tried.map(({ herd, write_id }) => `${herd} ${write_id}`)).size, 1, "one send is one herd and one write ID");
+    return tried[0];
+  };
+  const page = load(stored, { fetch });
+  page.render([herd("web")]);
+  page.box().value = "pause everything";
+  page.box().oninput();
+  const first = await sendAgain(page);
+  assert.equal(first.herd, "web");
+
+  const joined = [herd("api"), herd("web")];
+  page.render(joined);
+  assert.deepEqual(await sendAgain(page), first);
+  const reloaded = load(stored, { fetch });
+  reloaded.render(joined);
+  assert.deepEqual(await sendAgain(reloaded), first, "after a reload");
+
+  reloaded.render([herd("api")]);
+  assert.equal((await sendAgain(reloaded)).herd, "api", "with the herd first tried gone");
+
+  page.box().value = "pause all of it";
+  page.box().oninput();
+  const changed = await sendAgain(page);
+  assert.equal(changed.herd, "api", "a changed text is a new message");
+  assert.notEqual(changed.write_id, first.write_id);
 });
 
 const scanned = () => new Map([["loopherd-token", "t"], ["loopherd-device", "olive's phone"]]);
