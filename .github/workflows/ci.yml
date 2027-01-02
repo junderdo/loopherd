@@ -47,6 +47,9 @@ jobs:
     name: check (ubuntu-latest)
     needs: changes
     runs-on: ubuntu-latest
+    # Each test job's limit is well above its usual time (4 to 11 minutes). It ends a
+    # hang that nextest's own limit (.config/nextest.toml) doesn't cover.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -70,6 +73,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.journal == 'true'
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -88,6 +92,7 @@ jobs:
     # Windows, and minutes cost. Nothing enforces that, and main can move after a PR's run.
     if: github.event_name == 'pull_request' && needs.changes.outputs.docs-only != 'true'
     runs-on: windows-2025
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
