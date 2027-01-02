@@ -4,6 +4,7 @@
 
 mod brokers;
 mod fakes;
+mod no_herdr;
 
 use brokers::Broker;
 use fakes::{copied, path_with};

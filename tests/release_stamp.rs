@@ -2,6 +2,7 @@
 //! `install-test` installs from, so both test and ship the same bytes.
 
 mod fakes;
+mod no_herdr;
 
 use std::fs;
 use std::path::Path;

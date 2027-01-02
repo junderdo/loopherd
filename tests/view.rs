@@ -4,6 +4,7 @@
 #![cfg(target_os = "linux")]
 
 mod fakes;
+mod no_herdr;
 
 use fakes::executable;
 use std::io::{Read, Write};

@@ -46,6 +46,9 @@ mod look;
 mod matching;
 mod merge_alert;
 mod merge_guard;
+#[cfg(test)]
+#[path = "../tests/no_herdr/mod.rs"]
+mod no_herdr;
 mod notify;
 mod pane_event;
 mod pane_label;

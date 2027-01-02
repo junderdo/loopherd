@@ -5,6 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+mod no_herdr;
+
 const CONFIG: &str = "# the human's own notes\n[lead_defaults]\nmerge = true\n";
 
 /// Its lead leaves merge to the default and guards merges by credentials with

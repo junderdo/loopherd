@@ -9,6 +9,7 @@
 mod brokers;
 mod common;
 mod fakes;
+mod no_herdr;
 
 use brokers::Broker;
 use common::feed_stdin;

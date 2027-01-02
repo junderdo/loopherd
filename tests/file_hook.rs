@@ -3,6 +3,8 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+mod no_herdr;
+
 fn file_hook(input: serde_json::Value) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .arg("file-hook")

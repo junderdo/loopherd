@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::Path;
 
+mod no_herdr;
+
 fn manifest(dir: &str) -> toml::Table {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(dir)

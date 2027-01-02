@@ -1,6 +1,7 @@
 //! `loopherd init` through the binary, against a temp repo and a fake `gh`.
 
 mod fakes;
+mod no_herdr;
 #[path = "common/terminal.rs"]
 mod terminal;
 

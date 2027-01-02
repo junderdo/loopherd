@@ -2,6 +2,8 @@
 
 use std::process::Command;
 
+mod no_herdr;
+
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("--no-optional-locks")

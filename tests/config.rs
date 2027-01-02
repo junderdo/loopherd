@@ -4,6 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+mod no_herdr;
+
 fn config(dir: &Path, args: &[&str]) -> (String, String, Option<i32>) {
     let output: Output = Command::new(env!("CARGO_BIN_EXE_loopherd"))
         .arg("config")

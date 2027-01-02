@@ -1880,14 +1880,76 @@ exit 1
         println!("refused: prompt {}: {error:#}", kind(&error));
     }
 
+    const PANE_HERDR: &str = "LOOPHERD_TEST_PANE_HERDR";
+
+    /// Each route from a pane to its live herdr, led to a stand-in that records
+    /// its calls. `tests/herdr_hidden.rs` holds the same for the other binaries.
+    #[cfg(unix)]
     #[test]
-    fn tests_never_inherit_a_panes_herdr_bin_path() {
-        assert_eq!(
-            std::env::var_os("HERDR_BIN_PATH").as_deref(),
-            Some(std::ffi::OsStr::new("")),
-            ".cargo/config.toml must blank HERDR_BIN_PATH for tests; cargo reads it from the \
-             cwd, so run cargo from inside the checkout, not with --manifest-path from elsewhere"
-        );
+    fn a_test_binary_started_in_a_pane_never_reaches_its_herdr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let calls = dir.path().join("calls");
+        let herdr = bin.join("herdr");
+        let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", calls.display());
+        std::fs::write(&herdr, script).unwrap();
+        std::fs::set_permissions(&herdr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Fixed, not inherited: were the hook broken, that would find the live herdr.
+        let bare = OsString::from("/usr/bin:/bin");
+        let with_herdr =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&bare))).unwrap();
+        let probe = |bin_path: &std::ffi::OsStr, path: &std::ffi::OsStr, hidden: bool| {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "herdr::tests::call_herdr_in_child",
+                ])
+                .env(PANE_HERDR, "1")
+                .env("HERDR_BIN_PATH", bin_path)
+                .env("PATH", path)
+                .env("HERDR_SOCKET_PATH", dir.path().join("live.sock"))
+                .env("HOME", dir.path())
+                .env_remove(crate::no_herdr::HIDDEN);
+            if hidden {
+                child.env(crate::no_herdr::HIDDEN, "1");
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        for (bin_path, path) in [
+            (herdr.as_os_str(), &bare),
+            ("".as_ref(), &with_herdr),
+            (herdr.as_os_str(), &with_herdr),
+        ] {
+            // Unhidden, the same child does reach it, so the check below can fail.
+            probe(bin_path, path, true);
+            assert!(calls.exists(), "the stand-in was never in reach");
+            std::fs::remove_file(&calls).unwrap();
+
+            let said = probe(bin_path, path, false);
+            let called = std::fs::read_to_string(&calls).unwrap_or_default();
+            assert_eq!(called, "", "{said}");
+            assert!(said.contains("socket=None"), "{said}");
+            let dirs = said.lines().filter_map(|l| l.strip_prefix("on PATH: "));
+            crate::no_herdr::remove_links(dirs);
+        }
+    }
+
+    #[test]
+    fn call_herdr_in_child() {
+        if std::env::var_os(PANE_HERDR).is_some() {
+            println!("called={:?}", CliHerdr.call(&["agent", "list"]));
+            println!("socket={:?}", socket_from_env());
+            let path = std::env::var_os("PATH").unwrap();
+            for dir in std::env::split_paths(&path) {
+                println!("on PATH: {}", dir.display());
+            }
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# herdr sets HERDR_BIN_PATH in every pane; blanked so a test that keeps herdr
-# off PATH can't fall back to the human's herdr (docs/decisions/D286.md).
+# herdr sets HERDR_BIN_PATH in every pane; blanked so `cargo run` can't fall back
+# to the human's herdr. Tests hide it themselves (docs/decisions/D286.md).
 [env]
 HERDR_BIN_PATH = { value = "", force = true }

@@ -5,6 +5,7 @@
 
 mod brokers;
 mod fakes;
+mod no_herdr;
 
 use brokers::{Broker, LEASH_ENV, assert_stopped_promptly};
 use fakes::{executable, own_start, path_with, sh_path};

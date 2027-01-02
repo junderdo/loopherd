@@ -4,6 +4,7 @@ mod brokers;
 #[cfg(windows)]
 mod ctrl_break;
 mod fakes;
+mod no_herdr;
 
 use brokers::{Broker, held};
 use std::fs::{self, File};

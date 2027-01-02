@@ -5,6 +5,7 @@
 
 #[path = "common/flat.rs"]
 mod flat;
+mod no_herdr;
 #[path = "common/terminal.rs"]
 mod terminal;
 

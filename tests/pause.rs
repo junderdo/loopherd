@@ -1,6 +1,7 @@
 //! `loopherd pause` and `resume` through the binary, with a `herdr` on PATH that records any call.
 
 mod fakes;
+mod no_herdr;
 
 use fakes::executable;
 use std::fs;

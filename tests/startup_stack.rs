@@ -3,6 +3,8 @@
 
 use std::process::{Command, Output};
 
+mod no_herdr;
+
 fn assert_lists_the_commands(out: &Output) {
     assert!(out.status.success(), "{out:?}");
     let help = String::from_utf8_lossy(&out.stdout);

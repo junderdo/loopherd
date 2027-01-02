@@ -2,6 +2,7 @@
 //! binary under test installed on PATH by a symlink (a copy on Windows).
 
 mod fakes;
+mod no_herdr;
 
 use fakes::executable;
 use std::fs;
