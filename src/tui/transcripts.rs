@@ -776,16 +776,26 @@ mod tests {
 
     #[test]
     fn a_missing_continuation_is_searched_for_ever_less_often_and_found_soon_after_it_appears() {
-        let mut w = World::new(&[("a", "s")]);
-        w.turn("s", 70_000);
-        w.append("s", &continued_in("t"));
-        // One search more, for `s`.
-        assert_eq!(searches(&mut w, 30, Some(70_000)), 7);
-        w.turn("t", 20_000);
-        let waits = MAX_WAIT.as_secs() / POLL.as_secs();
-        assert_eq!(searches(&mut w, waits as u32, Some(70_000)), 1);
-        w.listed();
-        assert_eq!(w.tokens("a"), Some(20_000));
+        for polls_until_answered in [0, 10] {
+            let mut w = World::new(&[("a", "s")]);
+            let asking = w.listings_answered_here();
+            w.turn("s", 70_000);
+            w.append("s", &continued_in("t"));
+            // One search more, for `s`.
+            assert_eq!(searches(&mut w, 30, Some(70_000)), 7);
+            w.turn("t", 20_000);
+            let polls = MAX_WAIT.as_secs() / POLL.as_secs();
+            assert!((0..polls).any(|_| searches(&mut w, 1, Some(70_000)) == 1));
+
+            // Found, it isn't searched for again while its listing runs.
+            let (asked, answer) = asking.recv().unwrap();
+            assert_eq!(asked, sessions(&["t"]));
+            assert_eq!(searches(&mut w, polls_until_answered, Some(70_000)), 0);
+            answer.send(sessions(&[])).unwrap();
+            w.listed();
+            assert_eq!(w.read("a").0, Some(20_000));
+            assert_eq!(w.read("a"), (Some(20_000), NOTHING));
+        }
     }
 
     #[test]
