@@ -1275,8 +1275,6 @@ impl Requests {
             let settled = self.settled.contains(herd);
             dropped.extend(self.send_unsent(log, desk, herd)?);
             if settled && !self.settled.contains(herd) {
-                // First, so a restart doesn't try to log the grant again once its name is free.
-                self.save(herd)?;
                 dropped.extend(self.settle(log, desk, herd)?);
             }
         }
@@ -1383,18 +1381,20 @@ impl Requests {
     /// dropped, so it can't hold up the rest, and returned; an event refused
     /// for good, or one that changed nothing, turns its answer into a failure.
     /// None is sent, but each kept, while the herd gets none from here. An event
-    /// refused for good leaves the herd to be settled.
+    /// refused for good leaves the herd to be settled, its place saved.
     fn send_unsent(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
         let mut unsent = self.unsent.remove(herd).unwrap_or_default();
         let mut unlogged = self.unlogged.remove(herd).unwrap_or_default();
         let mut refused = false;
         let sent = self.send_each(log, desk, herd, &mut unsent, &mut unlogged, &mut refused);
+        self.unsent.insert(herd.into(), unsent);
+        self.unlogged.insert(herd.into(), unlogged);
         if refused {
             // The name it grants is still in [`Grants`], though not in the log.
             self.settled.remove(herd);
+            // Before that name is freed, so a restart doesn't try to log the grant again.
+            self.save(herd)?;
         }
-        self.unsent.insert(herd.into(), unsent);
-        self.unlogged.insert(herd.into(), unlogged);
         sent
     }
 
@@ -8105,6 +8105,44 @@ mod tests {
     }
 
     #[test]
+    fn a_host_killed_as_it_frees_a_refused_grants_name_doesnt_log_the_grant_after_a_restart() {
+        for refused_later in [false, true] {
+            let host = Host::new();
+            let mut requests = sharing_alpha(&host);
+            host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+            let place = host.dir.path().join("places/alpha.json");
+            let cloud = Flaky {
+                place: Some(place.clone()),
+                ..Flaky::over(&host)
+            };
+            if refused_later {
+                let lost = LogError::Transport("connection reset".into());
+                cloud.away.lock().unwrap().push(("reservation", lost));
+                let failed = requests.pass(&cloud, &host.desk());
+                assert_eq!(failed.len(), 1, "{failed:?}");
+            }
+            for kind in ["reservation", "request.done"] {
+                cloud.away.lock().unwrap().push((kind, over_quota()));
+            }
+            requests.pass(&cloud, &host.desk());
+            assert!(cloud.away.lock().unwrap().is_empty());
+            assert_eq!(feed_takes(&host, "pr-7"), Reserved::Granted);
+
+            // As it was on disk when the log was last read, to settle the herd.
+            let at_kill = cloud.place_read.lock().unwrap().take().unwrap();
+            std::fs::write(&place, at_kill).unwrap();
+            let shares = sharing(&host, "alpha = true");
+            host.pass(&mut sharing_requests(&host, &shares));
+
+            let case = format!("refused later: {refused_later}");
+            let sent = logged(&host, "reservation");
+            assert!(sent.iter().all(|body| body["host"] == "laptop"), "{case}");
+            let granted = codes(&host, "alpha").into_iter().any(|(code, _)| code == 0);
+            assert!(!granted, "{case}");
+        }
+    }
+
+    #[test]
     fn a_name_asked_for_again_whose_second_grant_is_refused_for_good_is_still_held_by_the_first() {
         let host = Host::new();
         let mut requests = sharing_alpha(&host);
@@ -8806,8 +8844,11 @@ mod tests {
 
     /// A cloud that logs `first`, a write ID and body, just before the first
     /// shepherd's event the host writes, or loses its ack of each kind in `unheard` once,
-    /// or turns each kind in `away` away once, logging nothing.
+    /// or turns each kind in `away` away once, logging nothing. Keeps in
+    /// `place_read` what the file `place` held at the last snapshot.
     struct Flaky {
+        place: Option<PathBuf>,
+        place_read: std::sync::Mutex<Option<Vec<u8>>>,
         log: Arc<InProcessLog>,
         first: std::sync::Mutex<Option<(&'static str, Value)>>,
         unheard: std::sync::Mutex<Vec<&'static str>>,
@@ -8818,6 +8859,8 @@ mod tests {
     impl Flaky {
         fn over(host: &Host) -> Flaky {
             Flaky {
+                place: None,
+                place_read: None.into(),
                 log: host.log.clone(),
                 first: None.into(),
                 unheard: vec![].into(),
@@ -8856,6 +8899,9 @@ mod tests {
         }
 
         fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            if let Some(place) = &self.place {
+                *self.place_read.lock().unwrap() = std::fs::read(place).ok();
+            }
             self.log.snapshot(herd)
         }
 

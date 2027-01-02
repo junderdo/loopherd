@@ -83,8 +83,8 @@ pub trait Reserve {
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)>;
 
     /// As [`Reserve::reserve`], for a later name of a feed that had one
-    /// [`CheckedBy::Here`] for `why`: the authority isn't asked, as its host may
-    /// leave that unanswered for minutes again while the feed holds its lock.
+    /// [`CheckedBy::Here`] for `why`: it isn't sent through the authority, as a
+    /// host that can't answer may take minutes again while the feed holds its lock.
     fn reserve_unasked(
         &self,
         herd: &str,
