@@ -14,7 +14,8 @@ use serde_json::Value;
 
 use crate::herd_log::{Appended, Followed, HerdLog, LogError};
 use crate::host_loop::requests::{self, Request, Unanswered, WriteIds};
-use crate::joined::{Follows, shepherd_in_file, write_replacing};
+use crate::joined::{Follows, keeper_in_file, shepherd_in_file, write_replacing};
+use crate::keeper::{Following, Roster};
 use crate::lock::{self, Lock};
 use crate::shepherd_mail::{self, Message, State, Thread};
 
@@ -30,8 +31,11 @@ pub struct Connection {
     pub log: Arc<dyn HerdLog>,
     pub follows: Arc<Follows>,
     pub device: String,
+    /// Asks for the authority's people and which of them this device's is.
+    pub people: Arc<People>,
 }
 
+pub type People = dyn Fn() -> Result<Roster> + Send + Sync;
 pub type Connect = dyn Fn() -> Result<Connection> + Send + Sync;
 
 /// What the follows found, as each keeps it up to date.
@@ -506,7 +510,7 @@ impl Claims {
             stored?;
             return failed.map_or(Ok(None), Err);
         }
-        let states = folds(connection, herds);
+        let states = folds(connection, herds, &granted);
         let thread = Thread::of(&states);
         let lines = granted
             .iter()
@@ -577,12 +581,29 @@ impl Claim {
     }
 }
 
-/// What each of `herds` keeps of its shepherd's thread. One that can't be
-/// read is left out: a granted message is printed even without what came before it.
-fn folds(connection: &Connection, herds: &[String]) -> Vec<(String, Value)> {
+/// What each of `herds` keeps of the thread the `granted` messages are in:
+/// that of the one person this device is of, who keeps the herds of those
+/// messages, or none would be granted. Another herd someone else keeps is left
+/// out, as is one whose keeper can't be told or that can't be read: a granted
+/// message is printed even without what came before it.
+fn folds(
+    connection: &Connection,
+    herds: &[String],
+    granted: &[(String, Message)],
+) -> Vec<(String, Value)> {
+    let ours = |herd: &String| granted.iter().any(|(of, _)| of == herd);
+    let alone = herds.iter().all(ours);
+    let roster = (!alone).then(|| (connection.people)().ok()).flatten();
+    let listing = (!alone).then(|| connection.log.listing().ok()).flatten();
+    let keepers = Following {
+        roster: roster.as_ref(),
+        published_by_you: listing.and_then(|listing| listing.published_by_you),
+    };
     let kept = |herd: &String| {
-        let mut snapshot = connection.log.snapshot(herd).ok()?;
-        Some((herd.clone(), shepherd_mail::taken(&mut snapshot.state)))
+        let mut state = connection.log.snapshot(herd).ok()?.state;
+        let setting = keeper_in_file(&state);
+        let keeps = ours(herd) || keepers.keeps(herd, setting.as_deref()) == Some(true);
+        keeps.then(|| (herd.clone(), shepherd_mail::taken(&mut state)))
     };
     herds.iter().filter_map(kept).collect()
 }
@@ -617,7 +638,7 @@ pub(crate) mod fake {
     use super::*;
     use crate::authority::{Authority, EmbeddedAuthority};
     use crate::herd::Paths;
-    use crate::herd_log::{Event, InProcessLog, Snapshot};
+    use crate::herd_log::{Event, InProcessLog, Listing, Snapshot};
     use crate::herdr::fake::FakeHerdr;
     use crate::host_loop::requests::{People, Requests, Writer};
     use crate::test_fakes::RemoteAuthority;
@@ -648,10 +669,7 @@ pub(crate) mod fake {
             let dir = TempDir::new().unwrap();
             let authority = EmbeddedAuthority::at(dir.path());
             let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
-            let people = json!([
-                {"id": "p-olive", "name": "olive", "role": "owner"},
-                {"id": "p-bob", "name": "bob", "role": "operator"},
-            ]);
+            let people = people();
             std::fs::create_dir_all(dir.path().join("authority")).unwrap();
             let remote = match writer {
                 Writer::Device(_) => Some(RemoteAuthority::hosting(dir.path(), people, "p-olive")),
@@ -687,14 +705,26 @@ pub(crate) mod fake {
 
         /// Has olive's phone, or the cloud from her session, send `text` to `herd`'s shepherd; returns its `seq` once it waits.
         pub fn sent(&self, herd: &str, text: &str) -> u64 {
+            self.sent_at("2026-12-21T10:00:00Z", herd, text)
+        }
+
+        /// [`Served::sent`], at the time `at`.
+        pub fn sent_at(&self, at: &str, herd: &str, text: &str) -> u64 {
             let seq = self.log.snapshot(herd).unwrap().cursor + 1;
             let body = json!({
-                "kind": shepherd_mail::SENT, "from": "olive", "at": "2026-12-21T10:00:00Z",
+                "kind": shepherd_mail::SENT, "from": "olive", "at": at,
                 "about": null, "text": text,
             });
             let id = format!("authority:shepherd-message-{seq}");
             self.log.append(herd, &id, body).unwrap();
             seq
+        }
+
+        /// Has `herd`'s message `seq` read on `host`, whoever keeps the herd.
+        pub fn read(&self, herd: &str, seq: u64, host: &str) {
+            let body = json!({"kind": shepherd_mail::CLAIMED, "message": seq, "host": host});
+            let id = format!("authority:shepherd-claimed-{seq}");
+            self.log.append(herd, &id, body).unwrap();
         }
 
         pub fn message(&self, herd: &str, seq: u64) -> Message {
@@ -731,6 +761,7 @@ pub(crate) mod fake {
                     log: log.clone(),
                     follows: follows.clone(),
                     device: device.clone(),
+                    people: Arc::new(|| Ok(Roster::told(people(), "p-olive"))),
                 })
             };
             Inbox::new(Arc::new(connect), dir)
@@ -774,6 +805,13 @@ pub(crate) mod fake {
         }
     }
 
+    fn people() -> Value {
+        json!([
+            {"id": "p-olive", "name": "olive", "role": "owner"},
+            {"id": "p-bob", "name": "bob", "role": "operator"},
+        ])
+    }
+
     /// Stamps each request and answer with `actor`, as an authority does from the token.
     struct Stamped {
         log: Arc<InProcessLog>,
@@ -795,6 +833,14 @@ pub(crate) mod fake {
         }
         fn herds(&self) -> Result<Vec<String>, LogError> {
             self.log.herds()
+        }
+        /// Each herd here is published by olive's machine.
+        fn listing(&self) -> Result<Listing, LogError> {
+            let listing = self.log.listing()?;
+            Ok(Listing {
+                published_by_you: Some(listing.herds.iter().cloned().collect()),
+                ..listing
+            })
         }
         fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
             self.log.compact(herd, through)
@@ -908,6 +954,94 @@ mod tests {
                 ]
             );
         });
+    }
+
+    /// What olive's watch, of `followed` herds or her own, prints for a
+    /// message to `delta` once alpha's and bob's gamma's were read, from an
+    /// authority that says who its people are and who publishes, if it `tells`.
+    fn after_bobs(served: &Served, followed: bool, tells: bool) -> Vec<String> {
+        for (herd, text, host) in [
+            ("alpha", "feed it", "desk"),
+            ("gamma", "for bob's shepherd", "bobs"),
+        ] {
+            let seq = served.sent_at("2026-12-21T09:00:00Z", herd, text);
+            served.read(herd, seq, host);
+        }
+        served.sent("delta", "and delta?");
+        let route = (served.inbox("laptop").route)().unwrap().unwrap();
+        let connect = route.connect.clone();
+        let connect: Arc<Connect> = Arc::new(move || {
+            let connection = connect()?;
+            if tells {
+                return Ok(connection);
+            }
+            // Leaked, as a test's log outlives the threads that follow it.
+            let inner: &'static Arc<dyn HerdLog> = Box::leak(Box::new(connection.log));
+            // Its listing leaves out who publishes.
+            let log = crate::test_fakes::ToldLog {
+                inner: &**inner,
+                appended: Box::new(|_, _| {}),
+                asked: Box::new(|_| {}),
+            };
+            Ok(Connection {
+                log: Arc::new(log),
+                people: Arc::new(|| anyhow::bail!("down")),
+                ..connection
+            })
+        });
+        let route = Route {
+            connect,
+            followed,
+            ..route
+        };
+        let inbox = Inbox::routed(move || Ok(Some(route.clone())));
+        let herds = ["alpha", "delta", "gamma"];
+        served.answering(|| claimed_until(&inbox, &herds, |lines| !lines.is_empty()))
+    }
+
+    fn after_alphas_alone(served: &Served) -> Vec<String> {
+        let delta = served.log.snapshot("delta").unwrap().state;
+        vec![
+            "earlier in this phone thread, for context:".to_string(),
+            "    olive, 2026-12-21 09:00 UTC: feed it".into(),
+            line(
+                "delta",
+                shepherd_mail::messages(&delta)[0].seq,
+                "and delta?",
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_hosts_watch_leaves_a_herd_someone_else_keeps_out_of_the_earlier_lines() {
+        let served = Served::new();
+        let lines = after_bobs(&served, false, true);
+        assert_eq!(lines, after_alphas_alone(&served));
+    }
+
+    #[test]
+    fn a_joined_machines_watch_leaves_a_herd_someone_else_keeps_out_of_the_earlier_lines() {
+        let served = Served::on_a_cloud();
+        let lines = after_bobs(&served, true, true);
+        assert_eq!(lines, after_alphas_alone(&served));
+    }
+
+    #[test]
+    fn with_the_keepers_untold_a_message_prints_after_its_own_herds_lines_alone() {
+        let served = Served::on_a_cloud();
+        let first = served.sent("delta", "delta first");
+        served.read("delta", first, "desk");
+        let lines = after_bobs(&served, true, false);
+        let delta = served.log.snapshot("delta").unwrap().state;
+        let second = shepherd_mail::messages(&delta)[1].seq;
+        assert_eq!(
+            lines,
+            [
+                "earlier in this phone thread, for context:".to_string(),
+                "    olive, 2026-12-21 10:00 UTC: delta first".into(),
+                line("delta", second, "and delta?"),
+            ]
+        );
     }
 
     #[test]

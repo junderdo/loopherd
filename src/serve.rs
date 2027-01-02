@@ -41,7 +41,7 @@ pub use join::{
     paired_device, paired_url, pairing_key, token_dir, token_members_could_read, with_port,
 };
 pub use journal::{JournaledLog, is_served};
-pub use people::{RemotePeople, hosted_people, people_of, remote_people};
+pub use people::{RemotePeople, hosted_people, people_now, people_of, remote_people};
 pub use phone::{lan_ip, phone_url, qr};
 use trust::Refused;
 #[cfg(test)]

@@ -4240,6 +4240,51 @@ fn one_watch_wakes_on_private_shared_and_followed_herds() {
     });
 }
 
+#[test]
+fn a_joined_machines_watch_prints_no_earlier_lines_of_a_herd_someone_else_keeps() {
+    let desktop = desktop_with_a_herd();
+    let herds = desktop.config().join("herds");
+    std::fs::write(herds.join("beta.toml"), "repo = \"/r\"\nkeeper = \"bob\"\n").unwrap();
+    std::fs::write(herds.join("gamma.toml"), "repo = \"/r\"\n").unwrap();
+    let (served, url) = serve(&desktop);
+    let (_, err, code) = desktop.run(&["pair", "--person", "bob"], "");
+    assert_eq!(code, Some(0), "{err}");
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    status_once(&laptop, "working");
+    once_published(&laptop, &["alpha", "beta", "gamma"]);
+    drop(served);
+    let sent = |herd: &str, hour: &str, text: &str| {
+        let message = serde_json::json!({
+            "kind": "shepherd.message", "from": "dana", "at": format!("2026-12-21T{hour}:00:00Z"),
+            "about": null, "text": text,
+        });
+        logged_unserved_in(herd, &desktop, "authority:shepherd-message-1", message)
+    };
+    for (herd, text) in [("alpha", "feed it"), ("beta", "for bob's shepherd")] {
+        let seq = sent(herd, "09", text);
+        let read =
+            serde_json::json!({"kind": "shepherd.claimed", "message": seq, "host": "desktop"});
+        logged_unserved_in(herd, &desktop, "authority:shepherd-claimed-1", read);
+    }
+    let seq = sent("gamma", "10", "what needs me?");
+    let (_served, _) = serve_on(&desktop, url.trim_start_matches("https://"));
+
+    // An earlier wake may hold lh-1's report alone.
+    let message = format!("phone message gamma/{seq} from dana");
+    let (out, err, _) =
+        std::iter::repeat_with(|| watch_as(&laptop, "shepherd", &["--timeout", "20"]))
+            .take(3)
+            .find(|(out, ..)| out.contains(&message))
+            .expect("a watch prints the message");
+
+    assert!(
+        out.contains("dana, 2026-12-21 09:00 UTC: feed it\n"),
+        "{out}{err}"
+    );
+    assert!(!out.contains("for bob's shepherd"), "{out}{err}");
+}
+
 /// The laptop's own herd is private and drained, so only the followed one is listened to.
 #[test]
 fn a_drained_shepherds_watch_still_prints_a_followed_herds_phone_message() {

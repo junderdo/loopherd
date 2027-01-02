@@ -2979,7 +2979,7 @@ fn due_lines(
 }
 
 /// The person that the herd file in `state` names as its `keeper`.
-fn keeper_in_file(state: &Value) -> Option<String> {
+pub(crate) fn keeper_in_file(state: &Value) -> Option<String> {
     let text = state["herd"]["definition"].as_str()?;
     let file: toml::Table = toml::from_str(text).ok()?;
     file.get("keeper")?.as_str().map(str::to_string)
