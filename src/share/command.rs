@@ -1432,6 +1432,9 @@ mod tests {
             std::fs::write(&file, told.to_string()).unwrap();
             desk.assert_refused(YES, &["is an older one, or was started before"]);
         }
+        // Another spelling of the authority joined is that authority.
+        let mut told = told;
+        told["url"] = json!("https://Cloud.Example:443");
         std::fs::write(&file, told.to_string()).unwrap();
         desk.share(YES, "").0.unwrap();
     }

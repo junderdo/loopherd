@@ -42,6 +42,7 @@ struct Grant {
 /// read, and what was granted since. One with no entry was never read.
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Kept {
+    #[serde(deserialize_with = "crate::serve::kept_url")]
     url: String,
     herds: BTreeMap<String, BTreeMap<String, Grant>>,
     /// Herds whose entry may lack names granted there, until `loopherd host`
@@ -536,5 +537,18 @@ mod tests {
         let held = ask("https://old.example:443", Asks::Device("desk"));
         assert_eq!(held, Err("phone".to_string()));
         assert!(ask("https://new.example:443", Asks::Device("desk")).is_ok());
+    }
+
+    #[test]
+    fn grants_kept_under_another_spelling_of_the_authority_still_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("authority")).unwrap();
+        let grant = json!({"card": "7", "host": "phone", "at": "2026-12-01T10:00:00Z"});
+        let kept = json!({"url": "https://Cloud.Example:443", "herds": {"alpha": {"pr-7": grant}}});
+        std::fs::write(dir.path().join("authority/grants.json"), kept.to_string()).unwrap();
+
+        let grants = Grants::new(dir.path(), "https://cloud.example:443");
+
+        assert!(grants.has("alpha").unwrap());
     }
 }

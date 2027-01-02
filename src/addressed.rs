@@ -259,6 +259,7 @@ struct Asked {
 /// `$STATE/authority/told-shared.json`, for while it can't say.
 #[derive(Default, Serialize, Deserialize)]
 struct LastTold {
+    #[serde(deserialize_with = "crate::serve::kept_url")]
     url: String,
     herds: BTreeMap<String, bool>,
 }
@@ -1239,6 +1240,19 @@ mod tests {
         assert!(!format!("{again:#}").contains("beta"), "{again:#}");
         assert!(tried > 0);
         assert_eq!(connections.load(Ordering::SeqCst), tried);
+    }
+
+    #[test]
+    fn what_the_authority_said_under_another_spelling_of_it_is_still_known() {
+        let dir = TempDir::new().unwrap();
+        let own = OwnHerds::new(dir.path().into(), dir.path().into(), "laptop".into());
+        std::fs::create_dir_all(dir.path().join("authority")).unwrap();
+        let kept = json!({"url": "https://Cloud.Example:443", "herds": {"alpha": true}});
+        std::fs::write(own.told_file(), kept.to_string()).unwrap();
+
+        let told = own.last_told("https://cloud.example:443");
+
+        assert_eq!(told, BTreeMap::from([("alpha".into(), true)]));
     }
 
     #[test]

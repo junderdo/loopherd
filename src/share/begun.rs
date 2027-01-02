@@ -17,6 +17,7 @@ pub struct Begun {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Kept {
+    #[serde(deserialize_with = "crate::serve::kept_url")]
     url: String,
     herds: BTreeSet<String>,
 }
@@ -97,9 +98,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_removal_begun_under_another_spelling_of_the_authority_is_still_known() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("authority")).unwrap();
+        let kept = r#"{"url": "https://Cloud.Example:443", "herds": ["alpha"]}"#;
+        std::fs::write(dir.path().join("authority/removing.json"), kept).unwrap();
+
+        let begun = Begun::new(dir.path(), "https://cloud.example:443");
+
+        assert_eq!(begun.herds().unwrap(), BTreeSet::from(["alpha".into()]));
+    }
+
+    #[test]
     fn taking_back_leaves_only_what_was_begun_before() {
         let dir = tempfile::tempdir().unwrap();
-        let begun = Begun::new(dir.path(), "https://a");
+        let begun = Begun::new(dir.path(), "https://a:443");
         let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert_eq!(begun.add(&names(&["alpha"])).unwrap(), ["alpha"]);
         let new = begun.add(&names(&["alpha", "beta"])).unwrap();

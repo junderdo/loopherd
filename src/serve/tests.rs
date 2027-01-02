@@ -2433,6 +2433,44 @@ fn a_machine_joined_with_port_443_goes_on_as_it_was_and_joins_again_without_the_
 }
 
 #[test]
+fn a_join_that_cant_connect_says_443_was_assumed_only_when_no_port_was_given() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = closed.local_addr().unwrap();
+    drop(closed);
+    let hint = "no port was given, so 443 was tried; if the authority listens on another, \
+                name it: https://127.0.0.1:<port>";
+    for (url, hinted) in [
+        ("https://127.0.0.1", true),
+        ("https://127.0.0.1:443", false),
+    ] {
+        let laptop = TempDir::new().unwrap();
+        let joined = join::join_reaching(
+            &join::Join {
+                url,
+                device: Some("laptop-2"),
+                config_dir: laptop.path(),
+                state: laptop.path(),
+                members: &BTreeMap::new(),
+                members_now: &|| Ok(BTreeMap::new()),
+                follow: &[],
+                host: false,
+                pin: None,
+            },
+            &|url| Ok(Address::of_url(url)?.connecting_to(nobody)),
+            &mut "".as_bytes(),
+            &mut Vec::new(),
+        );
+
+        let said = format!("{:#}", joined.unwrap_err());
+        let failed = "pair with the authority at https://127.0.0.1:443: \
+                      the authority is unreachable: ";
+        assert!(said.starts_with(failed), "{said}");
+        assert_eq!(said.ends_with(hint), hinted, "{said}");
+        assert_eq!(said.contains("no port"), hinted, "{said}");
+    }
+}
+
+#[test]
 fn a_shared_herd_clashes_with_one_of_that_name_on_another_url() {
     let dir = TempDir::new().unwrap();
     let (log, running) = served_log(dir.path());
