@@ -1794,6 +1794,15 @@ pub fn whose(
     })
 }
 
+/// Whether `writer` began publishing the removal of `herd`, which an
+/// authority lists, and stopped partway: to [`whose`] it is nobody's.
+pub fn half_removed(writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
+    let state = log.snapshot(herd)?.state;
+    Ok(state["herd"].is_null()
+        && !crate::herd_state::removal(&state).is_empty()
+        && last_publisher(log, herd)?.as_ref() == Some(writer))
+}
+
 /// As [`last_publisher`], as of the event `through`.
 fn last_publisher_through(
     log: &dyn HerdLog,

@@ -1763,15 +1763,15 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
                 action: HerdAction::Remove { .. } | HerdAction::Rename { .. }
             }
         ) && place.lists(herd);
-        // So is a private one's rename whose file moved, which left nothing under its name.
+        // So is a private one's rename whose file moved, which left nothing under its name,
+        // or by now a followed herd it was renamed to make way for.
         let moved = || -> Result<bool> {
             Ok(matches!(
                 command,
                 Command::Herd {
                     action: HerdAction::Rename { .. }
                 }
-            ) && !place.follows(herd)
-                && own.herds().unfinished_rename(herd)?.is_some())
+            ) && own.herds().unfinished_rename(herd)?.is_some())
         };
         if unfinished || is_own(herd) || moved()? {
             return whole(own);
@@ -7364,6 +7364,11 @@ impl Conversion<'_> {
                 .map_err(|e| anyhow!(e))
                 .with_context(|| format!("ask who publishes {herd}"))
         };
+        let half_removed = |herd: &str| {
+            requests::half_removed(&device, &pairing.log, herd)
+                .map_err(|e| anyhow!(e))
+                .with_context(|| format!("ask what is left of {herd}"))
+        };
         let defined = self.paths.definitions.names()?;
         let mut told = OnAuthority::default();
         let grants = self.grants()?;
@@ -7382,6 +7387,9 @@ impl Conversion<'_> {
                 }
                 // A host before this kept the names of private herds too.
                 requests::Whose::Nobodys => {
+                    if self.removing.contains(herd) && half_removed(herd)? {
+                        told.removed.push(herd.clone());
+                    }
                     self.hosting.forget(herd);
                     grants.leave_out(herd)?;
                     None
@@ -7398,6 +7406,7 @@ impl Conversion<'_> {
             }
             match whose(herd)? {
                 requests::Whose::Own => told.removed.push(herd.clone()),
+                requests::Whose::Nobodys if half_removed(herd)? => told.removed.push(herd.clone()),
                 _ => drop(self.others.1.insert(herd.clone())),
             }
         }
@@ -7465,7 +7474,7 @@ struct OnAuthority {
     published: Vec<String>,
     /// Defined here, and not.
     private: share::LeftPrivate,
-    /// Published from here and not removed since, but defined here no more,
+    /// Published from here and not all removed since, but defined here no more,
     /// or only by a herd made since its removal was begun.
     removed: Vec<String>,
 }

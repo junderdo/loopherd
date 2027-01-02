@@ -1442,7 +1442,9 @@ fn interrupt_rename(laptop: &Machine, url: &str, prompts: &[&str]) {
         std::fs::rename(from, to).unwrap();
     }
     std::fs::rename(herds.join("alpha.toml"), herds.join("gamma.toml")).unwrap();
-    let left = serde_json::json!({"old": "alpha", "new": "gamma", "prompts": pairs});
+    let left = serde_json::json!({
+        "old": "alpha", "new": "gamma", "prompts": pairs, "definition": "moved",
+    });
     std::fs::write(herds.join(".renaming.json"), left.to_string()).unwrap();
     let begun = serde_json::json!({"old": "alpha", "new": "gamma", "url": url});
     let note = laptop.state().join("authority/renaming.json");
@@ -1498,6 +1500,49 @@ fn a_shared_herds_rename_stopped_before_its_file_was_edited_edits_it_when_run_ag
     assert!(herds.join("gamma-lead.md").exists());
     assert!(!herds.join(".renaming.json").exists());
     assert!(config_of(&laptop).contains("\ngamma = \"20"));
+}
+
+#[test]
+fn a_private_herd_written_by_hand_under_an_abandoned_renames_new_name_stays_private() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    std::fs::remove_file(laptop.state().join("ledger.json")).unwrap();
+    let _hosting = hosting_on(&laptop, &desktop, &url);
+    // As a kill leaves it before any file moved.
+    let herds = laptop.config().join("herds");
+    let begun = r#"{"old":"alpha","new":"gamma","prompts":[],"definition":"unmoved"}"#;
+    std::fs::write(herds.join(".renaming.json"), begun).unwrap();
+    std::fs::remove_file(herds.join("alpha.toml")).unwrap();
+    define(&laptop, "gamma");
+    let before = config_of(&laptop);
+
+    let (out, err, code) = laptop.run_loopherd(&["herd", "rename", "alpha", "gamma"], "");
+
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.contains("no herd alpha"), "{err}");
+    assert_eq!(config_of(&laptop), before);
+    let (out, err, code) = laptop.run_loopherd(&["herd", "remove", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(!config_of(&laptop).contains("gamma"));
+    assert!(!log_of(&desktop, "gamma").exists());
+}
+
+#[test]
+fn a_new_herd_starts_private_though_shared_listed_its_name() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    join_to_share(&laptop, &desktop, &url);
+    let listed = format!("{}\n[shared]\nold = true\n", config_of(&laptop));
+    std::fs::write(laptop.config().join("config.toml"), listed).unwrap();
+
+    let (out, err, code) = init_in_a_repo(&laptop)("old");
+
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("took old off [shared]"), "{out}");
+    let config = config_of(&laptop);
+    assert!(!config.contains("old = true"), "{config}");
 }
 
 #[test]
@@ -1922,6 +1967,7 @@ fn assert_stays_private_after(cut: std::sync::Arc<Cut>, at_once: bool) {
         std::thread::sleep(Duration::from_secs(12));
         let log = logged(&desktop, "alpha");
         assert!(log.contains("herd.removed"), "{log}");
+        assert!(log.contains("ledger.member_removed"), "{log}");
         assert!(!log.contains("secret-client"), "{log}");
 
         writable(0o755);

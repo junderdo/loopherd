@@ -1006,6 +1006,44 @@ mod tests {
         }
     }
 
+    /// Deletes `old`'s file after a kill and writes an unrelated `new` by hand.
+    fn replace_by_hand(s: &Setup) {
+        fs::remove_file(s.path("herds/old.toml")).unwrap();
+        s.write("herds/new.toml", "repo = \"/private\"\n");
+    }
+
+    #[test]
+    fn a_herd_written_by_hand_under_the_new_name_isnt_taken_for_the_renamed_one() {
+        let s = finished();
+        s.killed(Killed::AtTheGateRuns);
+        replace_by_hand(&s);
+
+        refused(&s, "new", "no herd old");
+
+        let herds = s.authority();
+        assert_eq!(herds.herds().unfinished_rename("old").unwrap(), None);
+        // Nor does what is left of it hold up another.
+        s.write("herds/third.toml", "repo = \"/r\"\n");
+        s.rename("third", "fourth").unwrap();
+        assert_eq!(s.read("herds/new.toml"), "repo = \"/private\"\n");
+    }
+
+    #[test]
+    fn a_rename_killed_as_its_definition_moves_goes_by_what_that_read() {
+        let killed = |definition: &str| {
+            let s = Setup::new();
+            s.write("herds/new.toml", definition);
+            let note = serde_json::json!({
+                "old": "old", "new": "new", "prompts": [],
+                "definition": {"moving": "repo = \"/r\"\n"},
+            });
+            s.write("herds/.renaming.json", &note.to_string());
+            s
+        };
+        killed("repo = \"/r\"\n").rename("old", "new").unwrap();
+        refused(&killed("repo = \"/private\"\n"), "new", "no herd old");
+    }
+
     #[test]
     fn a_herd_with_no_members_or_lead_is_renamed() {
         let s = Setup::new();

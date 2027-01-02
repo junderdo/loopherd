@@ -737,16 +737,23 @@ impl<'a> Mirror<'a> {
     }
 
     /// Publishes `herd` removed, with all it held, for a caller that called
-    /// [`Mirror::hold`] and removes it here. One another publishes,
-    /// or that holds nothing, is left as it is.
+    /// [`Mirror::hold`] and removes it here. Goes on with a removal stopped
+    /// partway, whose log names no herd and still holds its members. One
+    /// another publishes, or that holds nothing, is left as it is.
     pub fn publish_removed(&self, herd: &str, tries: u32) -> Result<()> {
         self.retrying(tries, || {
             let (folded, head) = self.folded(herd)?;
-            if folded["herd"].is_null() || self.published_elsewhere(herd, &folded)?.is_some() {
+            let left = herd_state::removal(&folded);
+            if left.is_empty() {
                 return Ok(true);
             }
-            let removed = herd_state::diff(&folded, &herd_state::empty());
-            self.append(herd, head, removed)?;
+            let theirs = self.publishers.others(&self.writer, self.log, herd);
+            if theirs.map_err(|e| anyhow!(e))? {
+                // Read again next time, as it may have been handed over since.
+                self.publishers.forget(herd);
+                return Ok(true);
+            }
+            self.append(herd, head, left)?;
             Ok(true)
         })
     }
@@ -2878,6 +2885,69 @@ mod tests {
         laptop.log.append("beta", "tower-adopt-1", theirs).unwrap();
         mirror.publish_removed("beta", 3).unwrap();
         assert_eq!(laptop.log.read_after("beta", 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_removal_stopped_after_its_first_event_sends_the_rest() {
+        let limited = LogError::RateLimited {
+            write_id: String::new(),
+            retry_after_ms: 1,
+        };
+        // (what stops it, tries a run has, whether the first run finishes it)
+        for (stopped_by, tries, first_finishes) in [
+            (limited, 1, true),
+            (LogError::Transport("reset".into()), 3, true),
+            (LogError::Transport("reset".into()), 1, false),
+        ] {
+            let laptop = Laptop::sharing("alpha = true");
+            laptop.record(json!({"name": "live"}));
+            laptop.say("live", "2026-12-17T10:00:00Z", "hello");
+            let pauses = laptop.authority.paused();
+            pauses.write("alpha", "2026-12-17T10:00:00Z", None).unwrap();
+            let log = crate::test_fakes::RefusingLog::folding(crate::herd_state::fold, []);
+            let device = Writer::Device("laptop".into());
+            let mirror = Mirror::new(&laptop.authority, &log, laptop.dir.path(), device);
+            mirror.publish("alpha", Share::Whole, None, 3).unwrap();
+            let state = || log.inner.snapshot("alpha").unwrap().state;
+            assert!(!state()["mailboxes"]["live"].is_null());
+            let why = format!("{stopped_by:?}, {tries} tries");
+
+            log.refuse_after(1, stopped_by);
+            let first = mirror.publish_removed("alpha", tries);
+            assert_eq!(first.is_ok(), first_finishes, "{why}: {first:?}");
+            assert!(state()["herd"].is_null(), "{why}");
+            if !first_finishes {
+                assert!(!state()["ledger"]["live"].is_null(), "{why}");
+                mirror.publish_removed("alpha", tries).unwrap();
+            }
+
+            let left = state();
+            for store in ["ledger", "mailboxes"] {
+                assert_eq!(left[store], json!({}), "{why}: {store}");
+            }
+            assert!(left["paused"].is_null(), "{why}");
+            let sent = log.tried_ids().len();
+            mirror.publish_removed("alpha", tries).unwrap();
+            assert_eq!(log.tried_ids().len(), sent, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_removal_another_device_left_partway_is_left_to_it() {
+        let laptop = Laptop::sharing("alpha = true");
+        for (n, body) in [
+            json!({"kind": "herd.defined", "definition": "", "prompts": {}}),
+            json!({"kind": "ledger.member_set", "member": "theirs", "record": {"name": "theirs"}}),
+            json!({"kind": "herd.removed"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("tower-sync-{}", n + 1);
+            laptop.log.append("alpha", &id, body).unwrap();
+        }
+        laptop.mirror().publish_removed("alpha", 1).unwrap();
+        assert_eq!(events_in(&laptop.log).len(), 3);
     }
 
     #[test]
