@@ -2696,6 +2696,29 @@ struct Alongside<'a> {
     shepherd: &'a str,
     open: &'a std::sync::atomic::AtomicBool,
     heard: &'a Heard,
+    sends: &'a Sends,
+}
+
+/// The notifications the followed herds' thread sends while the watch goes on,
+/// each marked as sent just before: one cut off by the process's exit is lost.
+#[derive(Default)]
+struct Sends(std::sync::Mutex<()>);
+
+impl Sends {
+    fn run(&self, send: impl FnOnce()) {
+        let _sending = self.lock();
+        send();
+    }
+
+    /// Returns once none is being sent. One begun later waits for the process
+    /// to end, unmarked, so the next watch sends it.
+    fn end(&self) {
+        std::mem::forget(self.lock());
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Whether the followed herds' messages are heard, as their thread tells the watch.
@@ -2806,8 +2829,14 @@ fn watch_followed(
     let mailboxes = authority.mailboxes().shared();
     let shepherds_name = name.clone().unwrap_or_else(|| context::SHEPHERD.into());
     let notify_left = |waiting: &[notify::Waiting]| {
-        if let Err(e) = notify_followed(waiting, &*mailboxes, &shepherds_name) {
-            eprintln!("loopherd watch: warning: sent no notification: {e:#}");
+        let send = || {
+            if let Err(e) = notify_followed(waiting, &*mailboxes, &shepherds_name) {
+                eprintln!("loopherd watch: warning: sent no notification: {e:#}");
+            }
+        };
+        match beside {
+            Some(beside) => beside.sends.run(send),
+            None => send(),
         }
     };
     let watcher = joined::Watcher {
@@ -2961,6 +2990,7 @@ struct FollowedWatch {
     again: std::sync::mpsc::Sender<()>,
     open: Arc<std::sync::atomic::AtomicBool>,
     heard: Arc<Heard>,
+    sends: Arc<Sends>,
     /// Why they aren't read now, as last warned.
     unread: Option<String>,
 }
@@ -3002,11 +3032,14 @@ impl FollowedWatch {
         let (again, dropped) = std::sync::mpsc::channel();
         let (shepherd, still_open) = (shepherd.to_string(), open.clone());
         let still_heard = heard.clone();
+        let sends = Arc::new(Sends::default());
+        let sent_here = sends.clone();
         let watch = move || {
             let beside = Alongside {
                 shepherd: &shepherd,
                 open: &still_open,
                 heard: &still_heard,
+                sends: &sent_here,
             };
             let reached = || drop(send.send(FollowedNews::Reached));
             let handover = std::cell::RefCell::default();
@@ -3043,8 +3076,16 @@ impl FollowedWatch {
             again,
             open,
             heard,
+            sends,
             unread: None,
         })
+    }
+}
+
+/// Dropped as the watch ends, right before the process does.
+impl Drop for FollowedWatch {
+    fn drop(&mut self) {
+        self.sends.end();
     }
 }
 
@@ -8732,6 +8773,48 @@ mod tests {
         let own = super::own_herds(dir.path(), dir.path());
         let old_form = own_route(dir.path(), dir.path(), &own).unwrap().unwrap();
         assert_eq!((old_form.dir, old_form.left), (alone.dir, alone.left));
+    }
+
+    #[test]
+    fn a_watch_ends_after_the_notification_being_sent_beside_it_and_before_any_other() {
+        use crate::shepherd_inbox::Listening;
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let sends = Arc::new(super::Sends::default());
+        let (news, again) = (mpsc::channel().1, mpsc::channel().0);
+        let watch = super::FollowedWatch {
+            news,
+            again,
+            open: Arc::default(),
+            heard: Arc::new(super::Heard(Listening::NO.into())),
+            sends: sends.clone(),
+            unread: None,
+        };
+        let (said, told) = mpsc::channel();
+        let (finish, finishing) = mpsc::channel::<()>();
+        let (sending, first) = (sends.clone(), said.clone());
+        std::thread::spawn(move || {
+            sending.run(|| {
+                first.send("sending").unwrap();
+                finishing.recv().unwrap();
+                first.send("sent").unwrap();
+            });
+        });
+        let within = |secs| told.recv_timeout(Duration::from_secs(secs));
+        assert_eq!(within(60), Ok("sending"));
+
+        let ended = said.clone();
+        std::thread::spawn(move || {
+            drop(watch);
+            ended.send("ended").unwrap();
+        });
+        assert!(within(1).is_err(), "it ended with one being sent");
+        finish.send(()).unwrap();
+        assert_eq!([within(60), within(60)], [Ok("sent"), Ok("ended")]);
+
+        std::thread::spawn(move || sends.run(|| said.send("another").unwrap()));
+        assert!(within(1).is_err(), "one began after it ended");
     }
 
     #[test]

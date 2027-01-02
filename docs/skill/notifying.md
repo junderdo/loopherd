@@ -53,6 +53,10 @@ Your watch prints no line for a worker, sets no pane label and waits on: its
 lead handles it. A send that fails there is a `<your name> note` line in your
 watch or its next, not a `note` for the member.
 
+Nobody is told of a worker whose lead runs on another machine than the one that
+publishes the herd, when that one's shepherd is who acts on it: the keeper's
+machine publishes it, or it names no keeper. Only what the lead asks itself is sent.
+
 Keeping a lead with `merge` off from merging, and its merge alert:
 `loopherd docs merge-guard`.
 

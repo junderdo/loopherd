@@ -613,7 +613,9 @@ machine that follows the herd, the lines end `(keeper: <name>)`, or `(on
 <device>)` when the herd names no keeper, or one who isn't on the authority. On
 the keeper's own machines they end
 `(on <device>)` too when another machine of theirs publishes the herd, as that
-one's shepherd acts. An authority too old to say
+one's shepherd acts. Where the publishing machine's shepherd acts and the herd's
+lead runs on another machine, no watch sends a `[notify]` for the lead's
+workers, only for the lead. An authority too old to say
 which herds a person publishes leaves every line tagged, and nothing is sent.
 A device paired before the authority had people belongs to no one, so it never
 acts as a keeper: `revoke` it and pair it again.

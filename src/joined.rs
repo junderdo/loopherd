@@ -3172,9 +3172,11 @@ pub fn watch(
                     handover.early.push((herd.clone(), event.clone()));
                 }
                 if counts {
+                    // Who acts is asked first, as what waits may take a read of the log to tell.
                     if watcher.lead.is_none()
-                        && let Some(waits) = waits_on_a_human(&*log, &herd, &event, state)
+                        && event.body["kind"] == "mailbox.appended"
                         && keepers.acts(&herd, keeper_in_file(state).as_deref()) == Acts::Here
+                        && let Some(waits) = waits_on_a_human(&*log, &herd, &event, state)
                     {
                         // Its lead handles it, but the lead's own watch notifies nobody of it (D323).
                         let waiting = match left_to_lead {
@@ -3532,8 +3534,8 @@ pub(crate) fn keeper_in_file(state: &Value) -> Option<String> {
     file.get("keeper")?.as_str().map(str::to_string)
 }
 
-/// What an event of `herd`'s has waiting on a human: a member's question or
-/// block, unless it has retired since or a human attends it in its own pane.
+/// What a mailbox entry in `herd`'s log has waiting on a human: a member's question
+/// or block, unless it has retired since or a human attends it in its own pane.
 fn waits_on_a_human(
     log: &dyn HerdLog,
     herd: &str,
@@ -3544,7 +3546,7 @@ fn waits_on_a_human(
     let member = body["member"].as_str()?;
     let record = &state["ledger"][member];
     let gone = record["retired"] == true || !record["attended"].is_null();
-    if body["kind"] != "mailbox.appended" || gone {
+    if gone {
         return None;
     }
     let entry: Entry = serde_json::from_value(body["entry"].clone()).ok()?;
@@ -6604,6 +6606,43 @@ mod watch_tests {
         };
 
         assert_eq!(blocked(0, None), blocked(1, Some("Bash")));
+    }
+
+    #[test]
+    fn a_machine_that_doesnt_act_on_a_herd_reads_no_log_to_tell_its_dialogs_apart() {
+        let (desktop, state) = led_herd_keeping("keeper = \"bob\"");
+        for (secs, reason) in [(0, None), (1, Some("Bash".to_string()))] {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs);
+            let entry = Entry::new(at, Body::Blocked { reason });
+            desktop.mailbox("alpha", "lh-1", secs, serde_json::to_value(entry).unwrap());
+        }
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (counted, synced) = (reads.clone(), reads.clone());
+        // It doesn't say what bob publishes, so his machine doesn't act.
+        let log = Hooked {
+            log: desktop.log.clone(),
+            hook: move |herd: Option<&str>| {
+                counted.fetch_add(herd.map_or(0, |_| 1), Ordering::SeqCst);
+                Ok(())
+            },
+        };
+        let follow = desktop.follows();
+        let follows: Arc<Follows> = Arc::new(move |herd: &str, cursor: u64| {
+            synced.store(0, Ordering::SeqCst);
+            follow(herd, cursor)
+        });
+        let bob = Roster::of_cloud_people(Some("p-bob"));
+        let watcher = Watcher {
+            roster: Some(&bob),
+            left_waiting: Some(&|left: &[Waiting]| panic!("{left:?}")),
+            ..ON_THE_LAPTOP
+        };
+        let mut joined = JoinedAuthority::new(Arc::new(log), state.path(), &PIN);
+
+        let wake = watch(&mut joined, follows, &[], Some(QUIET), &watcher, None, None);
+
+        assert!(wake.unwrap().is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "reads once it follows");
     }
 
     /// Never catches up with its herd's log.
