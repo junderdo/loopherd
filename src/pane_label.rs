@@ -227,9 +227,11 @@ fn is_one_line_block(line: &str) -> bool {
 }
 
 /// What follows one subagent's or teammate's message, the report a subagent
-/// hands back included, and the note Claude adds after it.
+/// hands back included, and the note Claude adds after it. The prompt hook
+/// gets the bare element; the transcript adds the opening line and note (D520).
 fn strip_subagent_message(prompt: &str) -> Option<&str> {
-    const LEADS: [&str; 2] = [
+    const LEADS: [&str; 3] = [
+        "<agent-message ",
         "Another Claude session sent a message:\n<agent-message ",
         "Another Claude session sent a message while you were working:\n<agent-message ",
     ];
@@ -881,6 +883,36 @@ pub(crate) mod tests {
         ))
         .unwrap();
         input["prompt"].as_str().unwrap().to_string()
+    }
+
+    /// The prompt of a subagent's hand-back, as captured.
+    pub(crate) fn captured_handback() -> String {
+        let input: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/prompt-hook/subagent-handback-bare.json"
+        ))
+        .unwrap();
+        input["prompt"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_captured_handback_keeps_the_label_but_human_text_beside_it_clears_it() {
+        let handback = captured_handback();
+        let kept = |prompt: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let herdr = FakeHerdr::new(&[]);
+            let mailboxes = FileMailboxes::at(dir.path());
+            ask(&herdr, &mailboxes).unwrap();
+            assert!(herdr.label("w9:p0").is_some());
+            let input = serde_json::json!({ "prompt": prompt }).to_string();
+            prompted(&herdr, &mailboxes, "w9:p0", input.as_bytes()).unwrap();
+            herdr.label("w9:p0").is_some()
+        };
+
+        assert!(kept(&handback));
+        assert!(kept(&format!("{handback}\n\n{}", subagent_finished())));
+        assert!(!kept(&format!("use postgres\n{handback}")));
+        assert!(!kept(&format!("{handback} use postgres")));
+        assert!(!kept(&format!("{handback}\nuse postgres")));
     }
 
     #[test]

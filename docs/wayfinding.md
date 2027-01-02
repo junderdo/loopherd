@@ -528,6 +528,7 @@ says; it checks open PRs.
 | [D517](decisions/D517.md) | From LH-2217, amends D275: on a terminal the installers ask in four numbered sections, explaining each question and printing its result; the summary is a table, and `Next: loopherd start` is the last line, after doctor. ASCII without a UTF-8 locale or with `TERM=dumb`. `setup` by hand has the same headings, unnumbered. |
 | [D518](decisions/D518.md) | From LH-2218, amends D157's "skip and tell": what `herd upgrade` shows for the human to place is also saved, one entry per migration id, to `upgrades/<herd>.md` in the state dir before the question after it, and the run ends with a prompt to paste to the shepherd naming each herd's file. Declined or settled entries go; an unwritable file is told and fails nothing. |
 | [D519](decisions/D519.md) | From LH-2216; amends D55, D188 and D243. The shepherd's watch says `all drained` only once the messages waiting in each shared or followed herd were read, or couldn't be, within 10 seconds. It says it once a drain, told by the herds' pause times; the shepherd then re-arms, and that watch stays up for messages. All-private herds and a lead's watch are as before. |
+| [D520](decisions/D520.md) | From LH-1964; amends D181. Claude Code's prompt hook gets a subagent's hand-back as a bare `<agent-message …>` element, without the opening line and note its transcript shows, so the bare element neither answers a lead's wait, clears its pane label, nor cancels a pending self-restart. Text beside it still does. |
 
 ## Emerging model
 

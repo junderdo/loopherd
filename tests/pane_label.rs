@@ -136,6 +136,8 @@ const SUBAGENT_DONE: &str = include_str!("fixtures/prompt-hook/subagent-finished
 // SubagentHandback report that comes as a prompt of its own, and a background
 // task's notification under the preamble some sessions add.
 const HANDBACK: &str = include_str!("fixtures/prompt-hook/subagent-handback.json");
+// Captured from Claude Code 2.1.358: the hand-back as the hook gets it (D520).
+const BARE_HANDBACK: &str = include_str!("fixtures/prompt-hook/subagent-handback-bare.json");
 const SYSTEM_NOTIFICATION: &str = include_str!("fixtures/prompt-hook/system-notification.json");
 // The preamble Claude Code 2.1.341 uses when a typed message shares the
 // notification's turn, copied from its binary's strings; the block is made up.
@@ -156,7 +158,13 @@ fn a_finished_background_task_or_subagent_neither_answers_a_lead_nor_clears_its_
         .join("state/loopherd/reports/.awaiting-w1%3Ap0");
     assert!(awaiting.exists());
 
-    for input in [TASK_DONE, SUBAGENT_DONE, HANDBACK, SYSTEM_NOTIFICATION] {
+    for input in [
+        TASK_DONE,
+        SUBAGENT_DONE,
+        HANDBACK,
+        BARE_HANDBACK,
+        SYSTEM_NOTIFICATION,
+    ] {
         world.hook("w1:p0", "prompt-hook", input);
     }
 
