@@ -696,7 +696,7 @@ mod tests {
         let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
         let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
         let script = "#!/bin/sh\necho 'no name on machine' >&2\nexit 1\n";
-        crate::test_fakes::executable(&gh.program, script.to_string());
+        crate::test_fakes::executable(&gh.program, script);
         let included = dir.path().join(".git/machine");
         std::fs::write(&included, "[").unwrap();
 

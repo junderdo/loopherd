@@ -1846,7 +1846,7 @@ mod tests {
         let script = "#!/bin/sh\ncase \"$1\" in\nlocks) exit 0 ;;\n\
                       hang) exec /bin/sleep 20 ;;\nesac\n\
                       echo 'no name on machine' >&2\nexit 1\n";
-        crate::test_fakes::executable(&bin.join("git-lfs"), script.to_string());
+        crate::test_fakes::executable(&bin.join("git-lfs"), script);
 
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
