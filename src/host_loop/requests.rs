@@ -768,6 +768,8 @@ pub struct Requests {
     /// How far each private herd's log on a `serve` machine was passed over,
     /// since no request from before it is shared runs; `None` until read.
     passed_over: Option<BTreeMap<String, u64>>,
+    /// Whether `passed_over` holds what its file doesn't, a write having failed.
+    passed_over_unsaved: bool,
 }
 
 /// An event to log, kept as first made so sending it again repeats nothing.
@@ -862,6 +864,7 @@ impl Requests {
             shared: BTreeMap::new(),
             settled: BTreeSet::new(),
             passed_over: None,
+            passed_over_unsaved: false,
         }
     }
 
@@ -1090,15 +1093,20 @@ impl Requests {
     }
 
     /// Takes every request up to each of `ends`, in a private herd's log, as
-    /// not this machine's to run, now and after a restart.
+    /// not this machine's to run, now and after a restart. A failed write
+    /// still counts in this process, and the next pass tries it again.
     fn pass_over(&mut self, state: &Path, ends: BTreeMap<String, u64>) -> Result<()> {
         let kept = self.passed_over(state)?;
-        if ends.iter().all(|(herd, end)| kept.get(herd) == Some(end)) {
-            return Ok(());
-        }
+        let news = ends.iter().any(|(herd, end)| kept.get(herd) != Some(end));
         kept.extend(ends);
         let text = serde_json::to_string(kept)?;
-        crate::joined::write_replacing(&Requests::passed_over_file(state), &text)
+        if !news && !self.passed_over_unsaved {
+            return Ok(());
+        }
+        self.passed_over_unsaved = true;
+        crate::joined::write_replacing(&Requests::passed_over_file(state), &text)?;
+        self.passed_over_unsaved = false;
+        Ok(())
     }
 
     /// Where the requests of `herd`, published by this machine's own `serve`,
@@ -3332,6 +3340,43 @@ mod tests {
         host.send("beta", "phone-2", pause_request());
         served("alpha = true\nbeta = true");
         assert!(host.is_paused("beta"));
+    }
+
+    #[test]
+    fn a_private_herds_old_requests_never_run_though_how_far_they_went_once_failed_to_save() {
+        for saved_before_shared in [true, false] {
+            let host = Host::new();
+            let shares = serving(&host, "alpha = true");
+            let requests = || Requests::new(Writer::Authority, None).sharing(Some(shares.clone()));
+            let mut running = requests();
+            host.pass(&mut running);
+            // A folder there fails each write, and is made only once the file was read.
+            let file = Requests::passed_over_file(&shares.state);
+            std::fs::create_dir_all(&file).unwrap();
+            published(&host, "beta", "authority:adopt-1");
+            host.send("beta", "phone-1", pause_request());
+            let failed = running.pass(&*host.log, &host.desk());
+            assert!(
+                failed.iter().any(|f| f.contains("passed over")),
+                "{failed:?}"
+            );
+
+            if saved_before_shared {
+                std::fs::remove_dir(&file).unwrap();
+                host.pass(&mut running);
+                assert!(file.is_file(), "never written again");
+                serving(&host, "alpha = true\nbeta = true");
+            } else {
+                serving(&host, "alpha = true\nbeta = true");
+                running.pass(&*host.log, &host.desk());
+                assert!(!host.is_paused("beta"), "run in the same process");
+                std::fs::remove_dir(&file).unwrap();
+                host.pass(&mut running);
+                assert!(file.is_file(), "never written again");
+            }
+            host.pass(&mut requests());
+            assert!(!host.is_paused("beta"), "run after a restart");
+        }
     }
 
     #[test]
