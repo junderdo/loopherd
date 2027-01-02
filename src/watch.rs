@@ -10685,13 +10685,10 @@ mod tests {
             .unwrap();
             events.into_iter().map(|(_, e)| e.line).collect::<Vec<_>>()
         };
-        assert!(world.checking_watch().is_empty());
+        assert!(poll(&world).is_empty());
         world.ledger.0.get_mut("lead-cards").unwrap().created = "2026-11-02T00:00:00Z".into();
-        assert!(
-            world.checking_watch().is_empty(),
-            "the old spawn's poll confirmed it"
-        );
-        assert_eq!(world.checking_watch(), ["lead-cards no broker"]);
+        assert!(poll(&world).is_empty(), "the old spawn's poll confirmed it");
+        assert_eq!(poll(&world), ["lead-cards no broker"]);
     }
 
     #[test]
@@ -10714,15 +10711,15 @@ mod tests {
             .unwrap();
             events.into_iter().map(|(_, e)| e.line).collect::<Vec<_>>()
         };
-        assert!(world.checking_watch().is_empty());
+        assert!(poll(&world).is_empty());
         world.ledger.0.get_mut("lead-cards").unwrap().retired = true;
-        assert!(world.checking_watch().is_empty());
+        assert!(poll(&world).is_empty());
         world.ledger.0.get_mut("lead-cards").unwrap().retired = false;
         assert!(
-            world.checking_watch().is_empty(),
+            poll(&world).is_empty(),
             "the poll before it retired confirmed it"
         );
-        assert_eq!(world.checking_watch(), ["lead-cards no broker"]);
+        assert_eq!(poll(&world), ["lead-cards no broker"]);
     }
 
     #[test]
