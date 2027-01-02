@@ -109,8 +109,10 @@ old build until then. On the machine that runs `serve`, leave nothing on
 v0.4.0 or before: `serve` writes a `shared_on` line to `config.toml`
 ([Share the host's herds](authority.md#share-the-hosts-herds)), which those
 versions can't read: an old `feed` there refuses, and so does a lead's through
-a broker still on the old build. Update a laptop that [shares its
-herds on another machine's `serve`](authority.md#host-on-a-remote-authority)
+a broker still on the old build. The line stays when the machine later stops
+running `serve` and joins another authority, so the same holds there. Update a
+laptop that [shares its herds on another machine's
+`serve`](authority.md#host-on-a-remote-authority)
 together with that machine, the laptop first: restart its `loopherd host`
 before that machine's `serve`. Update the machines that only
 follow herds too: an older loopherd there can print a report again or skip one
