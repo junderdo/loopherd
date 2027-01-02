@@ -261,10 +261,11 @@ impl Grants {
 
     /// Publishes the names this machine's feed took in `herd` by itself that
     /// `log` lacks, less those whose member started, as its record holds the
-    /// name, and those `log` holds as another machine's; then keeps those and what `log` holds of the herd's reservations.
-    /// For the one runner that grants in `herd`, once all it granted is logged
-    /// and it has read `log` through `read`. Returns why each name the
-    /// authority refused for good stays unpublished.
+    /// name, and those `log` holds as another machine's; then keeps those and
+    /// what `log` holds of the herd's reservations. For the one runner that
+    /// grants in `herd`, once all it granted is logged and it has read `log`
+    /// through `read`. Returns why each name the authority refused for good
+    /// stays unpublished.
     pub fn settle(
         &self,
         log: &dyn HerdLog,
