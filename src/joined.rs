@@ -2818,8 +2818,10 @@ pub fn watch(
     }
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut caught_up = BTreeSet::new();
-    let mut publishers = BTreeMap::new();
-    // The host of each request followed here, so its answer needs no read of the log.
+    let publishers = requests::LastPublishers::default();
+    // Answers that don't count so far: one does once its writer publishes the herd.
+    let mut early: Vec<(String, Event)> = vec![];
+    // The host of each request followed or read here, so its answer needs no more reads of the log.
     let mut followed: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
     let mut lines = vec![];
     let mut waiting = vec![];
@@ -2951,9 +2953,25 @@ pub fn watch(
                 ) {
                     first.push_str(&format!(" (on {host})"));
                 }
+                publishers.followed(&herd, &event);
+                if requests::Writer::publishing(&event.write_id).is_some() {
+                    early.retain(|(of, done)| {
+                        let counts = *of == herd
+                            && answered(&*log, of, done, event.seq, &mut followed, &publishers);
+                        if counts {
+                            lines.extend(wake_lines(of, &done.body));
+                        }
+                        !counts
+                    });
+                }
                 let counts = woken.is_empty()
                     || event.body["kind"] != "request.done"
-                    || answered(&*log, &herd, &event, &followed, &mut publishers);
+                    || answered(&*log, &herd, &event, event.seq, &mut followed, &publishers);
+                let request = event.body["request"].as_u64();
+                let asked = request.and_then(|seq| followed.get(&(herd.clone(), seq)));
+                if !counts && asked.is_some_and(Option::is_none) {
+                    early.push((herd.clone(), event.clone()));
+                }
                 if counts {
                     if watcher.lead.is_none()
                         && !left_to_lead
@@ -3136,25 +3154,33 @@ impl Leads {
     }
 }
 
-/// Whether `done` answers its request, read from the log only when it came
-/// before this watch began; an answer whose request can't be read counts for nothing.
+/// Whether `done` answers its request as of event `now`, the request read from
+/// the log only when it came before this watch began; an answer whose request
+/// or herd's publishers can't be read counts for nothing.
 fn answered(
     log: &dyn HerdLog,
     herd: &str,
     done: &Event,
-    followed: &BTreeMap<(String, u64), Option<String>>,
-    publishers: &mut BTreeMap<String, requests::Writer>,
+    now: u64,
+    followed: &mut BTreeMap<(String, u64), Option<String>>,
+    publishers: &requests::LastPublishers,
 ) -> bool {
     let Some(seq) = done.body["request"].as_u64() else {
         return false;
     };
-    let host = match followed.get(&(herd.to_string(), seq)) {
-        Some(host) => Some(host.clone()),
-        None => requests::request_host(log, herd, seq),
+    let request = (herd.to_string(), seq);
+    if !followed.contains_key(&request) {
+        let Some(host) = requests::request_host(log, herd, seq) else {
+            return false;
+        };
+        followed.insert(request.clone(), host);
+    }
+    let host = &followed[&request];
+    let published = match host {
+        Some(_) => Ok(requests::History::default()),
+        None => publishers.history_through(log, herd, now),
     };
-    host.is_some_and(|host| {
-        requests::answers_its_request(log, herd, done, host.as_deref(), publishers)
-    })
+    published.is_ok_and(|published| published.counts(done, seq, host.as_deref()))
 }
 
 /// Keeps `leads` to the leads on other machines than `here`, each with its
@@ -4200,6 +4226,70 @@ mod watch_tests {
             watched(&desktop, state.path(), &[]).unwrap(),
             ["request tell done (herd alpha): exit 0, told pr-7"]
         );
+    }
+
+    #[test]
+    fn an_answer_wakes_a_watch_once_any_host_since_its_request_gave_it() {
+        let defined = || json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        let done = |device: &str| {
+            json!({
+                "kind": "request.done", "request": 3, "verb": "tell", "code": 0,
+                "message": format!("told by {device}"), "actor": {"device": device},
+            })
+        };
+        for (case, events, woken) in [
+            (
+                "moved before the answer was read",
+                vec![
+                    ("desktop-done-3", done("desktop")),
+                    ("laptop-sync-5", defined()),
+                ],
+                Some("desktop"),
+            ),
+            (
+                "answered by the new host",
+                vec![
+                    ("laptop-sync-4", defined()),
+                    ("laptop-done-3", done("laptop")),
+                ],
+                Some("laptop"),
+            ),
+            (
+                "answered before the new host's first publish",
+                vec![
+                    ("laptop-done-3", done("laptop")),
+                    ("laptop-sync-5", defined()),
+                ],
+                Some("laptop"),
+            ),
+            (
+                "answered by no host",
+                vec![
+                    ("phone-done-3", done("phone")),
+                    ("laptop-sync-5", defined()),
+                ],
+                None,
+            ),
+        ] {
+            let desktop = Desktop::new();
+            desktop.pane("alpha", "lh-1", "working");
+            let append = |write_id: &str, body: Value| {
+                desktop.log.append("alpha", write_id, body).unwrap();
+            };
+            append("desktop-adopt-1", defined());
+            let state = TempDir::new().unwrap();
+            assert_eq!(watched(&desktop, state.path(), &[]), None, "{case}");
+            append("phone-1", json!({"kind": "request", "verb": "tell"}));
+            for (write_id, body) in events {
+                append(write_id, body);
+            }
+            let expected = woken.map(|device| {
+                vec![format!(
+                    "request tell done (herd alpha): exit 0, told by {device}"
+                )]
+            });
+            assert_eq!(watched(&desktop, state.path(), &[]), expected, "{case}");
+        }
     }
 
     /// The desktop's log, but a read after `fail_at` fails as a dropped link would.

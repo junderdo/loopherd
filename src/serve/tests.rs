@@ -3644,8 +3644,8 @@ fn no_operators_write_makes_a_device_a_herds_publisher() {
     for id in PUBLISHERS_IDS {
         let sent = operator.append("alpha", id, request("tell"));
         assert_eq!(
-            crate::host_loop::requests::publisher_of(&*log, "alpha"),
-            Ok(Writer::Device("laptop".into())),
+            crate::host_loop::requests::last_publisher(&*log, "alpha"),
+            Ok(Some(Writer::Device("laptop".into()))),
             "after a tell sent as {id}"
         );
         assert_forbidden(sent);
@@ -3690,7 +3690,11 @@ fn a_second_owners_device_takes_a_herd_over_by_publishing_its_state() {
     let (log, running) = served_log(dir.path());
     let desk = paired(&running, dir.path(), None, "desk");
     let (laptop, desk) = (client(&running, TOKEN), client(&running, &desk));
-    let publisher = || crate::host_loop::requests::publisher_of(&*log, "alpha").unwrap();
+    let publisher = || {
+        crate::host_loop::requests::last_publisher(&*log, "alpha")
+            .unwrap()
+            .unwrap()
+    };
     let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
     let paused = json!({"kind": "paused.set", "since": "T1", "reason": null});
 
