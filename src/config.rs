@@ -43,6 +43,9 @@ pub struct ConfigFile {
     /// joined; one defined here and not listed is private (D508).
     #[serde(default)]
     pub shared: BTreeMap<String, Share>,
+    /// The authority `shared` was written for, a URL or [`OWN_SERVE`]; unset,
+    /// the one joined. Read for any other authority, `shared` is empty (D527).
+    shared_on: Option<String>,
     /// The shepherd here over a herd this machine follows, by herd, over its
     /// herd file's `shepherd`; `shepherd` is the default one (D508).
     #[serde(default)]
@@ -61,7 +64,18 @@ pub struct ConfigFile {
     _notify: Option<toml::Value>,
 }
 
+/// `shared_on` for the authority this machine's own `serve` is.
+const OWN_SERVE: &str = "serve";
+
 impl ConfigFile {
+    /// The authority this machine shares its herds on, as `shared_on` names it.
+    fn shares_on(&self) -> &str {
+        match &self.authority {
+            Some(AuthoritySetting::Joined(url) | AuthoritySetting::Hosts(url)) => url,
+            _ => OWN_SERVE,
+        }
+    }
+
     /// Whether this machine joined another machine's authority.
     pub fn joined(&self) -> bool {
         matches!(self.authority, Some(AuthoritySetting::Joined(_)))
@@ -328,6 +342,7 @@ pub fn set_joined_authority(config: &Path, url: &str) -> Result<Vec<String>> {
             unshared = herds.map(|(herd, _)| herd.to_string()).collect();
         }
         join_in(doc, url);
+        fit_shared(doc);
         Ok(())
     })?;
     Ok(unshared)
@@ -389,7 +404,21 @@ pub fn set_share(config: &Path, herd: &str, share: Share) -> Result<()> {
     edit(config, |doc| share_in(doc, herd, share))
 }
 
+/// Empties a `[shared]` of `doc`'s that `shared_on` says was written for
+/// another authority than the one joined.
+fn fit_shared(doc: &mut DocumentMut) {
+    let Some(on) = doc.get("shared_on").and_then(Item::as_str).map(with_port) else {
+        return;
+    };
+    let joined = doc.get("authority").and_then(Item::as_str).map(with_port);
+    if let Some(url) = joined.filter(|url| *url != on) {
+        doc.remove("shared");
+        replace_value(doc.as_table_mut(), "shared_on", Value::from(url));
+    }
+}
+
 fn share_in(doc: &mut DocumentMut, herd: &str, share: Share) -> Result<()> {
+    fit_shared(doc);
     let shared = doc
         .entry("shared")
         .or_insert_with(|| Item::Table(Table::new()))
@@ -399,25 +428,48 @@ fn share_in(doc: &mut DocumentMut, herd: &str, share: Share) -> Result<()> {
     Ok(())
 }
 
-/// Whether `config` has a `[shared]` table, even an empty one.
-pub fn has_shares(config: &Path) -> Result<bool> {
-    let text = read_text(config)?;
-    let file: toml::Table = toml::from_str(&text).with_context(|| config.display().to_string())?;
-    Ok(file.contains_key("shared"))
+/// Which list of shared herds this machine's own `serve` has in `config`.
+#[derive(Debug, PartialEq)]
+pub enum ServeList {
+    /// None was ever written for it.
+    Never,
+    /// It had one, and this machine joined another authority since.
+    Left,
+    Has(BTreeMap<String, Share>),
 }
 
-/// Writes the `[shared]` table a `serve` machine lacks, listing `published` as
-/// shared whole. Written with no herd too, as having the table is what says
-/// that this was done (D508 item 14).
-pub fn start_sharing(config: &Path, published: &BTreeSet<String>) -> Result<()> {
+/// The herds shared on this machine's own `serve`.
+pub fn serve_list(config: &Path) -> Result<ServeList> {
+    let file = read(config)?;
+    Ok(match file.shared_on.as_deref() {
+        None => ServeList::Never,
+        Some(OWN_SERVE) => ServeList::Has(file.shared),
+        Some(_) => ServeList::Left,
+    })
+}
+
+/// Makes `[shared]` the list of this machine's own `serve`, holding
+/// `published`, each shared whole. Returns the herds it held for another
+/// authority, which it takes off.
+pub fn start_sharing(config: &Path, published: &BTreeSet<String>) -> Result<Vec<String>> {
+    let mut set_aside = vec![];
     edit(config, |doc| {
-        doc.entry("shared")
-            .or_insert_with(|| Item::Table(Table::new()));
+        if doc.get("shared_on").and_then(Item::as_str) != Some(OWN_SERVE)
+            && let Some(shared) = doc.remove("shared")
+        {
+            let herds = shared.as_table_like().into_iter().flat_map(|t| t.iter());
+            set_aside = herds.map(|(herd, _)| herd.to_string()).collect();
+        }
+        if doc.get("shared_on").is_none() {
+            lift_header(doc);
+        }
+        replace_value(doc.as_table_mut(), "shared_on", Value::from(OWN_SERVE));
         for herd in published {
             share_in(doc, herd, Share::Whole)?;
         }
         Ok(())
-    })
+    })?;
+    Ok(set_aside)
 }
 
 /// Takes `herd` off `[shared]`; whether it was there.
@@ -430,14 +482,12 @@ pub fn rename_share(config: &Path, old: &str, new: &str) -> Result<bool> {
     Ok(take_share(config, old, Some(new))?.is_some())
 }
 
-/// Takes `herd`'s entry off `[shared]`, to `renamed` when given. An emptied
-/// table goes too, unless this machine may `serve`, which would fill it again.
+/// Takes `herd`'s entry off `[shared]`, to `renamed` when given.
 fn take_share(config: &Path, herd: &str, renamed: Option<&str>) -> Result<Option<Share>> {
     let Some(share) = shares(config)?.remove(herd) else {
         return Ok(None);
     };
     edit(config, |doc| {
-        let joined = doc.get("authority").is_some_and(Item::is_str);
         let shared = doc.get_mut("shared").and_then(Item::as_table_like_mut);
         let mut emptied = false;
         if let Some(shared) = shared {
@@ -446,7 +496,7 @@ fn take_share(config: &Path, herd: &str, renamed: Option<&str>) -> Result<Option
         }
         match renamed {
             Some(renamed) => share_in(doc, renamed, share)?,
-            None if emptied && joined => drop(doc.remove("shared")),
+            None if emptied => drop(doc.remove("shared")),
             None => {}
         }
         Ok(())
@@ -1035,7 +1085,7 @@ fn read_text(config: &Path) -> Result<String> {
 
 fn check(text: &str) -> Result<ConfigFile> {
     herd::one_new_tasks(text, "lead_defaults")?;
-    let file: ConfigFile = toml::from_str(text)?;
+    let mut file: ConfigFile = toml::from_str(text)?;
     let shepherd = file.shepherd.as_ref().and_then(|s| s.context_limit);
     check_limit("default_context_limit", file.default_context_limit)?;
     check_tokens("context_window", file.context_window)?;
@@ -1049,6 +1099,10 @@ fn check(text: &str) -> Result<ConfigFile> {
     }
     if let Some((herd, max)) = file.max.iter().find(|(_, max)| **max < 1) {
         bail!("max.{herd} must be at least 1, got {max}");
+    }
+    let elsewhere = |on: &String| with_port(on) != with_port(file.shares_on());
+    if file.shared_on.as_ref().is_some_and(elsewhere) {
+        file.shared.clear();
     }
     Ok(file)
 }
@@ -2192,6 +2246,25 @@ mod authority_tests {
             fs::read_to_string(&config).unwrap(),
             "authority = \"https://cloud.example\"\n\n[shared]\nalpha = true\n"
         );
+    }
+
+    #[test]
+    fn a_list_written_for_serve_shares_nothing_on_an_authority_joined_since() {
+        let served = "shared_on = \"serve\"\n\n[shared]\nalpha = true\n";
+        let (_dir, config) = file(served);
+        assert!(matches!(serve_list(&config).unwrap(), ServeList::Has(s) if s.len() == 1));
+        let left = set_joined_authority(&config, "https://cloud.example").unwrap();
+        assert_eq!(left, ["alpha"]);
+        assert!(shares(&config).unwrap().is_empty());
+        assert_eq!(serve_list(&config).unwrap(), ServeList::Left);
+
+        // As edited by hand, which leaves the list.
+        let (_dir, config) = file(&format!("authority = \"https://cloud.example\"\n{served}"));
+        assert!(shares(&config).unwrap().is_empty());
+        assert_eq!(publishing_authority(&config).unwrap(), None);
+        set_share(&config, "beta", Share::Whole).unwrap();
+        let shared = shares(&config).unwrap();
+        assert_eq!(shared.into_keys().collect::<Vec<_>>(), ["beta"]);
     }
 
     #[test]

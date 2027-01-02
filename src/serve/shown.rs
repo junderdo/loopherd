@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::herd_log::{Appended, Event, HerdLog, LogError, Snapshot};
 use crate::host_loop::requests::LastPublishers;
+use crate::share::CantTell;
 
 /// Whether this machine keeps a herd private, so that no client may see it or write to it.
 pub type KeepsPrivate = Box<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>;
@@ -20,8 +21,9 @@ pub struct Shown {
 impl Shown {
     /// A device that published a herd of that name first keeps it (D508 item 7).
     fn hides(&self, herd: &str) -> Result<bool, LogError> {
-        let private = (self.keeps_private)(herd)
-            .map_err(|e| LogError::Internal(format!("tell whether {herd} is shared: {e:#}")))?;
+        // Its own words may quote config.toml, which never leaves this machine.
+        let private =
+            (self.keeps_private)(herd).map_err(|_| LogError::Internal(CantTell.to_string()))?;
         Ok(private && !published_by_device(&*self.log, &self.publishers, herd)?)
     }
 
@@ -53,7 +55,13 @@ pub fn device_publishing(log: &dyn HerdLog, herd: &str) -> Option<String> {
 
 impl HerdLog for Shown {
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
-        self.shown(herd)?.append(herd, write_id, body)
+        match self.shown(herd)?.append(herd, write_id, body) {
+            // Naming the herd in the way would tell of a private one.
+            Err(LogError::CaseTwin { held, .. }) if self.hides(&held)? => {
+                Err(LogError::BadHerdName(herd.into()))
+            }
+            appended => appended,
+        }
     }
 
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {

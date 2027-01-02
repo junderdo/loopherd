@@ -3393,10 +3393,13 @@ fn share_on_own_serve(
              start it, then run this again"
         );
     }
-    if !config::has_shares(&config_of(paths))? {
+    if !matches!(
+        config::serve_list(&config_of(paths))?,
+        config::ServeList::Has(_)
+    ) {
         bail!(
-            "refused: {} has no [shared] table, which `loopherd authority serve` writes as it \
-             starts; restart it, and if it warns that it can't, fix that first",
+            "refused: {} has no list of the herds `loopherd authority serve` shares, which that \
+             writes as it starts; restart it, and if it warns that it can't, fix that first",
             config_of(paths).display()
         );
     }
@@ -3474,21 +3477,26 @@ fn shared_as(paths: &Paths, herd: &str) -> Result<Option<Here>> {
 /// Fails, on a machine whose `config.toml` has the old `[authority] url`, when
 /// one of `herds` is published from here, as `change` to it is recorded
 /// nowhere until the authority has it: a herd renamed would be private, and
-/// one made under the name of a herd removed would be published. So does one
-/// whose own `serve` published herds and hasn't written `[shared]` yet.
+/// one made under the name of a herd removed would be published. Where this
+/// machine's own `serve` published herds and has no list of them yet, writes
+/// that, or fails while `serve` runs, which is then failing to.
 fn refuse_before_conversion(paths: &Paths, herds: &[&str], change: &str) -> Result<()> {
     let config = paths.config_dir();
-    if share::serves(config) && !config::has_shares(&config_of(paths))? {
-        let logged = in_own_log(paths, |log| Ok(log.herds()?))
-            .context("refused: can't tell which herds `loopherd authority serve` publishes")?;
-        if let Some(herd) = herds
-            .iter()
-            .find(|h| logged.iter().flatten().any(|l| l == *h))
-        {
-            bail!(
-                "refused: `loopherd authority serve` published {herd} and hasn't listed it in \
-                 [shared] yet; restart it, then run this again"
-            );
+    if share::serves(config) {
+        let log = serve::log_dir(&paths.state);
+        if log.exists() && config::serve_list(&config_of(paths))? == config::ServeList::Never {
+            let can = "refused: can't tell which herds `loopherd authority serve` published";
+            let Some(log) =
+                serve::JournaledLog::open_unserved(&log, herd_state::fold).context(can)?
+            else {
+                bail!(
+                    "refused: `loopherd authority serve` hasn't written which herds it shares, so \
+                     {change} could share or hide one; restart it, then run this again"
+                );
+            };
+            if let Some(converted) = share::Serving::new(config).convert(&log)? {
+                say_converted(&config_of(paths), &converted);
+            }
         }
         return Ok(());
     }
@@ -6730,8 +6738,12 @@ fn serve_log(
     serving: Arc<share::Serving>,
 ) -> Result<i32> {
     let authority = EmbeddedAuthority::from_env()?;
-    // Before any client can ask, so none finds a herd served until now gone.
+    // Before any client can ask, so none finds a herd served until now gone,
+    // and said before anything can fail, since no later start says it.
     let converted = serving.convert(&*log);
+    if let Ok(Some(converted)) = &converted {
+        say_converted(&config_of(paths), converted);
+    }
     let shown = serving.clone();
     let running = serve::start(serve::Config {
         listen,
@@ -6763,9 +6775,40 @@ fn serve_log(
     Ok(0)
 }
 
-/// Prints what giving `config.toml` its `[shared]` did, `converted` at the
-/// first try. One that failed is warned of once for each cause, and tried
-/// again until it works or one of `stops` is set (D508 item 14).
+/// Prints which herds `serve` shares by the list it just wrote, and how to
+/// share the others.
+fn say_converted(config: &Path, converted: &share::Converted) {
+    let config = config.display();
+    let share::Converted {
+        shared,
+        private,
+        set_aside,
+    } = converted;
+    if !set_aside.is_empty() {
+        println!(
+            "took {} off [shared] in {config}: that list was written for another authority, so \
+             it isn't used here. If this machine joins that authority again, it shares none of \
+             its herds there until you run `loopherd herd share <herd>` for each again; what \
+             went up there stays there",
+            set_aside.join(", ")
+        );
+    }
+    let listed: Vec<String> = shared.iter().map(|h| format!("{h} = true")).collect();
+    match listed.is_empty() {
+        true => println!("{config} now says that `serve` shares no herd of this machine's"),
+        false => println!(
+            "{config} now lists the herds `serve` publishes; wrote [shared] {}",
+            listed.join(", ")
+        ),
+    }
+    for herd in private {
+        println!("{}", left_private(herd));
+    }
+}
+
+/// Tries [`share::Serving::convert`] again, `converted` being its first try,
+/// until it works or one of `stops` is set, and says what it did. A failure is
+/// warned of once for each cause (D508 item 14).
 fn convert_serving(
     paths: &Paths,
     serving: &share::Serving,
@@ -6777,30 +6820,15 @@ fn convert_serving(
     let mut warned = None;
     loop {
         match converted {
-            Ok(None) => return,
-            Ok(Some(share::Converted { shared, private })) => {
-                let listed: Vec<String> = shared.iter().map(|h| format!("{h} = true")).collect();
-                println!(
-                    "{} now lists the herds `serve` publishes; wrote [shared] {}",
-                    config.display(),
-                    match listed.is_empty() {
-                        true => "with no herd".to_string(),
-                        false => listed.join(", "),
-                    }
-                );
-                for herd in private {
-                    println!("{}", left_private(&herd));
-                }
-                return;
-            }
+            Ok(_) => return,
             Err(e) => {
                 let why = format!("{e:#}");
                 let cause = warned_cause(&why);
                 if warned.as_ref() != Some(&cause) {
                     eprintln!(
-                        "loopherd: warning: {} has no [shared] yet, and `serve` keeps trying to \
-                         write it; until then only herds it already published are published, \
-                         none while the file can't be read, and any other is private: {why}",
+                        "loopherd: warning: `serve` can't read or write the list of herds it \
+                         shares in {}, and keeps trying; until then it publishes only herds it \
+                         already published, and none while the file can't be read: {why}",
                         config.display()
                     );
                     warned = Some(cause);
@@ -6815,6 +6843,9 @@ fn convert_serving(
             std::thread::sleep(Duration::from_millis(50));
         }
         converted = serving.convert(log);
+        if let Ok(Some(converted)) = &converted {
+            say_converted(&config, converted);
+        }
     }
 }
 

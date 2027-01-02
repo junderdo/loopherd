@@ -120,7 +120,8 @@ fn serve_on(desktop: &Machine, listen: &str) -> (Served, String) {
     let shared = herds
         .filter(|path| path.extension().is_some_and(|e| e == "toml"))
         .map(|path| format!("{} = true\n", path.file_stem().unwrap().to_str().unwrap()));
-    if !text.contains("[shared]") {
+    if !text.contains("[shared]") && !text.contains("shared_on") {
+        text.insert_str(0, "shared_on = \"serve\"\n");
         text += &format!("\n[shared]\n{}", shared.collect::<String>());
         std::fs::create_dir_all(desktop.config()).unwrap();
         std::fs::write(&config, text).unwrap();
@@ -3339,20 +3340,107 @@ fn serve_said(desktop: &Machine, line: &str) -> String {
 fn a_first_serve_shares_the_herds_its_log_holds_and_names_how_to_share_the_rest() {
     let desktop = desktop_with_a_herd();
     drop(serve_until_logged(&desktop, "alpha"));
-    let without = config_of(&desktop).replace("\n[shared]\nalpha = true\n", "");
-    std::fs::write(desktop.config().join("config.toml"), without).unwrap();
+    unlisted(&desktop);
     define(&desktop, "beta");
+    // What it wrote is said even if it then can't listen, as no later start says it.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let (out, err, code) = desktop.run_loopherd(&["authority", "serve", "--listen", &addr], "");
+    assert_ne!(code, Some(0), "{out}{err}");
+    for line in ["wrote [shared] alpha = true\n", "herd share beta"] {
+        assert!(out.contains(line), "{out}{err}");
+    }
+    unlisted(&desktop);
 
     let (_served, url) = serve_as_is(&desktop, "127.0.0.1:0");
 
     let said = serve_said(&desktop, "herd share beta");
     assert!(said.contains("wrote [shared] alpha = true\n"), "{said}");
-    assert!(config_of(&desktop).ends_with("[shared]\nalpha = true\n"));
+    let config = config_of(&desktop);
+    assert!(config.ends_with("[shared]\nalpha = true\n"), "{config:?}");
+    assert!(config.contains("shared_on = \"serve\"\n"), "{config:?}");
     let laptop = Machine::new();
     join_from(&laptop, &desktop, &url);
     let status = status_once(&laptop, "working");
     assert_eq!(status["herds"].as_array().unwrap().len(), 1, "{status}");
     assert!(!log_of(&desktop, "beta").exists());
+}
+
+/// Takes what a `serve` of this version wrote out of `desktop`'s config.toml.
+fn unlisted(desktop: &Machine) {
+    let config = config_of(desktop).replace("shared_on = \"serve\"\n", "");
+    let config = config.split("\n[shared]").next().unwrap();
+    std::fs::write(desktop.config().join("config.toml"), config).unwrap();
+}
+
+#[test]
+fn a_herd_taken_off_the_list_is_gone_from_every_answer_while_serve_still_holds_its_log() {
+    let desktop = desktop_with_a_herd();
+    define(&desktop, "beta");
+    let (_served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    once_published(&laptop, &["alpha", "beta"]);
+
+    let config = config_of(&desktop).replace("alpha = true\n", "");
+    std::fs::write(desktop.config().join("config.toml"), config).unwrap();
+
+    once_gone(&laptop, "alpha");
+    assert!(log_of(&desktop, "alpha").exists());
+    once_published(&laptop, &["beta"]);
+}
+
+#[test]
+fn a_machine_that_no_longer_serves_still_renames_and_removes_a_herd_it_served() {
+    let desktop = desktop_with_a_herd();
+    std::fs::remove_file(desktop.state().join("ledger.json")).unwrap();
+    drop(serve_until_logged(&desktop, "alpha"));
+    unlisted(&desktop);
+
+    for args in [&["rename", "alpha", "gamma"][..], &["remove", "gamma"]] {
+        let args = [&["herd"], args].concat();
+        let (out, err, code) = desktop.run_loopherd(&args, "");
+        assert_eq!(code, Some(0), "{out}{err}");
+    }
+    assert!(!config_of(&desktop).contains("gamma"));
+}
+
+#[test]
+fn a_list_for_an_authority_joined_before_shares_nothing_on_serve_nor_there_again() {
+    let desktop = Machine::new();
+    let (_served, url) = serve(&desktop);
+    let laptop = desktop_with_a_herd();
+    drop(hosting_on(&laptop, &desktop, &url));
+    let joined = config_of(&laptop);
+    let line = joined
+        .lines()
+        .find(|l| l.starts_with("authority = "))
+        .unwrap();
+    let config = laptop.config().join("config.toml");
+    std::fs::write(&config, joined.replace(line, "")).unwrap();
+
+    let (serving, own) = serve_as_is(&laptop, "127.0.0.1:0");
+    let said = serve_said(&laptop, "herd share alpha");
+    for what in [
+        "took alpha off [shared]",
+        "written for another authority",
+        "joins that authority again, it shares none of its herds there until",
+        "shares no herd of this machine's",
+    ] {
+        assert!(said.contains(what), "{said}");
+    }
+    let guest = Machine::new();
+    join_from(&guest, &laptop, &own);
+    once_gone(&guest, "alpha");
+    assert!(!log_of(&laptop, "alpha").exists());
+
+    drop(serving);
+    std::fs::write(&config, format!("{line}\n{}", config_of(&laptop))).unwrap();
+    let (out, err, _) = laptop.run_loopherd(&["herds"], "");
+    assert!(out.contains("alpha  private"), "{out}{err}");
+    let _hosting = start_hosting(&laptop);
+    share(&laptop, "alpha");
+    assert!(config_of(&laptop).contains("[shared]\nalpha = \"20"));
 }
 
 /// A `serve` of `desktop`'s, once its log holds `herd`.
@@ -3384,7 +3472,7 @@ fn a_serving_machine_shares_a_private_herd_without_a_pairing_and_keeps_it_by_its
     let (out, err, code) = desktop.run_loopherd(&["herd", "share", "alpha"], "");
     assert_eq!(code, Some(1), "{out}{err}");
     assert!(out.contains("No command undoes this yet"), "{out}");
-    assert!(config_of(&desktop).ends_with("[shared]\n"));
+    assert!(!config_of(&desktop).contains("[shared]"));
     let (out, err, code) = desktop.run_loopherd(&share, "");
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("shared alpha on this machine's"), "{out}");
@@ -3399,7 +3487,7 @@ fn a_serving_machine_shares_a_private_herd_without_a_pairing_and_keeps_it_by_its
 
     let (out, err, code) = desktop.run_loopherd(&["herd", "remove", "gamma"], "");
     assert_eq!(code, Some(0), "{out}{err}");
-    assert!(config_of(&desktop).ends_with("[shared]\n"));
+    assert!(!config_of(&desktop).contains("[shared]"));
     once_gone(&laptop, "gamma");
     define(&desktop, "gamma");
     let (out, err, code) = desktop.run_loopherd(&["herd", "share", "gamma", "--dry-run"], "");

@@ -103,7 +103,7 @@ impl Addressed {
         if let Some(private) = crate::share::unlisted(config, herd)? {
             return Ok(private);
         }
-        // Until `serve` writes `[shared]`, what it published is what it shares.
+        // Until `serve` has a list, what it published is what it shares.
         let defined = FileHerds::new(config).present(herd)?;
         if !defined || !own_log.exists() {
             return Ok(defined);
@@ -1224,13 +1224,13 @@ mod tests {
         std::fs::write(desk.dir.path().join("herds/alpha.toml"), "repo = \"/r\"\n").unwrap();
         let logged = || desk.log().herds().unwrap();
 
-        std::fs::write(&config, "[shared]\nbeta = true\n").unwrap();
+        std::fs::write(&config, "shared_on = \"serve\"\n[shared]\nbeta = true\n").unwrap();
         assert_eq!(desk.reserve().unwrap().0, Reserved::Granted);
         assert!(desk.desk.away("alpha").is_ok());
         desk.desk.set_waiting("alpha", "pr-7", None).unwrap();
         assert_eq!(logged(), Vec::<String>::new());
 
-        std::fs::write(&config, "[shared]\nalpha = true\n").unwrap();
+        std::fs::write(&config, "shared_on = \"serve\"\n[shared]\nalpha = true\n").unwrap();
         assert_eq!(desk.reserve().unwrap().0, Reserved::Granted);
         assert_eq!(logged(), ["alpha"]);
     }

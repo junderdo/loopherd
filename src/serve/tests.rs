@@ -3347,6 +3347,74 @@ fn a_private_herd_is_in_no_answer_even_when_its_log_holds_it_and_no_device_takes
 }
 
 #[test]
+fn a_name_refused_for_a_private_case_twin_doesnt_name_it() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(
+        crate::serve::JournaledLog::open_unserved(&dir.path().join("log"), crate::herd_state::fold)
+            .unwrap()
+            .unwrap(),
+    );
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    log.append("alpha", "authority:adopt-1", defined.clone())
+        .unwrap();
+    let running = served_with_alpha_private(dir.path(), log);
+    let laptop = client(&running, TOKEN);
+    let pause = json!({"kind": "request", "verb": "pause"});
+    let answers = format!(
+        "{:?}\n{:?}",
+        laptop.append("ALPHA", "laptop-1", pause),
+        laptop.append("ALPHA", "laptop-adopt-1", defined)
+    );
+    assert!(!answers.contains("alpha"), "{answers}");
+}
+
+#[test]
+fn until_the_config_is_read_every_name_gets_the_same_answer_which_quotes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let desk = crate::authority::EmbeddedAuthority::at(dir.path());
+    for herd in ["alpha", "beta"] {
+        let herds = crate::authority::Authority::herds(&desk);
+        (herds.create(herd, "repo = \"/r\"\n", &[], &|| Ok(()))).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "shared_on = \"serve\"\n[shared]\nbeta = true\n[shepherds]\nsecret-herd = ann\n",
+    )
+    .unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    for herd in ["alpha", "beta"] {
+        log.append(herd, "authority:adopt-1", defined.clone())
+            .unwrap();
+    }
+    write_devices(dir.path(), &[("laptop", TOKEN)]);
+    let serving = Arc::new(crate::share::Serving::new(dir.path()));
+    let _ = serving.convert(&*log);
+    let shown = serving.clone();
+    let running = start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: dir.path().join("authority"),
+        log,
+        request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|_| Ok(true)),
+        keeps_private: Box::new(move |herd| shown.keeps_private(herd)),
+    })
+    .unwrap();
+    let laptop = client(&running, TOKEN);
+    let said = |herd| laptop.snapshot(herd).unwrap_err().to_string();
+    assert_eq!(said("alpha"), said("beta"));
+    assert_eq!(said("alpha"), said("nosuch"));
+    assert!(said("alpha").contains("can't tell yet which herds it shares"));
+    let pause = json!({"kind": "request", "verb": "pause"});
+    let sent = laptop.append("nosuch", "laptop-1", pause).unwrap_err();
+    assert_eq!(sent.code(), "internal", "{sent}");
+    let told = format!("{:?}{}{sent}", laptop.herds(), said("alpha"));
+    for private in ["alpha", "secret-herd", "config.toml:"] {
+        assert!(!told.contains(private), "{told}");
+    }
+}
+
+#[test]
 fn a_herd_a_device_published_before_one_here_took_its_name_stays_that_devices() {
     let dir = TempDir::new().unwrap();
     let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
@@ -6449,7 +6517,7 @@ fn two_devices_after(
     use crate::host_loop::requests::{Desk, People, Writer};
 
     let desk_dir = TempDir::new().unwrap();
-    let config = "host = \"desk\"\n[shared]\nalpha = true\n";
+    let config = "host = \"desk\"\nshared_on = \"serve\"\n[shared]\nalpha = true\n";
     std::fs::write(desk_dir.path().join("config.toml"), config).unwrap();
     let desk = EmbeddedAuthority::at(desk_dir.path());
     desk.herds()

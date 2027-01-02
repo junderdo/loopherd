@@ -99,17 +99,26 @@ options, what goes up and what stays here are those of
 [Share a herd](#share-a-herd). `init` makes a private herd and prints this
 command.
 
-The first `serve` with no `[shared]` in `config.toml` writes it. It lists each
-herd here that its own log already holds, as `true`, so a host set up before
-herds were shared one by one goes on serving what it served. It prints what it
-wrote, and how to share each herd it left private. Keep the table, even when it
-is empty: without it, the next start lists those herds again. If `serve` can't
-write `config.toml` it warns and keeps trying, and until then serves only what
-it served before.
+The first `serve` writes to `config.toml` which herds it shares: `[shared]` lists
+them, and `shared_on = "serve"` says the list is this `serve`'s own. It lists
+each herd here that its own log already holds, as `true`, so a host set up
+before herds were shared one by one goes on serving what it served. It prints
+what it wrote, and how to share each herd it left private. Keep the `shared_on`
+line: without it, the next start lists those herds again. If `serve` can't write
+`config.toml` it warns and keeps trying, and until then serves only what it
+served before. If it starts while `config.toml` can't be read, every machine that
+asks is told to try again, until the file is repaired.
 
-A machine you turn from joining an authority to serving one may still have a
-`[shared]` table from before: check that it lists only what this `serve` should
-show.
+A list of shared herds counts for the authority it was written for, and no other:
+
+- **You joined an authority before, and now run `serve`.** `serve` shares none of
+  the herds `[shared]` listed for that authority. It takes them off `[shared]`,
+  names them, and prints the `herd share` command for each private herd. A herd
+  that an earlier `serve` here published stays shared on it.
+- **You go back to that authority.** It keeps what went up before, but nothing is
+  shared there until you run `loopherd herd share <herd>` for each herd again.
+- **You run `serve` again after joining elsewhere.** It starts with nothing
+  shared, as above.
 
 ## 4. Pair: `pair` on the host
 
