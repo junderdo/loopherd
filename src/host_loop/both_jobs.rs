@@ -146,6 +146,7 @@ impl Laptop {
             key: KEY,
             device: "laptop".into(),
             hosted: None,
+            serving: None,
         }
     }
 

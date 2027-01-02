@@ -9,6 +9,7 @@ mod join;
 mod journal;
 mod people;
 mod phone;
+mod shown;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,7 @@ pub use join::{
 pub use journal::{JournaledLog, is_served};
 pub use people::{RemotePeople, hosted_people, people_now, people_of, remote_people};
 pub use phone::{lan_ip, phone_url, qr};
+pub use shown::{KeepsPrivate, device_publishing};
 use trust::Refused;
 #[cfg(test)]
 pub(crate) use trust::token_sha256;
@@ -67,6 +69,8 @@ pub struct Config {
     pub request_timeout: Duration,
     /// Whether this machine defines a herd itself, so its own publisher alone writes the herd's state.
     pub defines: Defines,
+    /// Which of the herds defined here no client sees.
+    pub keeps_private: KeepsPrivate,
 }
 
 pub type Defines = Box<dyn Fn(&str) -> Result<bool> + Send + Sync>;
@@ -88,7 +92,11 @@ pub fn start(config: Config) -> Result<Running> {
         tls: identity.server_config()?,
         hosts: socket::Hosts::new(label, config.defines),
         trust,
-        log: config.log,
+        log: Arc::new(shown::Shown {
+            log: config.log,
+            keeps_private: config.keeps_private,
+            publishers: Default::default(),
+        }),
         request_timeout: config.request_timeout,
     });
     let listeners = config

@@ -60,8 +60,8 @@ pub struct HostLoop<'a> {
     pub places: Option<PathBuf>,
     pub request_poll: Duration,
     /// The herds this machine shares, the only ones answered and published;
-    /// `None` for `serve`. The loop ends once it shares none, or once
-    /// [`Sharing::over`].
+    /// `None` is every one. Unless for its own `serve`, the loop ends once it
+    /// shares none, or once [`Sharing::over`].
     pub sharing: Option<Sharing>,
 }
 
@@ -94,7 +94,8 @@ impl HostLoop<'_> {
             }
             if let Some(shared) = &pass.shared {
                 followed.close_all_but(|herd| shared.contains(herd));
-                if shared.is_empty() {
+                let serves = self.sharing.as_ref().is_some_and(|s| s.serving.is_some());
+                if shared.is_empty() && !serves {
                     stop.store(true, Ordering::SeqCst);
                 }
             }

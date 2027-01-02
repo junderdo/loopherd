@@ -30,7 +30,7 @@ fn hangs_up() -> String {
     url
 }
 
-const LISTENS: &str = "host = \"desk\"\n[authority]\nlisten = [\"127.0.0.1:7443\"]\n";
+const LISTENS: &str = "host = \"desk\"\nshared_on = \"serve\"\n[authority]\nlisten = [\"127.0.0.1:7443\"]\n[shared]\nalpha = true\n";
 
 /// A machine whose herd `alpha` queues the tasks `1` and `2`, with herdr faked.
 struct Machine {
