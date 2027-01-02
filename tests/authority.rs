@@ -2060,7 +2060,13 @@ fn a_feed_while_a_removal_hasnt_landed_tells_the_authority_nothing_of_the_new_he
     fakes::executable(&laptop.bin().join("herdr"), HERDR_THAT_STARTS_WORKERS);
     let file = laptop.config().join("herds/alpha.toml");
     std::fs::remove_file(&file).unwrap();
-    let before = logged(&desktop, "alpha");
+    // But for what `serve` itself notes of who is connected.
+    let told = || {
+        let log = logged(&desktop, "alpha");
+        let told = log.lines().filter(|line| !line.contains("host.state"));
+        told.map(String::from).collect::<Vec<_>>()
+    };
+    let before = told();
     let feeds = |card: u32| {
         let alpha = format!(
             "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
@@ -2084,7 +2090,7 @@ fn a_feed_while_a_removal_hasnt_landed_tells_the_authority_nothing_of_the_new_he
     let (_hosting, _) = hosting_until(&laptop, KEEPS_URL);
     feeds(3);
 
-    assert_eq!(logged(&desktop, "alpha"), before);
+    assert_eq!(told(), before);
 }
 
 #[test]

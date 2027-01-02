@@ -7084,7 +7084,7 @@ fn run_host() -> Result<i32> {
         }
     }
     // `config.toml` says what is shared now, and may list a herd of such a name.
-    share::begun::Begun::new(&paths.state, &url).clear()?;
+    removals_begun(&paths, &url).clear()?;
     let label = serve::host_label(Some(config_dir)).unwrap_or_default();
     let place = joined::Place::from_env()?;
     // Only requests to followed herds' members are addressed by it.
@@ -7271,6 +7271,11 @@ fn convert_until_done(paths: &Paths, url: &str, stop: &AtomicBool) -> Result<()>
     Ok(())
 }
 
+/// The removals of herds published to `url` that a host here began.
+fn removals_begun(paths: &Paths, url: &str) -> share::begun::Begun {
+    share::begun::Begun::new(&paths.state, url)
+}
+
 fn config_of(paths: &Paths) -> PathBuf {
     paths.config_dir().join("config.toml")
 }
@@ -7284,7 +7289,7 @@ impl<'a> Conversion<'a> {
             warned: None,
             others: Default::default(),
             removing: BTreeSet::new(),
-            begun: share::begun::Begun::new(&paths.state, url),
+            begun: removals_begun(paths, url),
             publishers: Default::default(),
             say: Box::new(|line| println!("{line}")),
         }
