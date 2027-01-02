@@ -205,6 +205,11 @@ pub fn revive(
                         there.display()
                     );
                 }
+                // The new Claude's hook may have claimed it during the start, but only in the
+                // recorded pane: in another, a hook can't match the entry until this update.
+                if current.process == record.process || current.pane_id != *pane_id {
+                    current.process = None;
+                }
                 if current.pane_id != *pane_id {
                     current.env_pane_id = None;
                     current.env_pane_shell = None;
@@ -218,10 +223,6 @@ pub fn revive(
                     .or(current.session_id.take())
                     .map(|s| live(&s));
                 current.socket = current.socket.take().or_else(|| here.clone());
-                // The new Claude's hook may have claimed it during the start.
-                if current.process == record.process {
-                    current.process = None;
-                }
                 current.unsandboxed = unsandboxed.clone();
                 current.sockets_unblocked = sockets_unblocked.clone();
                 if current.attended.is_some() {
@@ -3749,6 +3750,34 @@ mod tests {
             assert_eq!(out, "resumed a w1:p1");
             assert_eq!(ledger.entries().unwrap()["a"].process, Some(CLAIMED));
         }
+    }
+
+    #[test]
+    fn a_claim_made_in_a_members_old_pane_is_cleared_when_it_starts_in_a_new_one() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut ledger = crate::ledger::FileLedger::new(cwd.path().join("ledger.json"));
+        ledger.record(record("a", cwd.path())).unwrap();
+        ledger
+            .record(AgentRecord {
+                pane_id: "w1:p7".into(),
+                ..record("b", cwd.path())
+            })
+            .unwrap();
+        let mut herdr = herdr();
+        // While `a` starts, someone resumes `b` by hand in its old pane.
+        let by_hand = crate::process::claims_pane_claude(&ledger, "b");
+        let once = std::sync::Once::new();
+        herdr.on_start = Some(Box::new(move || once.call_once(&by_hand)));
+
+        let (out, _) = revive(&herdr, &FakeProcs::pane(), &mut ledger, &request(), &|s| {
+            s.to_string()
+        })
+        .unwrap()
+        .report();
+
+        assert_eq!(out, "resumed a w1:p1\nresumed b w1:p2");
+        let b = &ledger.entries().unwrap()["b"];
+        assert_eq!((b.pane_id.as_str(), b.process), ("w1:p2", None));
     }
 
     #[test]
