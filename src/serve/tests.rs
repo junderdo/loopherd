@@ -1739,6 +1739,8 @@ fn joining_named(
             config_dir,
             state: config_dir,
             members,
+            members_now: &|| Ok(members.clone()),
+            follow: &[],
             host,
             pin,
         },
@@ -2022,6 +2024,97 @@ fn a_join_refuses_while_members_of_herds_followed_on_another_authority_run_here(
     joined.unwrap();
 }
 
+#[test]
+fn a_join_with_follow_refuses_to_leave_out_a_herd_whose_members_run_here() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let laptop = TempDir::new().unwrap();
+    std::fs::write(laptop.path().join("config.toml"), "host = \"laptop-2\"\n").unwrap();
+    saved_from(laptop.path(), &running.fingerprint(), "beta");
+    let mut members = live_in(&["beta"], Some("laptop-2"));
+    let (url, pin) = (
+        format!("https://{}", running.addrs()[0]),
+        super::hex(&running.fingerprint()),
+    );
+    let joining = |members: &BTreeMap<String, AgentRecord>, follow: &str, typed: &str| {
+        let join = join::Join {
+            url: &url,
+            device: None,
+            config_dir: laptop.path(),
+            state: laptop.path(),
+            members,
+            members_now: &|| Ok(members.clone()),
+            follow: &[follow.to_string()],
+            host: false,
+            pin: Some(&pin),
+        };
+        join::join(&join, &mut typed.as_bytes(), &mut Vec::new())
+    };
+
+    let refusal = format!("{:#}", joining(&members, "alpha", "").unwrap_err());
+    assert!(
+        refusal.contains("runs members of beta: beta-1;"),
+        "{refusal}"
+    );
+    assert!(!laptop.path().join("authority/client.json").exists());
+
+    members.get_mut("beta-1").unwrap().retired = true;
+    let code = typed_code(&dir);
+    let place =
+        crate::joined::Place::of(laptop.path(), laptop.path(), Some(&running.fingerprint()));
+    let starting = place.hold_start("beta").unwrap();
+    let refusal = format!("{:#}", joining(&members, "alpha", &code).unwrap_err());
+    assert!(refusal.contains("of beta is starting here"), "{refusal}");
+    drop(starting);
+    // Refused before the code was sent, so it isn't spent.
+    joining(&members, "alpha", &code).unwrap();
+    let refused = format!("{:#}", place.hold_start("beta").unwrap_err());
+    assert!(refused.contains("doesn't follow a herd beta"), "{refused}");
+    let config = crate::config::read(&laptop.path().join("config.toml")).unwrap();
+    assert_eq!(config.follow, Some(["alpha".to_string()].into()));
+}
+
+#[test]
+fn a_join_with_follow_keeps_the_list_shared_there_and_drops_one_written_for_serve() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let url = format!("https://{}", running.addrs()[0]);
+    let pin = super::hex(&running.fingerprint());
+    let joined = format!("authority = \"{url}\"\n");
+    for (device, authority, shared_on, kept) in [
+        ("rejoining", joined.as_str(), url.as_str(), true),
+        ("edited", joined.as_str(), "serve", false),
+        ("served", "", "serve", false),
+    ] {
+        let laptop = TempDir::new().unwrap();
+        let config = laptop.path().join("config.toml");
+        define_herd(laptop.path(), "gamma");
+        let before = format!("{authority}shared_on = \"{shared_on}\"\n[shared]\ngamma = true\n");
+        std::fs::write(&config, before).unwrap();
+        let members = BTreeMap::new();
+        let join = join::Join {
+            url: &url,
+            device: Some(device),
+            config_dir: laptop.path(),
+            state: laptop.path(),
+            members: &members,
+            members_now: &|| Ok(BTreeMap::new()),
+            follow: &["alpha".to_string()],
+            host: false,
+            pin: Some(&pin),
+        };
+        let code = typed_code(&dir);
+        join::join(&join, &mut code.as_bytes(), &mut Vec::new()).unwrap();
+
+        let text = std::fs::read_to_string(&config).unwrap();
+        let file = crate::config::read(&config).unwrap();
+        assert_eq!(file.follow, Some(["alpha".to_string()].into()), "{text}");
+        assert_eq!(file.shared.contains_key("gamma"), kept, "{text}");
+        assert_eq!(text.contains("gamma"), kept, "{text}");
+        assert!(text.contains(&format!("shared_on = \"{url}\"")), "{text}");
+    }
+}
+
 /// Saves herd `herd`'s copy in `dir` as a join to the authority `key` tells apart leaves it.
 fn saved_from(dir: &Path, key: &[u8; 32], herd: &str) -> std::path::PathBuf {
     let cursors = crate::joined::Place::new(dir, key).cursors;
@@ -2240,6 +2333,8 @@ fn joining_on_443(
             config_dir,
             state: config_dir,
             members: &live_in(live, Some("laptop-2")),
+            members_now: &|| Ok(live_in(live, Some("laptop-2"))),
+            follow: &[],
             host: false,
             pin: Some(&pin),
         },
@@ -5341,6 +5436,39 @@ fn a_request_addressed_to_a_host_is_taken_only_while_that_host_follows_the_herd_
         .filter_map(|e| e.body.get("host").cloned())
         .collect();
     assert_eq!(hosts.len(), 2 + tries);
+}
+
+#[test]
+fn a_stopped_hosting_follow_of_a_quiet_herd_ends_and_its_device_is_no_longer_connected() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    write_devices(dir.path(), &[("laptop", TOKEN), ("phone", "tok-phone")]);
+    let (phone, laptop) = (client(&running, "tok-phone"), client(&running, TOKEN));
+    phone
+        .append("alpha", "phone-0", json!({"kind": "note"}))
+        .unwrap();
+    let stop = crate::herd_log::FollowStop::default();
+    let mut hosting = laptop.follow_as_host("alpha", 0);
+    hosting.stopped_by(&stop);
+    while !matches!(hosting.next(), Ok(Followed::CaughtUp(_))) {}
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(hosting.next().is_err()));
+
+    stop.stop();
+
+    // Sooner than its next ping, and with no event to wake it.
+    assert_eq!(end.recv_timeout(Duration::from_secs(10)), Ok(true));
+    let to = json!({"kind": "request", "verb": "resume", "host": "laptop"});
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut tries = 0;
+    while !matches!(
+        phone.append("alpha", &format!("phone-after-{tries}"), to.clone()),
+        Err(LogError::HostNotConnected(_))
+    ) {
+        assert!(Instant::now() < deadline, "still taken after the stop");
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

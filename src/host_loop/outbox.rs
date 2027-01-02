@@ -36,6 +36,17 @@ pub struct QueuePass {
     pub failed: Vec<anyhow::Error>,
 }
 
+/// A herd's queued writes that aren't settled on the authority.
+#[derive(Debug, Default)]
+pub struct Unsettled {
+    /// How many it doesn't have.
+    pub unsent: usize,
+    /// How many it has that the herd's publisher hasn't taken or refused yet.
+    pub unanswered: usize,
+    /// Why the next one waits, while the authority refuses it for now.
+    pub held: Option<String>,
+}
+
 impl Outbox {
     #[cfg(test)]
     pub fn in_state(state: &Path) -> Self {
@@ -416,6 +427,27 @@ impl Outbox {
         sent.awaiting.append(&mut unlisted);
         sent.answers_read = sent.answers_read.max(read_through);
         Ok(said)
+    }
+
+    /// What of `herd`'s queued writes its publisher hasn't answered.
+    pub fn unsettled(&self, herd: &str) -> Result<Unsettled> {
+        let path = self.dir.join(format!("{herd}.jsonl"));
+        let text = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unsettled::default()),
+            read => read.with_context(|| format!("read {}", path.display()))?,
+        };
+        let lines = complete_lines(&text);
+        let sent = Sent::load(&self.dir.join(format!("{herd}.sent")))?;
+        // A cursor that doesn't match has the outbox sent again from its start.
+        let first_unsent = match sent.sent_from(&lines) {
+            true => sent.lines,
+            false => 0,
+        };
+        Ok(Unsettled {
+            unsent: lines.len().saturating_sub(first_unsent),
+            unanswered: sent.awaiting.len(),
+            held: sent.held.map(|held| held.why),
+        })
     }
 
     /// Each herd's next write while the authority refuses it for now, one line each.

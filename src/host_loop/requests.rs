@@ -932,6 +932,11 @@ impl Requests {
         let stop = self.stop.clone();
         for herd in herds.iter().take_while(|_| !stop.load(Ordering::SeqCst)) {
             let place = self.followed.as_ref();
+            // Its requests, and its place, are the publishing loop's.
+            if place.is_some_and(|place| place.may_publish(herd)) {
+                self.forget(herd);
+                continue;
+            }
             if place.is_some_and(|place| place.is_own(herd)) {
                 if let Err(e) = self.unshared(herd, None) {
                     failed.push(format!("{herd}: {e:#}"));
@@ -1012,6 +1017,7 @@ impl Requests {
                 "keep how far private herds' logs were passed over: {e:#}"
             ));
         }
+        let place = sharing.place();
         for herd in defined.iter().filter(|_| !serves) {
             let share = shares.get(herd);
             // While it isn't shared from here, another machine may publish it.
@@ -1020,13 +1026,23 @@ impl Requests {
             {
                 failed.push(format!("{herd}: {e:#}"));
             }
+            // A followed herd of that name is used instead, and the place kept
+            // for it is the members' runner's.
+            if share.is_none() && place.follows(herd) {
+                self.forget(herd);
+                continue;
+            }
             if (share.is_none() || share != self.shared.get(herd))
                 && let Err(e) = self.unshared(herd, share)
             {
                 failed.push(format!("{herd}: {e:#}"));
             }
         }
-        self.followed = Some(sharing.place());
+        // A name a followed herd's member had here isn't given to one of a shared
+        // herd's. This machine's own `serve` follows nobody's.
+        let joined = (!serves).then(|| desk.on(desk.authority.joined_at(&place), desk.paths));
+        let desk = joined.as_ref().unwrap_or(desk);
+        self.followed = Some(place);
         let stop = self.stop.clone();
         let here = |herd: &&String| serves || defined.contains(herd);
         let shared = listed.iter().filter(here);
@@ -1138,12 +1154,7 @@ impl Requests {
 
     /// Forgets `herd`'s place unless it was kept while the herd was shared as `share`.
     fn unshared(&mut self, herd: &str, share: Option<&Share>) -> Result<()> {
-        self.shared.remove(herd);
-        self.read.remove(herd);
-        self.waiting.remove(herd);
-        self.unsent.remove(herd);
-        self.unlogged.remove(herd);
-        self.publishers.forget(herd);
+        self.forget(herd);
         let Some(path) = self.place_file(herd).filter(|path| path.exists()) else {
             return Ok(());
         };
@@ -1158,6 +1169,16 @@ impl Requests {
                 std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
             }
         }
+    }
+
+    /// Forgets what this runner read of `herd`, but not the place kept for it.
+    fn forget(&mut self, herd: &str) {
+        self.shared.remove(herd);
+        self.read.remove(herd);
+        self.waiting.remove(herd);
+        self.unsent.remove(herd);
+        self.unlogged.remove(herd);
+        self.publishers.forget(herd);
     }
 
     /// Runs `herd`'s waiting requests; returns why each answer refused for good was dropped.

@@ -623,7 +623,6 @@ fn a_member_that_cant_read_the_token_of_a_machine_that_never_synced_is_told_so()
     }
 }
 
-#[cfg(unix)] // only tests of a hidden token use it
 fn check_named<'a>(checks: &'a Value, name: &str) -> &'a Value {
     let mut all = checks["checks"].as_array().unwrap().iter();
     all.find(|check| check["name"] == name)
@@ -4489,6 +4488,57 @@ fn with_herds_of_its_own(desktop: &Machine, url: &str, rest: &str, key: &str) ->
     laptop
 }
 
+#[test]
+fn a_laptop_shares_a_herd_while_it_runs_a_member_of_a_followed_one_and_one_host_does_both() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+    let config = config_of(&laptop).replace("zeta = true\n", "");
+    std::fs::write(laptop.config().join("config.toml"), config).unwrap();
+    let path = laptop.state().join("ledger.json");
+    let mut ledger = read_json(&path);
+    let mut followed = ledger["my-1"].clone();
+    for (key, value) in [
+        ("name", "pr-7"),
+        ("herd", "alpha"),
+        ("host", "laptop"),
+        ("pane_id", "w1:p-pr-7"),
+        ("session_id", "s-pr-7"),
+    ] {
+        followed[key] = value.into();
+    }
+    ledger["pr-7"] = followed;
+    std::fs::write(&path, ledger.to_string()).unwrap();
+    herdr_with(&laptop, &["my-1", "z-1", "pr-7"], &[]);
+    let _hosting = start_hosting(&laptop);
+    desktop_record_once(&desktop, "pr-7", |r| r["host"] == "laptop");
+
+    let said = share(&laptop, "zeta");
+
+    assert!(said.contains(&format!("shared zeta on {url}")), "{said}");
+    let (out, err, _) = laptop.run_loopherd(&["feed", "alpha", "--dry-run"], "");
+    assert!(
+        logged(&desktop, "alpha").contains("\"verb\":\"feed\""),
+        "{out}{err}"
+    );
+    let (out, err, code) = laptop.run_loopherd(&["retire", "pr-7", "--force"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    desktop_record_once(&desktop, "pr-7", |r| r["retired"] == true);
+    let other = Machine::new();
+    joined_as("tower", &desktop, &other, &url, true, &["pair"]);
+    once_connected(&other, &["pause", "zeta"]);
+    assert!(laptop.state().join("paused/zeta").exists());
+    assert!(!log_of(&desktop, "mine").exists());
+    assert!(!logged(&desktop, "zeta").contains("pr-7"));
+    assert!(!logged(&desktop, "alpha").contains("z-1"));
+    let (out, _, _) = laptop.run_loopherd(&["doctor", "--json"], "");
+    let doctor: Value = serde_json::from_str(&out).unwrap();
+    let host = check_named(&doctor, "host");
+    assert_eq!(host["status"], "ok", "{host}");
+    let detail = host["detail"].as_str().unwrap();
+    assert!(detail.contains("publishes zeta"), "{detail}");
+}
+
 /// `loopherd watch` with `args` in the pane of `machine`'s shepherd named `shepherd`.
 fn watch_as(machine: &Machine, shepherd: &str, args: &[&str]) -> (String, String, Option<i32>) {
     let out = machine
@@ -4934,4 +4984,189 @@ fn on_the_old_authority_form_a_private_herd_is_acted_on_and_untold_kinds_named_w
     assert!(err.contains(untold), "{err}");
     let (out, _, _) = laptop.run_loopherd(&["herds"], "");
     assert!(out.contains(untold), "{out}");
+}
+
+/// A desktop serving herds `alpha`, `beta` and `gamma`, `alpha` with member `lh-1`.
+fn desktop_with_three_herds() -> (Machine, Served, String) {
+    let desktop = desktop_with_a_herd();
+    for herd in ["alpha", "beta", "gamma"] {
+        std::fs::write(
+            desktop.config().join(format!("herds/{herd}.toml")),
+            "repo = \"/r\"\n",
+        )
+        .unwrap();
+    }
+    let (served, url) = serve(&desktop);
+    let start = Instant::now();
+    while !["alpha", "beta", "gamma"]
+        .iter()
+        .all(|herd| log_of(&desktop, herd).exists())
+    {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (desktop, served, url)
+}
+
+/// The `follow` line of `machine`'s `config.toml`.
+fn follow_line(machine: &Machine) -> Option<String> {
+    let config = config_of(machine);
+    let mut lines = config.lines();
+    lines
+        .find(|line| line.starts_with("follow"))
+        .map(Into::into)
+}
+
+#[test]
+fn unfollow_leaves_a_herd_out_of_every_listing_and_follow_takes_it_back() {
+    let (desktop, _served, url) = desktop_with_three_herds();
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    assert_eq!(follow_line(&laptop), None);
+    // The list of herds shared on another authority, which counts for nothing here.
+    let config = laptop.config().join("config.toml");
+    let joined = std::fs::read_to_string(&config).unwrap();
+    let listed = "\n[shared]\nalpha = true\n";
+    std::fs::write(&config, format!("shared_on = \"serve\"\n{joined}{listed}")).unwrap();
+    let list_kept = || {
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            text.starts_with("shared_on = \"serve\"\n") && text.ends_with(listed),
+            "{text}"
+        );
+    };
+
+    let (out, err, code) = laptop.run(&["unfollow", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("unfollowed alpha"), "{out}");
+    assert!(out.contains("beta, gamma"), "{out}");
+    assert_eq!(
+        follow_line(&laptop).as_deref(),
+        Some("follow = [\"beta\", \"gamma\"]")
+    );
+    for args in [&["herds"][..], &["status"], &["reports", "--all"]] {
+        let (out, err, code) = laptop.run_loopherd(args, "");
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+        let shown = format!("{out}{err}");
+        assert!(
+            !shown.contains("alpha") && !shown.contains("lh-1"),
+            "{args:?}: {shown}"
+        );
+    }
+    for args in [
+        &["lead", "alpha"][..],
+        &["feed", "alpha"],
+        &["add", "alpha", "pr", "7"],
+        &["pause", "alpha"],
+        &["watch", "alpha", "--timeout", "1"],
+    ] {
+        let (out, err, code) = laptop.run_loopherd(args, "");
+        assert_eq!(code, Some(1), "{args:?}: {out}{err}");
+        let refused = "this machine doesn't follow a herd alpha";
+        assert!(err.contains(refused), "{args:?}: {out}{err}");
+    }
+
+    let (_, err, code) = laptop.run(&["unfollow", "alpha"], "");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("doesn't follow a herd alpha"), "{err}");
+
+    let (out, err, code) = laptop.run(&["follow", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(
+        follow_line(&laptop).as_deref(),
+        Some("follow = [\"beta\", \"gamma\", \"alpha\"]")
+    );
+    list_kept();
+    let (out, err, _) = laptop.run_loopherd(&["reports", "--all"], "");
+    assert!(out.contains("PR #7 is up"), "{out}{err}");
+}
+
+#[test]
+fn join_says_which_herds_it_follows_and_how_to_leave_one_out_unless_told_which() {
+    let (desktop, _served, url) = desktop_with_three_herds();
+    let pairing = |laptop: &Machine, device: &str, more: &[&str]| {
+        let (said, err, code) = desktop.run(&["pair"], "");
+        assert_eq!(code, Some(0), "{err}");
+        let pin = pin_in(&said);
+        let mut args = vec!["join", &url, "--device", device, "--pin", &pin];
+        args.extend(more);
+        laptop.run(&args, &format!("{}\n", code_in(&said)))
+    };
+
+    let laptop = Machine::new();
+    let (out, err, code) = pairing(&laptop, "all", &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let said = "this machine follows alpha, beta, gamma; to leave one out, run `loopherd \
+                authority unfollow <herd>`\n";
+    assert!(out.ends_with(said), "{out}");
+    assert_eq!(follow_line(&laptop), None);
+
+    let picky = Machine::new();
+    let (out, err, code) = pairing(&picky, "picky", &["--follow", "gamma", "--follow", "alpha"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.ends_with("this machine follows alpha, gamma\n"),
+        "{out}"
+    );
+    let line = follow_line(&picky);
+    assert_eq!(line.as_deref(), Some("follow = [\"alpha\", \"gamma\"]"));
+    let (out, _, _) = picky.run_loopherd(&["herds"], "");
+    assert!(!out.contains("beta"), "{out}");
+
+    // A herd of this machine's own isn't one it follows, and can't be picked.
+    let owner = Machine::new();
+    std::fs::create_dir_all(owner.config().join("herds")).unwrap();
+    define(&owner, "mine");
+    let (out, err, code) = pairing(&owner, "owner", &["--follow", "mine"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(err.contains("has a herd mine of its own"), "{err}");
+    assert!(!out.contains("pairing code"), "{out}");
+    assert!(!owner.config().join("config.toml").exists());
+    let (out, err, code) = pairing(&owner, "owner", &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.ends_with(said), "{out}");
+}
+
+#[test]
+fn a_running_host_lets_go_of_an_unfollowed_herd_so_requests_to_it_there_are_refused() {
+    let (desktop, _served, url) = desktop_with_three_herds();
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    fakes::executable(
+        &laptop.bin().join("herdr"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n  \"status server\") echo '{\"status\": \"running\"}' ;;\n  \"agent list\") echo '{\"result\": {\"agents\": []}}' ;;\n  *) exit 1 ;;\nesac\n",
+    );
+    let _hosting = start_hosting(&laptop);
+    let add = |herd: &str| {
+        let args = ["add", herd, "pr", "7", "--host", "laptop"];
+        let (out, err, code) = desktop.run_loopherd(&args, "");
+        assert_ne!(code, Some(0), "{out}{err}");
+        out + &err
+    };
+    let gone = "host laptop is not connected";
+    let until = |herd: &str, connected: bool| {
+        let start = Instant::now();
+        loop {
+            let said = add(herd);
+            if said.contains(gone) != connected {
+                return said;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{herd}: {said}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    until("alpha", true);
+    until("beta", true);
+
+    let (out, err, code) = laptop.run(&["unfollow", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    until("alpha", false);
+    assert!(!add("beta").contains(gone));
+    let ledger = std::fs::read_to_string(laptop.state().join("ledger.json")).unwrap_or_default();
+    assert!(!ledger.contains("pr-7"), "{ledger}");
+
+    let (out, err, code) = laptop.run(&["follow", "alpha"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    until("alpha", true);
 }

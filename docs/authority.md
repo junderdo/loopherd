@@ -197,6 +197,16 @@ If the certificate isn't the pinned one, something else answered at that
 address: `join` refuses before asking for the code, so the code isn't
 sent. `--pin` takes exactly 64 hex digits, in either case.
 
+Then it says which of the authority's herds this machine now follows:
+
+```text
+this machine follows alpha, beta; to leave one out, run `loopherd authority unfollow <herd>`
+```
+
+Herds this machine publishes aren't among them. Add `--follow <herd>`, once
+for each herd, to follow only those ([Follow only the herds you
+keep](#follow-only-the-herds-you-keep)).
+
 `join` then keeps the URL, the device name and the pin in the config dir's
 `authority/client.json`, and this machine's token in
 `authority/private/token.json`, which
@@ -270,9 +280,11 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   - while it has unretired members of herds it follows on another authority,
     naming them. Its own herds' members don't count, nor members in no herd;
   - when a herd on the authority has the name of a herd file here. Rename
-    this machine's with `loopherd herd rename`, or leave the other out of
-    [`follow`](#your-own-herds-stay-private). The code is spent by then, so
+    this machine's with `loopherd herd rename`, or pick the herds to follow
+    with [`--follow`](#follow-only-the-herds-you-keep). The code is spent by then, so
     `revoke` the device on the host and `pair` again;
+  - when `--follow` names a herd with a herd file here, or leaves out one this
+    machine still runs members of, or is starting one of;
   - on a machine that serves an authority, whose `config.toml` has
     `[authority] listen`. A host started with only `serve --listen` and no
     such setting isn't caught, so don't run `join` there.
@@ -330,12 +342,42 @@ followed ones as last synced, each with `stale since <T>`. `status` and
 shared herds, warns once that the followed ones go unwatched, and takes them
 up again when the authority answers.
 
-`follow` in `config.toml` says which of the authority's herds this machine
-follows. Without it, it follows every one; `[]` follows none:
+#### Follow only the herds you keep
+
+A machine follows every herd on the authority unless told otherwise, other
+people's included. Follow the herds you keep or run members of, and leave out
+the rest:
+
+```bash
+loopherd authority unfollow beta
+loopherd authority follow beta
+```
+
+An unfollowed herd is out of `herds`, `status`, `reports`, `watch` and `view`.
+None of its members or leads start here, and `loopherd host` lets go of it
+within seconds, so a request another machine addresses here for it is refused
+`host_not_connected`. Nothing changes for the herd itself or on other machines.
+
+`follow` in `config.toml` lists the herds followed. Without it, this machine
+follows every one; `[]` follows none:
 
 ```toml
 follow = ["alpha"]
 ```
+
+- **The first `unfollow`**, with no `follow` yet, lists every other followed
+  herd there. From then on a herd published later isn't followed until you
+  `follow` it.
+- **`follow` refuses** a name a herd file here has: this machine's own herds
+  are never followed.
+- **`unfollow` refuses** while this machine has unretired members of the herd,
+  naming them, while one is starting, and until `loopherd host` has sent the
+  authority all they did. Nothing would send it afterwards. It doesn't wait
+  for the machine that publishes the herd to answer what was sent: it says how
+  many writes are unanswered, and you won't hear here if one is refused.
+- **Offline**, the first `unfollow` lists the herds as last synced, says so,
+  and refuses when its copy of one can't be read.
+- Neither runs in a lead's pane: `config.toml` is the human's to change.
 
 #### Which shepherd watches a herd
 
@@ -570,8 +612,8 @@ when this machine becomes the one that acts. When a `[notify]` command fails
 there, the shepherd's next watch prints `<shepherd> note` with why.
 
 A keeper who follows the herd from two machines and publishes it from neither
-sees the lines, and gets the notifications, on both. Leave the herd out of one
-machine's `follow`, or give it a shepherd's name you don't run there under
+sees the lines, and gets the notifications, on both. `loopherd authority
+unfollow` the herd on one machine, or give it a shepherd's name you don't run there under
 `[shepherds]` in its `config.toml`.
 
 A lead's `handoff` and `no
@@ -730,7 +772,10 @@ time ([D363](decisions/D363.md)):
   again ([D502](decisions/D502.md)).
 It refuses on a machine that isn't joined, and when `config.toml`'s `host`
 isn't the device it paired as. `doctor` fails on a joined machine with live
-members of followed herds while no `loopherd host` runs.
+members of followed herds, or with [shared herds](#share-a-herd), while no
+`loopherd host` runs. On a machine with both, one `loopherd host` does both
+jobs, and `doctor` also fails for an older one that only publishes: update and
+restart it.
 
 `retire`, `release` and `revive` run here for this machine's own members,
 offline too, and queue their writes for `loopherd host` to send
@@ -1113,10 +1158,11 @@ It refuses, changing nothing and saying what to do, when:
 - another device publishes a herd of that name. Rename this one with
   `loopherd herd rename`;
 - an event is over 65,536 bytes, unless the authority is a machine's own
-  `serve`, which takes larger ones;
-- this machine has unretired members of herds it follows. For now a machine
-  either shares herds or runs members of followed ones, so `add`, `lead` and
-  `feed` for a followed herd refuse too while it shares one.
+  `serve`, which takes larger ones.
+
+A machine may share herds and run members of herds it follows at once
+([D526](decisions/D526.md)); only the shared ones' members go up from here as
+the herd's own.
 
 If it stops partway it says whether anything went up. If nothing did, the
 herd is private again. Otherwise `loopherd host` goes on sending the rest,
@@ -1370,8 +1416,12 @@ would run ([D423](decisions/D423.md)). Its last line names the cause:
 loopherd authority: run requests and publish the herds: the host loop panicked: <what went wrong>
 ```
 
-`loopherd host` exits the same way. Neither starts itself again, so on a host
-you rely on, run it under a supervisor (systemd, or your system's service
+`loopherd host` has two jobs: publishing this machine's shared herds, and
+hosting its members of followed ones. If one fails or panics, it warns, begins
+that job again after five seconds, and goes on with the other
+([D526](decisions/D526.md)). On the old `[authority] url` form it exits as
+`serve` does. Neither starts itself again once it has exited, so on a host you
+rely on, run it under a supervisor (systemd, or your system's service
 manager) that restarts it when it exits. With systemd, as
 `~/.config/systemd/user/loopherd-serve.service`:
 

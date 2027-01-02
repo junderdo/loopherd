@@ -22,6 +22,7 @@ use crate::pause::Reading;
 use crate::process::Procs;
 use crate::report::{Mailboxes, local, unreadable_fix};
 use crate::sandbox::{SandboxMode, Sockets, Unavailable};
+use crate::share::Running;
 use crate::trust::Trusted;
 use crate::worker_sandbox::WorkerSandbox;
 use crate::worktree::remove_linked_worktree_command;
@@ -3622,45 +3623,65 @@ pub fn json(checks: &[Check]) -> String {
     .to_string()
 }
 
-/// On a joined machine: fails while members of its own are live here and
-/// `loopherd host`, per `running`, isn't sending their writes to the
-/// authority; `None` when no member runs here.
-pub fn members_host_check(
+/// On a joined machine: fails while `loopherd host`, per `running`, isn't
+/// doing each job it has here: sending the authority the writes of this
+/// machine's live members of followed herds, which `ledger` holds, and
+/// publishing its `shared` herds. `None` when it has neither.
+pub fn joined_host_check(
     ledger: &dyn crate::ledger::Ledger,
-    running: Result<bool>,
+    shared: &[String],
+    running: Result<Running>,
 ) -> Option<Check> {
+    let fix = || "loopherd host".to_string();
     let entries = match ledger.entries() {
         Ok(entries) => entries,
-        Err(e) => {
-            return Some(failure(
-                "host",
-                format!("ledger: {e:#}"),
-                "loopherd host".into(),
-            ));
-        }
+        Err(e) => return Some(failure("host", format!("ledger: {e:#}"), fix())),
     };
     // Only a record stamped with this machine's label is queued for the authority.
     let here = ledger.host();
     let live = (entries.values())
         .filter(|r| !r.retired && here.is_some() && r.host.as_deref() == here)
         .count();
-    if live == 0 {
+    if live == 0 && shared.is_empty() {
         return None;
     }
+    let shared_herds = shared.join(", ");
     Some(match running {
-        Ok(true) => ok(
-            "host",
-            format!("loopherd host sends the writes of {live} members here"),
-        ),
-        Ok(false) => failure(
+        Ok(Running::OneJob) if live > 0 && !shared.is_empty() => failure(
             "host",
             format!(
+                "the loopherd host that runs here is an older one, which publishes {shared_herds} \
+                 but doesn't send the writes of {live} members of followed herds here"
+            ),
+            "update loopherd, then restart loopherd host".into(),
+        ),
+        Ok(Running::Yes | Running::OneJob) => {
+            let sends = format!("sends the writes of {live} members here");
+            let publishes = format!("publishes {shared_herds}");
+            let jobs = match (live, shared.is_empty()) {
+                (0, _) => publishes,
+                (_, true) => sends,
+                (_, false) => format!("{sends} and {publishes}"),
+            };
+            ok("host", format!("loopherd host {jobs}"))
+        }
+        Ok(Running::No) => {
+            let unsent = format!(
                 "{live} members run here, but no loopherd host sends their writes, \
                  so the authority doesn't see their reports"
-            ),
-            "loopherd host".into(),
-        ),
-        Err(e) => failure("host", format!("{e:#}"), "loopherd host".into()),
+            );
+            let unpublished = format!(
+                "this machine shares {shared_herds}, but no loopherd host publishes what changes \
+                 there or runs requests to it"
+            );
+            let missing = match (live, shared.is_empty()) {
+                (0, _) => unpublished,
+                (_, true) => unsent,
+                (_, false) => format!("{unsent}; {unpublished}"),
+            };
+            failure("host", missing, fix())
+        }
+        Err(e) => failure("host", format!("{e:#}"), fix()),
     })
 }
 
@@ -5628,12 +5649,45 @@ mod tests {
         };
         ledger.record(own).unwrap();
 
-        let stopped = members_host_check(&ledger, Ok(false)).unwrap();
-        let running = members_host_check(&ledger, Ok(true)).unwrap();
+        let stopped = joined_host_check(&ledger, &[], Ok(Running::No)).unwrap();
+        let running = joined_host_check(&ledger, &[], Ok(Running::Yes)).unwrap();
 
         assert_eq!(stopped.status, Status::Failure, "{}", stopped.detail);
         assert_eq!(stopped.fix.as_deref(), Some("loopherd host"));
         assert_eq!(running.status, Status::Ok, "{}", running.detail);
+    }
+
+    #[test]
+    fn the_host_check_of_a_machine_that_shares_and_follows_covers_both_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        let mut ledger = FileLedger::hosted(path, Some("laptop".into()));
+        let shared = ["zeta".to_string()];
+        let checked = |ledger: &FileLedger, running| {
+            let check = joined_host_check(ledger, &shared, Ok(running)).unwrap();
+            (check.status, check.detail)
+        };
+
+        let (status, detail) = checked(&ledger, Running::No);
+        assert_eq!(status, Status::Failure);
+        assert!(detail.starts_with("this machine shares zeta"), "{detail}");
+        // Publishing is all there is to do.
+        assert_eq!(checked(&ledger, Running::OneJob).0, Status::Ok);
+
+        let own = AgentRecord {
+            host: Some("laptop".into()),
+            ..member("pr-7", "alpha", "w1:p1", None)
+        };
+        ledger.record(own).unwrap();
+        let (status, detail) = checked(&ledger, Running::No);
+        assert_eq!(status, Status::Failure);
+        assert!(detail.contains("1 members run here"), "{detail}");
+        assert!(detail.contains("shares zeta"), "{detail}");
+        let (status, detail) = checked(&ledger, Running::OneJob);
+        assert_eq!(status, Status::Failure);
+        assert!(detail.contains("older one"), "{detail}");
+        let both = "loopherd host sends the writes of 1 members here and publishes zeta";
+        assert_eq!(checked(&ledger, Running::Yes), (Status::Ok, both.into()));
     }
 
     #[test]
@@ -5660,14 +5714,14 @@ mod tests {
             .record(member("pr-1", "alpha", "w1:p1", None))
             .unwrap();
 
-        assert!(members_host_check(&ledger, Ok(false)).is_none());
+        assert!(joined_host_check(&ledger, &[], Ok(Running::No)).is_none());
 
         let own = AgentRecord {
             host: Some("laptop".into()),
             ..member("pr-7", "alpha", "w1:p2", None)
         };
         ledger.record(own).unwrap();
-        let stopped = members_host_check(&ledger, Ok(false)).unwrap();
+        let stopped = joined_host_check(&ledger, &[], Ok(Running::No)).unwrap();
         assert!(
             stopped.detail.starts_with("1 members run here"),
             "{}",
@@ -5687,7 +5741,7 @@ mod tests {
         };
         ledger.record(retired).unwrap();
 
-        assert!(members_host_check(&ledger, Ok(false)).is_none());
+        assert!(joined_host_check(&ledger, &[], Ok(Running::No)).is_none());
     }
 
     #[test]

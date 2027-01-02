@@ -1,8 +1,10 @@
 //! The host loop: runs the requests sent to this machine's herds and
 //! publishes its state files and herdr panes to their logs, as one writer
-//! (D328). On a machine joined to an authority, it sends its own members'
-//! writes instead.
+//! (D328). On a machine joined to an authority, it also sends the writes of its
+//! own members of followed herds.
 
+#[cfg(test)]
+mod both_jobs;
 pub mod mirror;
 pub mod outbox;
 pub mod requests;
@@ -25,9 +27,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd::Paths;
-use crate::herd_log::HerdLog;
+use crate::herd_log::{FollowStop, HerdLog};
 use crate::herdr::Agent;
-use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
+use crate::joined::{Dirs, Follows, JoinedAuthority, Members, Place};
 use crate::lock::{self, Lock};
 use crate::share::Sharing;
 use crate::tui::watcher::{Signal, Watch};
@@ -91,7 +93,7 @@ impl HostLoop<'_> {
                 return;
             }
             if let Some(shared) = &pass.shared {
-                followed.close_all_but(shared);
+                followed.close_all_but(|herd| shared.contains(herd));
                 let serves = self.sharing.as_ref().is_some_and(|s| s.serving.is_some());
                 if shared.is_empty() && !serves {
                     stop.store(true, Ordering::SeqCst);
@@ -223,6 +225,51 @@ fn check_loop(
     ground.check(herd, crate::worktree::remote_timeout()?)
 }
 
+/// One of the jobs of a joined machine's `loopherd host`: publishing its
+/// shared herds ([`HostLoop`]), or hosting members of followed ones
+/// ([`MembersHost`]).
+pub struct Job<'a> {
+    /// What it does, as a warning that it failed names it.
+    pub does: &'a str,
+    /// Runs it until the flag given is set, or until it has nothing to do.
+    pub run: &'a (dyn Fn(&Arc<AtomicBool>) -> Result<()> + Sync),
+}
+
+/// Runs each of `jobs` on a thread of its own until `stop` is set, looking
+/// again every `poll` whether one that ended has more to do. One that fails or
+/// panics is begun again after `retry`, and the others go on. It is warned of
+/// once, until it has run for longer than that or fails otherwise.
+pub fn run_jobs(jobs: &[Job], poll: Duration, retry: Duration, stop: &Arc<AtomicBool>) {
+    let wait = |long: Duration| {
+        let start = Instant::now();
+        while !stop.load(Ordering::SeqCst) && start.elapsed() < long {
+            std::thread::sleep(long.min(Duration::from_millis(50)));
+        }
+    };
+    let keep_running = |job: &Job| {
+        let mut said = None;
+        while !stop.load(Ordering::SeqCst) {
+            let begun = Instant::now();
+            let ran = catch_unwind(AssertUnwindSafe(|| (job.run)(stop)));
+            if begun.elapsed() > retry {
+                said = None;
+            }
+            let ran = ran
+                .unwrap_or_else(|panic| bail!("it panicked: {}", requests::panic_message(&*panic)));
+            let failure = (ran.err())
+                .map(|e| format!("warning: {} failed, and is tried again: {e:#}", job.does));
+            let long = if failure.is_some() { retry } else { poll };
+            crate::watch::warn_once(&mut said, failure, &mut |why| eprintln!("loopherd: {why}"));
+            wait(long);
+        }
+    };
+    std::thread::scope(|scope| {
+        for job in jobs {
+            scope.spawn(|| keep_running(job));
+        }
+    });
+}
+
 /// The host loop of a machine joined to an authority, for its own members
 /// of the authority's herds: it keeps the herds' fold on disk for every
 /// other read, runs the requests addressed to this machine, queues its
@@ -247,8 +294,8 @@ pub struct MembersHost<'a> {
 }
 
 impl MembersHost<'_> {
-    /// Passes every `poll`, and at once on a herdr push, until `stop` is set
-    /// or this machine shares a herd, which [`HostLoop`] then publishes.
+    /// Passes every `poll`, and at once on a herdr push, until `stop` is set.
+    /// While this machine shares herds and follows none, asks the authority nothing.
     pub fn run(&self, stop: &AtomicBool) {
         let mut fold = JoinedAuthority::new(self.log.clone(), self.dirs.state, &self.key);
         let label = Writer::Device(
@@ -265,7 +312,19 @@ impl MembersHost<'_> {
         let mut rebased = false;
         let mut said: Vec<String> = vec![];
         let mut pushed = PushedAgents::default();
-        while !stop.load(Ordering::SeqCst) && !self.shares() {
+        let mut only_shares = false;
+        while !stop.load(Ordering::SeqCst) {
+            let place = Place::of(self.dirs.state, self.dirs.config, Some(&self.key));
+            only_shares = place.only_shares().unwrap_or(only_shares);
+            if only_shares {
+                followed.close_all_but(|_| false);
+                self.watch.show(vec![]);
+                while self.watch.signals.try_recv().is_ok() {
+                    pushed.changed();
+                }
+                std::thread::sleep(self.poll);
+                continue;
+            }
             let agents = pushed.read(self.desk.herdr, self.desk.authority.ledger());
             let Passed {
                 panes,
@@ -273,6 +332,7 @@ impl MembersHost<'_> {
                 complete,
                 failed,
             } = self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
+            followed.close_all_but(|herd| fold.place().follows(herd));
             let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
             let herds = self.log.herds().unwrap_or_default().into_iter();
             let herds = herds.filter(|herd| fold.place().follows(herd));
@@ -292,18 +352,14 @@ impl MembersHost<'_> {
                 synced.entry(herd).or_default();
             }
             pushed.failed(missed);
-            self.watch.show(pushed.passed(synced, complete));
+            let panes = pushed.passed(synced, complete);
+            self.watch.show_open(panes, pushed.open());
             match self.watch.signals.recv_timeout(self.poll) {
                 Ok(Signal::Invalidated) => pushed.changed(),
                 Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.poll),
             }
         }
-    }
-
-    fn shares(&self) -> bool {
-        crate::config::shares(&self.dirs.config.join("config.toml"))
-            .is_ok_and(|shares| !shares.is_empty())
     }
 
     /// Syncs the fold, runs the requests addressed here, queues what
@@ -392,7 +448,7 @@ struct Passed {
 #[derive(Default)]
 struct Following {
     /// Each herd's own stop.
-    herds: std::cell::RefCell<BTreeMap<String, Arc<AtomicBool>>>,
+    herds: std::cell::RefCell<BTreeMap<String, FollowStop>>,
 }
 
 impl Following {
@@ -405,16 +461,17 @@ impl Following {
         poll: Duration,
     ) {
         for Published { herd, cursor } in herds {
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = FollowStop::default();
             match self.herds.borrow_mut().entry(herd.clone()) {
                 Entry::Occupied(_) => continue,
                 Entry::Vacant(free) => free.insert(stop.clone()),
             };
             let hosting = hosting.clone();
-            // Detached: a follow blocks until its next frame, which mustn't hold up a stop.
+            // Detached: one that is connecting mustn't hold up a stop.
             std::thread::spawn(move || {
                 let mut follow = hosting(&herd, cursor);
-                while !stop.load(Ordering::SeqCst) {
+                follow.stopped_by(&stop);
+                while !stop.is_stopped() {
                     if follow.next().is_err() {
                         std::thread::sleep(poll);
                     }
@@ -423,11 +480,13 @@ impl Following {
         }
     }
 
-    /// Stops following each herd not in `herds`, so the authority refuses requests to it.
-    fn close_all_but(&self, herds: &BTreeSet<String>) {
+    /// Stops following each herd not `kept`, so the authority refuses requests to it.
+    fn close_all_but(&self, kept: impl Fn(&str) -> bool) {
         self.herds.borrow_mut().retain(|herd, stop| {
-            let kept = herds.contains(herd);
-            stop.store(!kept, Ordering::SeqCst);
+            let kept = kept(herd);
+            if !kept {
+                stop.stop();
+            }
             kept
         });
     }
@@ -436,7 +495,7 @@ impl Following {
         struct Stop<'a>(&'a Following);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
-                self.0.close_all_but(&BTreeSet::new());
+                self.0.close_all_but(|_| false);
             }
         }
         Stop(self)

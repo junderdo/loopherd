@@ -22,7 +22,9 @@ use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::tls::{fingerprint_of, provider};
 use super::turned_away::{self, paused_wait_ms};
-use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, Listing, LogError, Snapshot};
+use crate::herd_log::{
+    Appended, Event, Follow, FollowStop, Followed, HerdLog, Listing, LogError, Snapshot,
+};
 
 /// The longest frame taken, as a snapshot is one (D516): the longest message tungstenite takes by default.
 const MAX_FRAME: usize = 64 << 20;
@@ -272,6 +274,7 @@ impl RemoteLog {
             hosting: false,
             ping_after: PING_AFTER,
             socket: None,
+            stop: FollowStop::default(),
         }
     }
 
@@ -296,6 +299,7 @@ pub struct Follower {
     hosting: bool,
     ping_after: Duration,
     socket: Option<FollowedSocket>,
+    stop: FollowStop,
 }
 
 /// An open follow, and whether it was ever pinged.
@@ -305,6 +309,14 @@ struct FollowedSocket {
     /// When a host's next ping is due; `None` for a follow that pings only after silence.
     ping_due: Option<Instant>,
     ping_after: Duration,
+}
+
+impl Drop for FollowedSocket {
+    /// Ends the connection, which the copy a [`FollowStop`] holds would keep open.
+    fn drop(&mut self) {
+        let tcp = &self.socket.get_ref().sock;
+        let _ = tcp.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl FollowedSocket {
@@ -330,21 +342,27 @@ impl Follower {
         let socket = match &mut self.socket {
             Some(socket) => socket,
             None => {
-                let mut socket = self.log.socket(&self.herd)?;
+                if self.stop.is_stopped() {
+                    return Err(LogError::Transport("the follow was stopped".into()));
+                }
+                let mut followed = FollowedSocket {
+                    socket: self.log.socket(&self.herd)?,
+                    pinged: false,
+                    ping_due: None,
+                    ping_after: self.ping_after,
+                };
+                let tcp = &followed.socket.get_ref().sock;
+                self.stop.closes(tcp.try_clone().map_err(transport)?);
                 let mut follow = json!({"type": "follow", "cursor": self.cursor});
                 if self.hosting {
                     follow["host"] = json!(true);
                 }
-                send(&mut socket, &follow)?;
-                let tcp = &socket.get_ref().sock;
+                send(&mut followed.socket, &follow)?;
+                let tcp = &followed.socket.get_ref().sock;
                 tcp.set_read_timeout(Some(self.ping_after))
                     .map_err(transport)?;
-                self.socket.insert(FollowedSocket {
-                    socket,
-                    pinged: false,
-                    ping_due: self.hosting.then(|| Instant::now() + self.ping_after),
-                    ping_after: self.ping_after,
-                })
+                followed.ping_due = self.hosting.then(|| Instant::now() + self.ping_after);
+                self.socket.insert(followed)
             }
         };
         loop {
@@ -408,7 +426,7 @@ impl Follow for Follower {
         loop {
             match self.read_frame_or_restart() {
                 Err(LogError::Transport(_) | LogError::Undecodable(_))
-                    if tries < RECONNECT_TRIES =>
+                    if tries < RECONNECT_TRIES && !self.stop.is_stopped() =>
                 {
                     self.socket = None;
                     tries += 1;
@@ -421,6 +439,10 @@ impl Follow for Follower {
                 Ok(followed) => return Ok(followed),
             }
         }
+    }
+
+    fn stopped_by(&mut self, stop: &FollowStop) {
+        self.stop = stop.clone();
     }
 }
 

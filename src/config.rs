@@ -504,6 +504,29 @@ fn take_share(config: &Path, herd: &str, renamed: Option<&str>) -> Result<Option
     Ok(Some(share))
 }
 
+/// Sets `follow` to `herds`, leaving those it lists already where they are.
+pub fn set_follow(config: &Path, herds: &BTreeSet<String>) -> Result<()> {
+    edit(config, |doc| {
+        if doc.get("follow").is_none() {
+            lift_header(doc);
+            doc.insert("follow", toml_edit::value(toml_edit::Array::new()));
+        }
+        let list = doc.get_mut("follow").and_then(Item::as_array_mut);
+        let list = list.context("follow isn't a list of herds")?;
+        list.retain(|herd| herd.as_str().is_some_and(|herd| herds.contains(herd)));
+        let listed = |herd: &&String| list.iter().any(|h| h.as_str() == Some(herd.as_str()));
+        let new: Vec<&String> = herds.iter().filter(|herd| !listed(herd)).collect();
+        list.extend(new.into_iter().map(String::as_str));
+        // One on several lines keeps its layout and comments.
+        let mut bare = list.clone();
+        bare.decor_mut().clear();
+        if !bare.to_string().contains(['\n', '#']) {
+            list.fmt();
+        }
+        Ok(())
+    })
+}
+
 /// Writes `host = "<label>"`, replacing an earlier one.
 pub fn set_host(config: &Path, label: &str) -> Result<()> {
     edit(config, |doc| {
@@ -2329,6 +2352,40 @@ mod authority_tests {
             read(&config).unwrap().view.unwrap().theme.as_deref(),
             Some("dark")
         );
+    }
+
+    #[test]
+    fn set_follow_adds_and_drops_herds_and_keeps_the_rest_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        for (before, herds, after) in [
+            (
+                "[shared]\na = true\n",
+                &["b"][..],
+                "follow = [\"b\"]\n[shared]\na = true\n",
+            ),
+            (
+                "shared_on = \"serve\"\n\n[shared]\na = true\n",
+                &["b"],
+                "shared_on = \"serve\"\nfollow = [\"b\"]\n\n[shared]\na = true\n",
+            ),
+            (
+                "follow = [\"z\", \"b\"] # mine\n",
+                &["a", "b"],
+                "follow = [\"b\", \"a\"] # mine\n",
+            ),
+            ("follow = [\"z\"]\n", &[], "follow = []\n"),
+            (
+                "follow = [\n  \"z\", # work\n  \"b\", # home\n]\n",
+                &["b", "z"],
+                "follow = [\n  \"z\", # work\n  \"b\", # home\n]\n",
+            ),
+        ] {
+            std::fs::write(&config, before).unwrap();
+            let herds = herds.iter().map(|herd| herd.to_string()).collect();
+            set_follow(&config, &herds).unwrap();
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), after);
+        }
     }
 
     #[test]
