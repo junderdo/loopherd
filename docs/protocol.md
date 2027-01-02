@@ -52,7 +52,7 @@ write IDs. Clients act on the desktop through `request` events (below).
 | Path | Method | What |
 |---|---|---|
 | `/v1/pair` | `POST` | Trade a pairing code for a device token (no bearer token) |
-| `/v1/herds` | `GET` | Names of the herds that have a log, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)), and `"now": "2026-12-19T10:00:00Z"`, its clock, which `release` checks a reservation's age by ([D483](decisions/D483.md)); any authority adds `"published_by_you": ["alpha", …]`, those of `herds` that a device of the asking device's person publishes, the one asking or another, and on `serve` its own herds for the owner person's devices. Without the field a client acts as no herd's keeper ([D514](decisions/D514.md)) |
+| `/v1/herds` | `GET` | Names of the herds that have a log, without `serve`'s private ones, as `{"herds": ["alpha", …]}`, sorted; `serve` adds `"self_hosted": true`, and a cloud authority must not (D413); `serve` also adds `"published_by": {"alpha": "laptop"}`, the device publishing each herd it doesn't ([D420](decisions/D420.md)), and `"now": "2026-12-19T10:00:00Z"`, its clock, which `release` checks a reservation's age by ([D483](decisions/D483.md)); any authority adds `"published_by_you": ["alpha", …]`, those of `herds` that a device of the asking device's person publishes, the one asking or another, and on `serve` its own herds for the owner person's devices. Without the field a client acts as no herd's keeper ([D514](decisions/D514.md)) |
 | `/v1/people` | `GET` | The authority's people, and which of them is asking ([The people list](#the-people-list)) |
 | `/v1/herds/<herd>/log` | `GET`, WebSocket upgrade | Snapshot, follow and write one herd's log |
 | `/v1/phone/state` | `GET` | `serve` only: every herd as the phone page shows it ([The phone page](#the-phone-page)) |
@@ -288,8 +288,8 @@ An event is one JSON object:
 `loopherd authority serve` keeps each herd's log in step with the
 desktop's files (D277, D318). Every second, and at once when herdr pushes
 an event, it reads each herd's stores, diffs them against the log's
-snapshot, and appends one event per difference. It serves every defined
-herd, and every herd that has a log but another writer's (below). `src/herd_state.rs` is this section
+snapshot, and appends one event per difference. It publishes every
+herd it shares, and the removal of any other it published (below). `src/herd_state.rs` is this section
 in code: the fold, the reading and the diff.
 
 **The fold.** A herd's state is one JSON object keyed by sub-store. A
@@ -430,9 +430,16 @@ and `-sync-1` are refused as well. A phone's request under such an ID is
   a pause before the members. `herd remove` and `herd rename` append the old
   name's `herd.removed`. So does the rewrite of an old `[authority] url`, for
   each herd the host published last that is gone from its machine.
-- **Whose herds.** A writer publishes the herds defined on its machine, and
-  every other herd with a log, so a herd removed there is published as
-  removed, except another writer's. A herd is the writer's whose `adopt-<n>`
+- **Private herds on `serve`** (D508 item 10, [D527](decisions/D527.md)).
+  `serve` publishes, and runs requests for, only the herds defined on its
+  machine that `[shared]` lists. One that isn't listed is in no answer, on
+  `/v1/herds`, a log socket or the phone page, even when its log is still held:
+  a read, or a write of a request, gets `unknown_herd`, and a device's write of
+  state under its name is `forbidden`. A herd a device published before one of
+  that name was defined here stays the device's until it is removed.
+- **Whose herds.** A writer publishes the herds it shares. `serve` also
+  publishes the removal of every other herd with a log that is no longer
+  defined on its machine, except another writer's. A herd is the writer's whose `adopt-<n>`
   or `sync-<n>` events its log holds last, and the authority's when it holds
   none: nobody has published it, or compaction dropped them all. Readers
   count answers by the same rule ([Requests](#requests)). A writer neither

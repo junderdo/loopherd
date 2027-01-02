@@ -74,6 +74,7 @@ impl RemoteAuthority {
             log: std::sync::Arc::new(crate::herd_log::InProcessLog::new(crate::herd_state::fold)),
             request_timeout: crate::serve::REQUEST_TIMEOUT,
             defines: Box::new(|_| Ok(false)),
+            keeps_private: Box::new(|_| Ok(false)),
         })
         .unwrap();
         host_on(config, running.addrs()[0], running.fingerprint());

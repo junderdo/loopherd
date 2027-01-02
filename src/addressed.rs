@@ -10,12 +10,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::authority::{Authority, EmbeddedAuthority};
+use crate::authority::{Authority, EmbeddedAuthority, Herds};
 use crate::away::{Away, HostedHerd, Unreached, Wait, wait_body};
 use crate::broker::{Clearing, ELSEWHERE_WAIT, Elsewhere, Unrecorded};
 use crate::config::AuthoritySetting;
 use crate::feed::{CheckedBy, Reserve, Reserved};
 use crate::grants::{Asks, Grants};
+use crate::herd::FileHerds;
 use crate::herd_log::{Follow, HerdLog, LogError};
 use crate::herd_state;
 use crate::host_loop::requests::{self, Done, Request, Whose, WriteIds};
@@ -29,6 +30,8 @@ pub struct Addressed {
     unreached: &'static str,
     /// The log of the authority this machine serves, if it serves one.
     own_log: Option<PathBuf>,
+    /// The config dir of a machine that serves one.
+    serves: Option<PathBuf>,
     joined: bool,
     /// This machine's clock, by which `release` judges a reservation's age.
     clock: fn() -> SystemTime,
@@ -45,6 +48,7 @@ impl Addressed {
             pairing,
             unreached,
             own_log: None,
+            serves: None,
             joined: false,
             clock: SystemTime::now,
         }
@@ -59,6 +63,7 @@ impl Addressed {
     /// the device `serve` pairs for its CLI.
     pub fn serving(config: PathBuf, own_log: PathBuf, label: String) -> Self {
         let log = own_log.clone();
+        let serves = Some(config.clone());
         let pairing = Box::new(move || {
             let paired = serve::local(&config)?;
             if !serve::is_served(&log)? {
@@ -70,6 +75,7 @@ impl Addressed {
             "start `loopherd authority serve`, or restart it to pair this machine's CLI anew";
         Addressed {
             own_log: Some(own_log),
+            serves,
             ..Addressed::new(label, pairing, unreached)
         }
     }
@@ -86,6 +92,27 @@ impl Addressed {
             joined: true,
             ..Addressed::paired(config, label)
         }
+    }
+
+    /// Whether `herd` is one this machine, which serves, keeps private, so that
+    /// its `serve` knows nothing of it (D508 item 10).
+    fn keeps_private(&self, herd: &str) -> Result<bool> {
+        let (Some(config), Some(own_log)) = (&self.serves, &self.own_log) else {
+            return Ok(false);
+        };
+        if let Some(private) = crate::share::unlisted(config, herd)? {
+            return Ok(private);
+        }
+        // Until `serve` has a list, what it published is what it shares.
+        let defined = FileHerds::new(config).present(herd)?;
+        if !defined || !own_log.exists() {
+            return Ok(defined);
+        }
+        let logged = match serve::JournaledLog::open_unserved(own_log, herd_state::fold)? {
+            Some(log) => log.herds().map_err(|e| anyhow!(e))?,
+            None => self.read("its herds", |on| on.log.herds())?,
+        };
+        Ok(!logged.iter().any(|logged| logged == herd))
     }
 
     /// Reads `what` from the authority's log, failing as [`Unreached`] when
@@ -125,6 +152,9 @@ impl Elsewhere for Addressed {
     }
 
     fn send(&self, herd: &str, host: &str, request: &Request, wait: Duration) -> Result<Done> {
+        if self.keeps_private(herd)? {
+            bail!("herd {herd} is private to this machine, so {host} can't be reached");
+        }
         self.request(herd, Some(host), request, wait)
     }
 
@@ -133,6 +163,10 @@ impl Elsewhere for Addressed {
     }
 
     fn away(&self, herd: &str) -> Result<Away> {
+        // One that can't be told is asked about, as `serve` itself says whether it has it.
+        if self.keeps_private(herd).unwrap_or(false) {
+            return Ok(Away::default());
+        }
         let snapshot = self.read(herd, |on| on.log.snapshot(herd))?;
         Ok(Away::of(&snapshot.state))
     }
@@ -159,6 +193,9 @@ impl Elsewhere for Addressed {
     }
 
     fn set_waiting(&self, herd: &str, member: &str, wait: Option<&Wait>) -> Result<()> {
+        if self.keeps_private(herd)? {
+            return Ok(());
+        }
         let pairing = (self.pairing)()?;
         let id = WriteIds::new(&pairing.device).next_id();
         if let Err(e) = pairing.log.append(herd, &id, wait_body(member, wait)) {
@@ -397,7 +434,10 @@ impl OwnHerds {
             Some(AuthoritySetting::Joined(_)) => {
                 return Some(!file?.shared.contains_key(herd));
             }
-            _ => return Some(false),
+            _ => {
+                let private = crate::share::kept_private_from_serve(&self.config, herd);
+                return Some(private.ok().flatten().unwrap_or(false));
+            }
         };
         loop {
             let told = self.told_so_far(&url, herd);
@@ -751,7 +791,11 @@ fn clear_in(
 impl Reserve for Addressed {
     /// Sent to no host, so the herd's host's runner arbitrates it. On that
     /// host itself, while no `serve` holds the log, reserved in the log here.
+    /// Nobody else starts a private herd's members, so it reserves nothing.
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
+        if self.keeps_private(herd)? {
+            return Ok((Reserved::Granted, CheckedBy::Authority));
+        }
         if let Some(dir) = &self.own_log
             && let Some(log) = serve::JournaledLog::open_unserved(dir, herd_state::fold)?
         {
@@ -1170,6 +1214,25 @@ mod tests {
         assert!(matches!(by, CheckedBy::Here(_)), "{by:?}");
         assert!(moved.starts_with("desk publishes alpha now"), "{moved}");
         assert!(down.contains("no full record"), "{down}");
+    }
+
+    #[test]
+    fn a_private_herds_feed_reserves_nothing_and_a_shared_ones_does() {
+        let desk = Desk::new();
+        let config = desk.dir.path().join("config.toml");
+        std::fs::create_dir_all(desk.dir.path().join("herds")).unwrap();
+        std::fs::write(desk.dir.path().join("herds/alpha.toml"), "repo = \"/r\"\n").unwrap();
+        let logged = || desk.log().herds().unwrap();
+
+        std::fs::write(&config, "shared_on = \"serve\"\n[shared]\nbeta = true\n").unwrap();
+        assert_eq!(desk.reserve().unwrap().0, Reserved::Granted);
+        assert!(desk.desk.away("alpha").is_ok());
+        desk.desk.set_waiting("alpha", "pr-7", None).unwrap();
+        assert_eq!(logged(), Vec::<String>::new());
+
+        std::fs::write(&config, "shared_on = \"serve\"\n[shared]\nalpha = true\n").unwrap();
+        assert_eq!(desk.reserve().unwrap().0, Reserved::Granted);
+        assert_eq!(logged(), ["alpha"]);
     }
 
     #[test]

@@ -456,11 +456,20 @@ impl<'a> Mirror<'a> {
         agents: Option<&[Agent]>,
         pass: &mut Pass,
     ) -> Result<()> {
-        let _held = sharing.publishing()?;
+        // No other process writes the log this machine's own `serve` holds.
+        let _held = match sharing.serving {
+            Some(_) => None,
+            None => Some(sharing.publishing()?),
+        };
         let listed = |shares: BTreeMap<String, Share>| Some(shares.into_keys().collect());
         pass.shared = listed(sharing.now()?);
         let defined = self.authority.herds().names()?;
         let observer = Observer::new(self.authority, self.home)?;
+        if sharing.serving.is_some() {
+            // One a device gave up may be this machine's now.
+            defined.iter().for_each(|herd| self.publishers.forget(herd));
+            self.publish_outlived(&defined, pass)?;
+        }
         for herd in defined {
             let shares = sharing.now()?;
             let share = shares.get(&herd).copied();
@@ -475,6 +484,23 @@ impl<'a> Mirror<'a> {
                 }
                 Ok(None) => {}
                 Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Publishes that each herd of this machine's own `serve` that `defined`
+    /// no longer names was removed, whether or not `[shared]` lists it still.
+    fn publish_outlived(&self, defined: &[String], pass: &mut Pass) -> Result<()> {
+        let logged = self.log.herds().map_err(|e| anyhow!(e))?;
+        for herd in logged.iter().filter(|herd| !defined.contains(herd)) {
+            let removed = match self.publishers.others(&self.writer, self.log, herd) {
+                Ok(true) => continue,
+                Ok(false) => self.publish_removed(herd, 1),
+                Err(e) => Err(anyhow!(e)),
+            };
+            if let Err(e) = removed {
+                pass.failed.push(format!("{herd}: {e:#}"));
             }
         }
         Ok(())
@@ -2287,6 +2313,7 @@ mod tests {
                 key: [0; 32],
                 device: "laptop".into(),
                 hosted,
+                serving: None,
             }))
         }
 
@@ -2355,6 +2382,77 @@ mod tests {
             );
             assert_eq!(laptop.log.herds().unwrap(), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn serve_publishes_only_the_herds_shared_and_the_removal_of_one_it_published() {
+        let desk = Desk::new();
+        let config = desk.dir.path().join("config.toml");
+        std::fs::write(&config, "shared_on = \"serve\"\n[shared]\nalpha = true\n").unwrap();
+        for herd in ["beta", "gamma"] {
+            let created = (desk.authority.herds()).create(herd, DEFINITION, &[], &|| Ok(()));
+            created.unwrap();
+        }
+        let serving = crate::share::Serving::new(desk.dir.path());
+        serving.convert(&desk.log).unwrap();
+        let sharing = Sharing::served(desk.dir.path(), "desk".into(), Arc::new(serving));
+        let home = desk.dir.path();
+        let mirror =
+            Mirror::new(&desk.authority, &desk.log, home, Writer::Authority).sharing(Some(sharing));
+
+        let pass = mirror.pass(None);
+        assert_eq!(pass.failed, Vec::<String>::new());
+        assert_eq!(desk.log.herds().unwrap(), ["alpha"]);
+
+        std::fs::write(&config, "shared_on = \"serve\"\n[shared]\n").unwrap();
+        std::fs::remove_file(home.join("herds/alpha.toml")).unwrap();
+        let pass = mirror.pass(None);
+        assert_eq!(pass.failed, Vec::<String>::new());
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert!(state["herd"].is_null(), "{state}");
+        assert_eq!(desk.log.herds().unwrap(), ["alpha"]);
+    }
+
+    #[test]
+    fn serve_takes_over_a_name_a_device_gave_up_without_a_failed_pass() {
+        let desk = Desk::new();
+        let home = desk.dir.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "shared_on = \"serve\"\n[shared]\n",
+        )
+        .unwrap();
+        desk.log
+            .append(
+                "beta",
+                "laptop-adopt-1",
+                serde_json::json!({"kind": "herd.defined", "definition": "", "prompts": {}}),
+            )
+            .unwrap();
+        let serving = crate::share::Serving::new(home);
+        serving.convert(&desk.log).unwrap();
+        let sharing = Sharing::served(home, "desk".into(), Arc::new(serving));
+        let mirror =
+            Mirror::new(&desk.authority, &desk.log, home, Writer::Authority).sharing(Some(sharing));
+        assert_eq!(mirror.pass(None).failed, Vec::<String>::new());
+        desk.log
+            .append(
+                "beta",
+                "laptop-sync-2",
+                serde_json::json!({"kind": "herd.removed"}),
+            )
+            .unwrap();
+        desk.authority
+            .herds()
+            .create("beta", DEFINITION, &[], &|| Ok(()))
+            .unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "shared_on = \"serve\"\n[shared]\nbeta = true\n",
+        )
+        .unwrap();
+        let fails: Vec<_> = (0..3).map(|_| mirror.pass(None).failed).collect();
+        assert_eq!(fails, vec![Vec::<String>::new(); 3]);
     }
 
     #[test]

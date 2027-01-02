@@ -14,6 +14,7 @@ use tungstenite::{Error, WebSocket};
 use super::Defines;
 use super::client::PING;
 use super::deadline::DeadlineStream;
+use super::shown::published_by_device;
 use super::trust::Holder;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 use crate::herd_state;
@@ -393,8 +394,7 @@ impl Session<'_> {
             let refused = match writer.writes_state_as(write_id, kind) {
                 false => Some("only a herd's publisher writes its state"),
                 true => match self.authority_publishes() {
-                    Ok(true) => Some("the authority publishes this herd's state itself"),
-                    Ok(false) => None,
+                    Ok(why) => why,
                     Err(error) => return self.refuse(&error, Some(write_id)),
                 },
             };
@@ -432,11 +432,18 @@ impl Session<'_> {
         }
     }
 
-    /// Whether this machine publishes the herd's state: it defines the herd, or has published it before.
-    fn authority_publishes(&mut self) -> Result<bool, LogError> {
+    /// Why no device publishes the herd's state: this machine defines the
+    /// herd, and no device published it first, or it has published it before.
+    fn authority_publishes(&mut self) -> Result<Option<&'static str>, LogError> {
         let defined = (self.hosts.defines)(self.herd)
             .map_err(|e| LogError::Internal(format!("read the herd definitions: {e:#}")))?;
-        Ok(defined || self.published.by_authority(self.log, self.herd)?)
+        if defined && !published_by_device(self.log, &self.hosts.publishers, self.herd)? {
+            return Ok(Some(
+                "the authority's own machine has a herd of that name; rename this one",
+            ));
+        }
+        let published = self.published.by_authority(self.log, self.herd)?;
+        Ok(published.then_some("the authority publishes this herd's state itself"))
     }
 
     fn snapshot(&mut self) -> Flow {

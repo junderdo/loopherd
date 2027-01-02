@@ -167,6 +167,7 @@ impl Laptop {
             key: [3; 32],
             device: "laptop".into(),
             hosted: None,
+            serving: None,
         };
         let requests = Requests::new(Writer::Device("laptop".into()), Some(home.join("places")))
             .sharing(Some(sharing));
@@ -392,6 +393,7 @@ fn on_the_old_form_an_answer_cuts_what_it_would_with_the_published_herds_listed(
             "https://cloud.example:443".into(),
             ["alpha", "delta"].map(String::from).into(),
         ))),
+        serving: None,
     };
     laptop.requests = Requests::new(Writer::Device("laptop".into()), Some(home.join("places")))
         .sharing(Some(sharing));
