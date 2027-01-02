@@ -1308,8 +1308,9 @@ impl HerdRound<'_> {
     /// a `recovered` one; one that runs out of the round's [`CHECK_EVERY`] is
     /// no event, except a source run past it for a question that is
     /// [due](HerdRound::question_due), or [due once
-    /// drained](HerdRound::drained_question_due). A paused herd has no claimable events
-    /// (D23). An attended member's `merged` already fired, or in the other
+    /// drained](HerdRound::drained_question_due). A herd whose repo is a
+    /// member's clone has only its `failing` event, and nothing runs there
+    /// (D445). A paused herd has no claimable events (D23). An attended member's `merged` already fired, or in the other
     /// watch's fired file as `other_said` reads it, is no event.
     fn run(
         &self,
@@ -1329,6 +1330,11 @@ impl HerdRound<'_> {
         let Ok((checks, queue)) = loaded else {
             return Ok(vec![]);
         };
+        // First, as all below runs in the repo or is for a feed that refuses it too.
+        let refusal = clone_refusal(&ledger.entries()?, ledger.host(), &checks.repo);
+        if let Some(why) = refusal {
+            return Ok(vec![repo_failing(herd, &why)]);
+        }
         let waiting = self.poll_locks(ledger, fired, warned, warn);
         let mut listed = queue.is_none().then(Listed::default);
         let budget = self.budget;
@@ -1342,7 +1348,7 @@ impl HerdRound<'_> {
         let after_merge = queue.as_ref().is_some_and(|q| !q.after_merge.is_empty());
         let mut events = vec![];
         let mut failing = vec![];
-        let mut passing = vec![];
+        let mut passing = vec![(REPO.to_string(), REPO.to_string())];
         let mut retiring = vec![];
         let mut low = None;
         let mut out = None;
@@ -2034,7 +2040,14 @@ impl Unled<'_> {
                 }
             };
             self.failing.remove(&herd);
-            let (streaks, merges) = self.attended_merges(&entries, &herd, &checks, &budget);
+            if let Some(why) = clone_refusal(&entries, ledger.host(), &checks.repo) {
+                attended.push((herd.clone(), vec![repo_failing(&herd, &why)], vec![]));
+                continue;
+            }
+            let (mut streaks, merges) = self.attended_merges(&entries, &herd, &checks, &budget);
+            if self.fired.keys.contains(&repo_failing(&herd, "").key) {
+                streaks.insert(0, repo_recovered(&herd));
+            }
             attended.push((herd, streaks, merges));
         }
         self.rounds.retain(|herd, _| unled.contains(herd));
@@ -2298,6 +2311,37 @@ impl Event {
             covers: None,
             waiting: None,
         }
+    }
+}
+
+/// What a herd's `failing` and `recovered` lines call its `repo`.
+const REPO: &str = "repo";
+
+/// Why none of a herd's commands may run in its `repo`: it is a member's clone (D445).
+fn clone_refusal(
+    entries: &BTreeMap<String, AgentRecord>,
+    here: Option<&str>,
+    repo: &Path,
+) -> Option<String> {
+    let refused = crate::spawn::refuse_clone_among(entries, here, repo).err();
+    refused.map(|e| format!("{e:#}"))
+}
+
+fn repo_failing(herd: &str, why: &str) -> Event {
+    Event {
+        key: format!("{herd} {} {REPO}", line::FAILING),
+        ..Event::new(format!(
+            "{herd} {}  {REPO} {}",
+            line::FAILING,
+            printable(why)
+        ))
+    }
+}
+
+fn repo_recovered(herd: &str) -> Event {
+    Event {
+        key: format!("{herd} {} {REPO}", line::RECOVERED),
+        ..Event::new(format!("{herd} {}  {REPO}", line::RECOVERED))
     }
 }
 
@@ -10957,6 +11001,122 @@ mod tests {
             world.loop_found().failed,
             ["backlog \"exit 3\": failed (exit status: 3)"]
         );
+    }
+
+    impl Checked {
+        /// Makes the herd's repo a member's clone under `root`, each of its
+        /// commands leaving a file there, and gives the clone.
+        fn in_a_member_clone(&self, root: &Path) -> PathBuf {
+            let repo = crate::worktree::testing::repo_with_origin(root);
+            let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+            self.edit_herd(|h| {
+                h.replace(&toml_path(self.repo.path()), &toml_path(&clone))
+                    .replace("\"test -f done-{n}\"", "\"touch ran-done; false\"")
+                    .replace("\"test -f merged-{n}\"", "\"touch ran-merged; false\"")
+                    .replace("\"cat tasks\"", "\"touch ran-source\"")
+                    .replace("\"cat unready\"", "\"touch ran-backlog\"")
+            });
+            clone
+        }
+
+        /// Points the herd's repo back at its own checkout, whose checks don't pass.
+        fn back_in_its_repo(&self, clone: &Path) {
+            self.edit_herd(|h| h.replace(&toml_path(clone), &toml_path(self.repo.path())));
+        }
+    }
+
+    fn toml_path(path: &Path) -> String {
+        format!("{:?}", path.display().to_string())
+    }
+
+    fn clone_refused(clone: &Path) -> String {
+        format!(
+            "cards failing  repo {} is a member's clone, not a main checkout",
+            clone.display()
+        )
+    }
+
+    fn assert_ran_nothing_in(clone: &Path) {
+        for ran in ["ran-source", "ran-backlog", "ran-done", "ran-merged"] {
+            assert!(!clone.join(ran).exists(), "{ran} in the clone");
+        }
+    }
+
+    #[test]
+    fn a_herd_whose_repo_is_a_member_clone_says_so_once_and_runs_nothing_there_until_it_moves() {
+        for led in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut world = Checked::with_backlog("");
+            if !led {
+                world.retire("lead-cards");
+            }
+            let clone = world.in_a_member_clone(root.path());
+            let once = |world: &Checked| match led {
+                true => world.once("w9:p0"),
+                false => world.shepherd(),
+            };
+
+            assert_eq!(once(&world).unwrap(), [clone_refused(&clone)], "led {led}");
+            assert_eq!(once(&world), None, "woke twice in one streak, led {led}");
+            assert_ran_nothing_in(&clone);
+
+            world.back_in_its_repo(&clone);
+            assert_eq!(once(&world).unwrap(), ["cards recovered  repo"]);
+            assert!(world.repo.path().join("ran-source").exists());
+        }
+    }
+
+    #[test]
+    fn a_herds_repo_is_refused_by_the_ledger_once_its_member_removed_the_clones_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let mut world = Checked::with_backlog("");
+        let clone = world.in_a_member_clone(root.path());
+        crate::worktree::testing::git_in(&clone, &["config", "--unset", "loopherd.checkout"]);
+        let other = AgentRecord {
+            repo: root.path().join("proj/proj"),
+            worktree: Some(clone.clone()),
+            retired: true,
+            ..member("x-1", "w9:p8", Some("others"))
+        };
+        world.ledger.0.insert("x-1".into(), other);
+
+        assert_eq!(world.once("w9:p0").unwrap(), [clone_refused(&clone)]);
+        assert_ran_nothing_in(&clone);
+    }
+
+    #[test]
+    fn the_shepherd_runs_no_attended_merged_check_of_a_led_herd_in_a_member_clone() {
+        let root = tempfile::tempdir().unwrap();
+        let world = Checked::with_backlog("").attended(true);
+        let clone = world.in_a_member_clone(root.path());
+
+        let said = world.shepherd_rounds(&[false, false]);
+        assert_eq!(said.unwrap(), [clone_refused(&clone)]);
+        assert_eq!(world.shepherd_rounds(&[false, false]), None, "said twice");
+        assert_ran_nothing_in(&clone);
+
+        world.back_in_its_repo(&clone);
+        let said = world.shepherd_rounds(&[false, false]);
+        assert_eq!(said.unwrap(), ["cards recovered  repo"]);
+    }
+
+    #[test]
+    fn a_loop_check_of_a_herd_in_a_member_clone_runs_nothing_and_says_why() {
+        let root = tempfile::tempdir().unwrap();
+        let mut world = Checked::with_backlog("");
+        world.retire("lead-cards");
+        let clone = world.in_a_member_clone(root.path());
+        for worker_open in [true, false] {
+            if !worker_open {
+                world.retire("lh-1");
+            }
+            let found = world.loop_found();
+            let why = clone_refused(&clone).replace("cards failing  ", "");
+            assert_eq!(found.failed, [why]);
+            assert_eq!(found.out_of_work, None);
+            assert!(found.merged.is_empty());
+            assert_ran_nothing_in(&clone);
+        }
     }
 
     #[test]

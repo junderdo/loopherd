@@ -26,6 +26,8 @@ line>` (also `failing  backlog …`, and `failing  <member> done …` for a
 member's `done` or `merged` check): fix the cause, or tell the shepherd
 with a `loopherd report --kind question`, since feeding stops until it
 passes; `<herd> recovered  <what>` says it passes again. `<herd> failing
+repo <path> is a member's clone, …` means the herd's `repo` is a member's
+clone, so none of its checks run: tell the shepherd. `<herd> failing
 task "<task>": name: …` stops only that task: its member name breaks the
 name rule, so feed refuses it until the task's id or its template's `name`
 is fixed. No `recovered` follows. An `<herd> out of work  but for <n> tasks

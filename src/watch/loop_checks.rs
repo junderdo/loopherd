@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use super::{
-    Budget, CHECK_EVERY, Unchecked, later_prs, merge_is_news, newest_member, open,
-    run_member_check, run_member_merged_check, why,
+    Budget, CHECK_EVERY, REPO, Unchecked, clone_refusal, later_prs, merge_is_news, newest_member,
+    open, run_member_check, run_member_merged_check, why,
 };
 use crate::authority::Paused;
 use crate::feed::{claimable, listed, run_in_repo, run_source};
@@ -58,7 +58,8 @@ pub struct Ground<'a> {
 
 impl Ground<'_> {
     /// Checks `herd`, giving each command up to `each` and all of them [`EVERY`].
-    /// A led herd's lines are its lead's, so it has none.
+    /// A led herd's lines are its lead's, so it has none. Nothing runs in a
+    /// repo that is a member's clone (D445).
     pub fn check(&self, herd: &str, each: Duration) -> Result<Loop> {
         let mut found = Loop::default();
         // Before the ledger, as a start that ends between the two reads has recorded its lead.
@@ -73,6 +74,10 @@ impl Ground<'_> {
             each,
         };
         let (checks, queue) = lead_checks(self.paths, herd)?;
+        if let Some(why) = clone_refusal(&entries, self.ledger.host(), &checks.repo) {
+            found.failed.push(format!("{REPO} {why}"));
+            return Ok(found);
+        }
         let after_merge = queue.as_ref().is_some_and(|q| !q.after_merge.is_empty());
         // As in a watch's round, a worker hosted elsewhere is its own host's to check.
         let workers = entries.values().filter(|e| {

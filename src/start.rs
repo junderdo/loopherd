@@ -229,6 +229,8 @@ enum Step {
     ReviveLead(String),
     /// Revive would skip this stopped lead, for this reason.
     SkippedLead(String, LeadSkip),
+    /// The herd's repo is a member's clone, which `lead` and `feed` refuse too.
+    FixRepo(anyhow::Error),
     /// The queue's source failed.
     FixSource(anyhow::Error),
     /// Feed would refuse every ready task, for this reason first.
@@ -246,6 +248,10 @@ const SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn next_for(ground: &Ground, herd: &str) -> Result<Next> {
     let entries = ground.ledger.entries()?;
+    let repo = crate::herd::repo(ground.paths, herd)?;
+    if let Err(e) = crate::spawn::refuse_clone_among(&entries, ground.ledger.host(), &repo) {
+        return Ok(Next::Step(Step::FixRepo(e)));
+    }
     let (leads, members): (Vec<_>, Vec<_>) = (entries.values())
         .filter(|r| !r.retired && r.herd.as_deref() == Some(herd))
         .partition(|r| r.role == Some(Role::Lead));
@@ -366,6 +372,17 @@ fn take(
                 &[],
             )?;
             Ok(0)
+        }
+        Step::FixRepo(e) => {
+            say.line(
+                &format!("Herd {herd}'s repo can't be used: {e:#}"),
+                &[Term::Herd],
+            )?;
+            say.line(
+                "Set `repo` in its herd file to a main checkout, then run `loopherd start` there.",
+                &[],
+            )?;
+            Ok(1)
         }
         Step::FixSource(e) => {
             say.line(
@@ -1108,6 +1125,26 @@ mod tests {
             "{}",
             run.out
         );
+    }
+
+    #[test]
+    fn a_herd_whose_repo_is_a_member_clone_is_told_to_move_it_and_its_source_never_runs() {
+        let mut m = machine();
+        m.repo = crate::worktree::ensure_worktree(&m.repo, "feat/x", None).unwrap();
+        for lead in ["", "[lead]\nprompt = \"go\"\n"] {
+            trusted_herd(&m, &format!("{}{lead}", queue("touch ran-source; echo 7")));
+
+            let run = start(&m, &herdr().with_agent("shepherd"), &[], Some(true));
+
+            assert_eq!(run.code, 1, "{}", run.out);
+            assert!(
+                run.out.contains("is a member's clone, not a main checkout"),
+                "{}",
+                run.out
+            );
+            assert!(run.acts.is_empty(), "{:?}", run.acts);
+            assert!(!m.repo.join("ran-source").exists());
+        }
     }
 
     #[test]
