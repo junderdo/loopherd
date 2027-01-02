@@ -128,6 +128,10 @@ impl Elsewhere for Addressed {
         self.request(herd, Some(host), request, wait)
     }
 
+    fn herd_get(&self, herd: &str, key: &str, warn: &mut dyn FnMut(&str)) -> Result<Done> {
+        crate::joined::herd_get(&(self.pairing)()?, herd, key, warn)
+    }
+
     fn away(&self, herd: &str) -> Result<Away> {
         let snapshot = self.read(herd, |on| on.log.snapshot(herd))?;
         Ok(Away::of(&snapshot.state))

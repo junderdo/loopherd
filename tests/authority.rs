@@ -425,6 +425,30 @@ fn hidden_from_members(laptop: &Machine) -> Vec<AsMember<'_>> {
     ways
 }
 
+/// Gives `laptop` a lead of `alpha` in pane `w1:p-lead`, its broker running, and a
+/// worker of its own in `w1:p-worker`; returns the broker and its requests' directory.
+#[cfg(unix)] // no sandbox hides the token on Windows
+fn with_lead_of_alpha(laptop: &Machine) -> (brokers::Broker, PathBuf) {
+    let lead = "lead-alpha-laptop";
+    let member = |name: &str, pane: &str| {
+        serde_json::json!({
+            "name": name, "pane_id": pane, "session_id": null, "repo": "/",
+            "worktree": null, "workspace": "w1", "prompt": "go", "prompt_sent": true,
+            "created": "2026-12-19T09:00:00Z", "herd": "alpha", "host": "laptop",
+            "socket": laptop.0.path().join("no-herdr.sock"),
+        })
+    };
+    let mut records = serde_json::json!({
+        lead: member(lead, "w1:p-lead"), "pr-1": member("pr-1", "w1:p-worker"),
+    });
+    records[lead]["role"] = "lead".into();
+    std::fs::write(laptop.state().join("ledger.json"), records.to_string()).unwrap();
+    let requests = laptop.state().join("broker").join(lead).join("requests");
+    std::fs::create_dir_all(&requests).unwrap();
+    let broker = brokers::Broker::start(laptop.loopherd(&[]), &laptop.config(), lead, "alpha");
+    (broker, requests)
+}
+
 #[cfg(unix)] // no sandbox hides the token on Windows
 #[test]
 fn a_joined_laptops_sandboxed_lead_tells_a_desktop_member_through_its_broker() {
@@ -433,17 +457,7 @@ fn a_joined_laptops_sandboxed_lead_tells_a_desktop_member_through_its_broker() {
     let laptop = Machine::new();
     join_from(&laptop, &desktop, &url);
     status_once(&laptop, "working");
-    let lead = "lead-alpha-laptop";
-    let record = serde_json::json!({lead: {
-        "name": lead, "pane_id": "w1:p-lead", "session_id": null, "repo": "/",
-        "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
-        "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha", "host": "laptop",
-        "socket": laptop.0.path().join("no-herdr.sock"),
-    }});
-    std::fs::write(laptop.state().join("ledger.json"), record.to_string()).unwrap();
-    let requests = laptop.state().join("broker").join(lead).join("requests");
-    std::fs::create_dir_all(&requests).unwrap();
-    let _broker = brokers::Broker::start(laptop.loopherd(&[]), &laptop.config(), lead, "alpha");
+    let (_broker, requests) = with_lead_of_alpha(&laptop);
     let sandboxed = in_bwrap(&laptop, &[requests]);
     let plain: AsMember = Box::new(|args| laptop.loopherd(args));
 
@@ -455,6 +469,58 @@ fn a_joined_laptops_sandboxed_lead_tells_a_desktop_member_through_its_broker() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{err}");
         assert!(err.contains("read lh-1's pane w1:p1"), "{err}");
+    }
+}
+
+#[cfg(unix)] // no sandbox hides the token on Windows
+#[test]
+fn a_joined_laptops_sandboxed_lead_gets_its_own_herds_keys_through_its_broker() {
+    let desktop = desktop_with_a_herd();
+    std::fs::write(desktop.config().join("herds/beta.toml"), "repo = \"/b\"\n").unwrap();
+    let (served, url) = serve(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+    status_once(&laptop, "working");
+    once_published(&laptop, &["alpha", "beta"]);
+    let (_broker, requests) = with_lead_of_alpha(&laptop);
+    let sandboxed = in_bwrap(&laptop, &[requests]);
+    let hidden = sandboxed.is_some();
+    let plain: AsMember = Box::new(|args| laptop.loopherd(args));
+    let members: Vec<AsMember> = sandboxed.into_iter().chain([plain]).collect();
+    let get = |member: &AsMember, pane: &str, herd: &str, key: &str| {
+        let mut get = member(&["herd", "get", herd, key]);
+        let out = get.env("HERDR_PANE_ID", pane).output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+        (text(&out.stdout), text(&out.stderr), out.status.code())
+    };
+
+    for member in &members {
+        let set = get(member, "w1:p-lead", "alpha", "repo");
+        assert_eq!(set, ("\"/r\"\n".into(), String::new(), Some(0)));
+        let unset = get(member, "w1:p-lead", "alpha", "workspace");
+        let not_set = "workspace is not set in alpha\n";
+        assert_eq!(unset, (String::new(), not_set.into(), Some(1)));
+        let other = get(member, "w1:p-lead", "beta", "repo");
+        let refusal = "loopherd herd: lead-alpha-laptop's broker refused herd get: herd beta \
+                       isn't lead-alpha-laptop's; lead-alpha-laptop reaches only herd alpha\n";
+        assert_eq!(other, (String::new(), refusal.into(), Some(1)));
+    }
+    if hidden {
+        let (out, err, code) = get(&members[0], "w1:p-worker", "alpha", "repo");
+        assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+        let why = "a sandboxed member can't read this machine's token for it";
+        assert!(err.contains(why), "{err}");
+    }
+
+    drop(served);
+    let outside = laptop.run_loopherd(&["herd", "get", "alpha", "repo"], "");
+    assert_eq!(
+        (outside.0.as_str(), outside.2),
+        ("", Some(1)),
+        "{outside:?}"
+    );
+    for member in &members {
+        assert_eq!(get(member, "w1:p-lead", "alpha", "repo"), outside);
     }
 }
 
@@ -2384,6 +2450,7 @@ fn a_joined_herd_get_behind_a_long_feed_on_serve_gives_up_saying_the_host_may_be
     let (_served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
     once_published(&laptop, &["alpha"]);
+    let (_broker, _) = with_lead_of_alpha(&laptop);
     let feed = laptop
         .loopherd(&["feed", "alpha", "--dry-run"])
         .stdout(Stdio::null())
@@ -2397,7 +2464,16 @@ fn a_joined_herd_get_behind_a_long_feed_on_serve_gives_up_saying_the_host_may_be
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (out, err, code) = laptop.run_loopherd(&["herd", "get", "alpha", "repo"], "");
+    let get = ["herd", "get", "alpha", "repo"];
+    let mut in_lead = laptop.loopherd(&get);
+    in_lead.env("HERDR_PANE_ID", "w1:p-lead");
+    let in_lead = in_lead
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (out, err, code) = laptop.run_loopherd(&get, "");
+    let in_lead = in_lead.wait_with_output().unwrap();
 
     assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
     assert_eq!(
@@ -2407,6 +2483,8 @@ fn a_joined_herd_get_behind_a_long_feed_on_serve_gives_up_saying_the_host_may_be
              it may be busy with a long request, such as a feed, so try again later\n"
         )
     );
+    assert_eq!(String::from_utf8_lossy(&in_lead.stderr), err);
+    assert_eq!((in_lead.stdout.len(), in_lead.status.code()), (0, Some(1)));
 }
 
 /// A certificate authority that a test's machines can trust, standing in for the public roots.

@@ -127,6 +127,11 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
     },
+    /// A joined machine's `loopherd herd get`, answered by the herd's host.
+    HerdGet {
+        herd: String,
+        key: String,
+    },
     /// Starts a land waiter for PR `pr` at head `sha` and answers at once (D270).
     Land {
         pr: u64,
@@ -269,6 +274,11 @@ pub trait Elsewhere {
         request: &requests::Request,
         wait: Duration,
     ) -> Result<Done>;
+    /// What `herd`'s host answers for `key` of its herd file, on a machine
+    /// joined to its authority; `warn` takes lines for the lead (D482).
+    fn herd_get(&self, herd: &str, _key: &str, _warn: &mut dyn FnMut(&str)) -> Result<Done> {
+        bail!("refused: this machine holds herd {herd}'s file itself")
+    }
     /// What `herd`'s log holds of its members' hosts and the steps waiting for them.
     fn away(&self, _herd: &str) -> Result<Away> {
         Ok(Away::default())
@@ -349,6 +359,7 @@ impl Op {
             Op::Status { .. } => "status",
             Op::Read { .. } => "read",
             Op::Gate { .. } => "gate",
+            Op::HerdGet { .. } => "herd get",
             Op::Land { .. } => "land",
         }
     }
@@ -359,7 +370,9 @@ impl Op {
             | Op::Prompt { name, .. }
             | Op::Restart { name, .. }
             | Op::Read { name, .. } => Reach::Member(name),
-            Op::Feed { herd, .. } | Op::Add { herd, .. } => Reach::Herd(herd),
+            Op::Feed { herd, .. } | Op::Add { herd, .. } | Op::HerdGet { herd, .. } => {
+                Reach::Herd(herd)
+            }
             // Status reads the herd the launch record names, never one a request does.
             Op::RestartSelf
             | Op::Report { .. }
@@ -371,7 +384,8 @@ impl Op {
     }
 
     /// Herd changes run one at a time, apart from the quick requests and
-    /// from status, whose queue source and backlog may each take a git timeout.
+    /// from status, whose queue source and backlog may each take a git timeout,
+    /// and `herd get`, which may wait 15 seconds on the herd's host.
     fn lane(&self) -> Lane {
         match self {
             Op::Feed { .. }
@@ -385,7 +399,7 @@ impl Op {
             | Op::RestartSelf
             | Op::Report { .. }
             | Op::Land { .. } => Lane::Quick,
-            Op::Status { .. } => Lane::Status,
+            Op::Status { .. } | Op::HerdGet { .. } => Lane::Status,
             Op::Gate { .. } => Lane::Gate,
         }
     }
@@ -549,6 +563,7 @@ impl Op {
             | Op::RestartSelf
             | Op::Read { .. }
             | Op::Report { .. }
+            | Op::HerdGet { .. }
             | Op::Land { .. } => Duration::from_secs(120),
             // Its queue's source and backlog may each take the git timeout.
             Op::Status { .. } => remote * 2 + Duration::from_secs(120),
@@ -711,6 +726,7 @@ impl Op {
             } => status(ctx, *all, *json, *color, sink),
             Op::Gate { rev, base } => gate(ctx, rev, base.as_deref(), sink),
             Op::Land { pr, sha } => land(ctx, *pr, sha, sink),
+            Op::HerdGet { herd, key } => herd_get(ctx, herd, key, sink),
             Op::Read { name, lines } => {
                 let read = crate::read::read(ctx.herdr, &*ctx.ledger, name, *lines)?;
                 // A reply drops empty output, so an empty screen prints nothing either way.
@@ -780,6 +796,26 @@ fn status(ctx: &mut Ctx, all: bool, json: bool, color: bool, sink: &mut dyn Sink
 /// What a report whose awaiting mark failed is warned of.
 pub const UNMARKED: &str =
     "the report went out, but it won't show as waiting and no prompt will answer it";
+
+/// A joined machine's `herd get`, which prints and exits as it does outside a lead.
+fn herd_get(ctx: &Ctx, herd: &str, key: &str, sink: &mut dyn Sink) -> Result<i32> {
+    let elsewhere = ctx
+        .elsewhere
+        .context("this machine has no host label to reach the herd's host from")?;
+    match elsewhere.herd_get(herd, key, &mut |warning| sink.err(warning)) {
+        Ok(done) => {
+            match done.code {
+                0 => sink.out(&done.message),
+                _ => sink.err(&done.message),
+            }
+            Ok(done.code)
+        }
+        Err(e) => {
+            sink.err(&format!("loopherd herd: {e:#}"));
+            Ok(1)
+        }
+    }
+}
 
 /// Writes the lead's report to its own mailbox, marks its pane awaiting an
 /// answer for a question or gate request, then labels its pane for a
@@ -1719,7 +1755,7 @@ pub struct Follow<'a> {
 /// never from a request or the ledger.
 ///
 /// Requests run in four lanes, each one at a time: herd changes (feed,
-/// add, restart, retire, release), status, gates, and everything else, so a long
+/// add, restart, retire, release), status and `herd get`, gates, and everything else, so a long
 /// feed holds up no tell, except while a restart drains the broker. A lane
 /// holds at most [`LANE_WAITING`] requests waiting and refuses more as busy.
 /// While its lead reads retired it refuses every request it hasn't started,
@@ -2093,7 +2129,7 @@ impl Lane {
         let queue = match self {
             Lane::Quick => "quick requests",
             Lane::Herd => "herd changes",
-            Lane::Status => "status",
+            Lane::Status => "status and herd get",
             Lane::Gate => "gates",
         };
         format!(

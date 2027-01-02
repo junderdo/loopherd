@@ -2182,7 +2182,7 @@ fn run_joined(command: &Command, url: &str) -> Option<(&'static str, Result<i32>
         ),
         Command::Herd {
             action: HerdAction::Get { herd, key },
-        } => ("herd", run_joined_herd_get(herd, key)),
+        } => ("herd", run_joined_herd_get(url, herd, key)),
         Command::Resume { herds } => (
             "resume",
             run_joined_request(herds.herd.as_ref(), &Request::Resume),
@@ -2358,8 +2358,6 @@ fn joined_read_unsynced() -> Result<joined::JoinedAuthority> {
 
 /// How long a joined machine waits for the host to answer a request.
 const REQUEST_WAIT: Duration = Duration::from_secs(600);
-/// How long a joined `herd get` waits: it changes nothing, and leads run it routinely (D482).
-const HERD_GET_WAIT: Duration = Duration::from_secs(15);
 /// How long a shepherd's reply waits: Claude Code's Bash tool kills a command after 2 minutes.
 const REPLY_WAIT: Duration = Duration::from_secs(60);
 
@@ -2381,7 +2379,7 @@ fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
     let (authority, pairing) = joined_authority()?;
     let herds = match herd {
         Some(herd) if !authority.states().contains_key(herd) => {
-            return Err(no_herd(&pairing, herd));
+            return Err(joined::no_herd(&pairing, herd));
         }
         Some(herd)
             if matches!(request, Request::Feed { .. })
@@ -2396,56 +2394,22 @@ fn run_joined_request(herd: Option<&String>, request: &Request) -> Result<i32> {
     send_requests(&authority, &pairing, &herds, request, None)
 }
 
-fn no_herd(pairing: &serve::Joined, herd: &str) -> anyhow::Error {
-    anyhow!("{} has no herd {herd}", pairing.url)
-}
-
-/// Prints `key` of `herd`'s file as the herd's host answers it, or says which
-/// host isn't answering; never this machine's synced copy (D482).
-fn run_joined_herd_get(herd: &str, key: &str) -> Result<i32> {
-    use host_loop::requests::{Done, Unanswered};
-    let (authority, pairing) = joined_authority()?;
-    if !authority.states().contains_key(herd) {
-        return Err(no_herd(&pairing, herd));
+/// Prints `key` of `herd`'s file as the herd's host answers it, asked through
+/// its broker in this machine's own lead, whose sandbox hides the token (D452).
+fn run_joined_herd_get(url: &str, herd: &str, key: &str) -> Result<i32> {
+    if let Ok(mut authority) = joined::hosting_from_env(url, joined::Members::Own)
+        && let Some(client) = own_broker(&authority)
+    {
+        let get = broker::Op::HerdGet {
+            herd: herd.into(),
+            key: key.into(),
+        };
+        return run_op(&mut authority, Some(&client), &get);
     }
-    let host = authority.herds().hosted_on(herd).map(str::to_string);
-    let id = host_loop::requests::WriteIds::new(&pairing.device).next_id();
-    let get = Request::HerdGet { key: key.into() };
-    let follow = follows(&pairing);
-    match authority.send(&follow, herd, &id, &get, None, HERD_GET_WAIT) {
-        Err(e) if e.is::<Unanswered>() => {
-            let waited = HERD_GET_WAIT.as_secs();
-            let busy = "busy with a long request, such as a feed";
-            match host {
-                Some(device) => bail!(
-                    "herd {herd}'s host isn't answering: nothing from {device} in {waited}s; \
-                     start `loopherd host` there if it has stopped, or try again later if it is {busy}"
-                ),
-                // `serve` runs this herd's requests itself, and it took this one.
-                None => bail!(
-                    "herd {herd}'s host isn't answering: nothing from {} in {waited}s; \
-                     it may be {busy}, so try again later",
-                    pairing.url
-                ),
-            }
-        }
-        Err(e) => Err(e),
-        Ok(done) => {
-            let code = print_answer(&done);
-            if let Some(device) = host
-                && done == Done::not_connected(&device)
-            {
-                eprintln!("herd {herd}'s host isn't answering; start `loopherd host` on {device}");
-            }
-            Ok(code)
-        }
-    }
-}
-
-/// Follows a herd's log on the authority `pairing` reaches.
-fn follows(pairing: &serve::Joined) -> impl Fn(&str, u64) -> Box<dyn herd_log::Follow> + use<> {
-    let remote = pairing.log.clone();
-    move |herd, cursor| Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
+    let config = herd::config_dir_from_env().context(dirs::Unset::Config)?;
+    let pairing = serve::joined(&config)?;
+    let done = joined::herd_get(&pairing, herd, key, &mut |warning| eprintln!("{warning}"))?;
+    Ok(print_answer(&done))
 }
 
 /// Has the host run `request` once in each of `herds`, printing each answer; exits with the worst code.
@@ -2457,7 +2421,7 @@ fn send_requests(
     to: Option<&str>,
 ) -> Result<i32> {
     let mut ids = host_loop::requests::WriteIds::new(&pairing.device);
-    let follow = follows(pairing);
+    let follow = joined::follows_on(pairing);
     let mut worst = 0;
     for herd in herds {
         let id = ids.next_id();
@@ -2523,7 +2487,7 @@ fn run_shepherd_reply(
         shepherd,
         text,
     };
-    let follow = follows(pairing);
+    let follow = joined::follows_on(pairing);
     let id = host_loop::requests::WriteIds::new(&pairing.device).next_id();
     let log = std::sync::Arc::new(pairing.log.clone());
     let done = host_loop::requests::send_reply(log, follow, herd, &id, request, REPLY_WAIT)?;
