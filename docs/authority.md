@@ -245,7 +245,7 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
     with [`--follow`](#follow-only-the-herds-you-keep). The code is spent by then, so
     `revoke` the device on the host and `pair` again;
   - when `--follow` names a herd with a herd file here, or leaves out one this
-    machine still runs members of;
+    machine still runs members of, or is starting one of;
   - on a machine that serves an authority, whose `config.toml` has
     `[authority] listen`. A host started with only `serve --listen` and no
     such setting isn't caught, so don't run `join` there.
@@ -332,8 +332,12 @@ follow = ["alpha"]
 - **`follow` refuses** a name a herd file here has: this machine's own herds
   are never followed.
 - **`unfollow` refuses** while this machine has unretired members of the herd,
-  naming them, and until `loopherd host` has sent the authority all they did.
-  Nothing would send it afterwards.
+  naming them, while one is starting, and until `loopherd host` has sent the
+  authority all they did. Nothing would send it afterwards. It doesn't wait
+  for the machine that publishes the herd to answer what was sent: it says how
+  many writes are unanswered, and you won't hear here if one is refused.
+- **Offline**, the first `unfollow` lists the herds as last synced, says so,
+  and refuses when its copy of one can't be read.
 - Neither runs in a lead's pane: `config.toml` is the human's to change.
 
 #### Which shepherd watches a herd

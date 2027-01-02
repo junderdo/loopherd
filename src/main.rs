@@ -1773,7 +1773,7 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
         if unfinished || is_own(herd) {
             return whole(own);
         }
-        refuse_unfollowed(&place, herd)?;
+        place.refuse_unfollowed(herd)?;
         return Ok(Route::Joined);
     }
     match command {
@@ -1800,7 +1800,7 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
             let (mine, theirs): (Vec<&String>, Vec<&String>) =
                 herds.iter().partition(|herd| is_own(herd));
             for herd in &theirs {
-                refuse_unfollowed(&place, herd)?;
+                place.refuse_unfollowed(herd)?;
             }
             return match (mine.is_empty(), theirs.is_empty()) {
                 (false, true) => whole(own),
@@ -1840,17 +1840,6 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
         Command::Revive { .. } => Ok(Route::Both(Box::new(own), vec![])),
         _ => Ok(Route::Joined),
     }
-}
-
-/// Fails for a herd of another machine's that `follow` leaves out.
-fn refuse_unfollowed(place: &joined::Place, herd: &str) -> Result<()> {
-    if !place.may_follow(herd) {
-        bail!(
-            "refused: this machine doesn't follow a herd {herd}; if the authority has one, \
-             `loopherd authority follow {herd}` follows it"
-        );
-    }
-    Ok(())
 }
 
 /// Whether `herd` is this machine's own: defined here, or with a member in `entries`.
@@ -6500,7 +6489,7 @@ fn install_or_remove_skill(
 
 fn run_authority(
     action: AuthorityAction,
-    members: impl FnOnce() -> Result<std::collections::BTreeMap<String, ledger::AgentRecord>>,
+    members: impl Fn() -> Result<std::collections::BTreeMap<String, ledger::AgentRecord>>,
 ) -> Result<i32> {
     let dir = || -> Result<PathBuf> { Ok(Paths::from_env()?.config_dir().join("authority")) };
     let trust = || -> Result<serve::Trust> {
@@ -6553,13 +6542,15 @@ fn run_authority(
         } => {
             let paths = Paths::from_env()?;
             let config_dir = paths.config_dir().to_path_buf();
-            let members = members().context("read this machine's members")?;
+            let members_now = || members().context("read this machine's members");
+            let members = members_now()?;
             let join = serve::Join {
                 url: &url,
                 device: device.as_deref(),
                 config_dir: &config_dir,
                 state: &paths.state,
                 members: &members,
+                members_now: &members_now,
                 follow: &follow,
                 host,
                 pin: pin.as_deref(),
@@ -6678,9 +6669,9 @@ fn change_followed(
         ),
     };
     let own = EmbeddedAuthority::from_env()?;
-    // No feed starts a member of the herd meanwhile.
+    // One change at a time, and no feed meanwhile.
     let _feed = own.locks().feed()?;
-    let members = own.ledger().entries()?;
+    let members = || own.ledger().entries();
     let sync = || -> Result<follow::Synced> {
         let mut authority = joined_read_unsynced()?;
         let freshness = authority.sync_or_saved()?;

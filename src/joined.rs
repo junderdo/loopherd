@@ -129,6 +129,10 @@ pub struct Place {
     refused: PathBuf,
     /// When every herd was last synced.
     synced: PathBuf,
+    /// Each followed herd's start lock, `<herd>.lock`.
+    starts: PathBuf,
+    /// The config dir that `follow` and the herd files here were read from.
+    config: Option<PathBuf>,
     /// The claims of phone messages this machine's watches haven't printed yet.
     pub message_claims: PathBuf,
     /// The herds defined on this machine, `None` where none can be.
@@ -146,6 +150,14 @@ pub struct Place {
     /// Whether this process could tell which authority this is, and so which herds it follows.
     known: bool,
 }
+
+/// How long a start waits for an unfollow, which holds the start lock for a
+/// moment, or a `join --follow`, which holds it while it pairs.
+const UNFOLLOW_WAIT: Duration = Duration::from_secs(10);
+
+/// How long an unfollow waits for a start: one fails at once where the herd
+/// can't start, and takes longer than this where it can.
+const START_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(PartialEq, Serialize, Deserialize)]
 struct Refused {
@@ -198,6 +210,8 @@ impl Place {
             loop_said: authority.join("loop-said").join(prefix),
             refused: authority.join("refused").join(prefix),
             synced: authority.join("synced").join(prefix),
+            starts: authority.join("starts"),
+            config: None,
             message_claims: authority.join("message-claims").join(prefix),
             last_shepherds: authority.join("shepherds").join(prefix),
             definitions: None,
@@ -232,6 +246,7 @@ impl Place {
         let file = crate::config::read(&config.join("config.toml"));
         Place {
             definitions: Some(Arc::new(FileHerds::new(config))),
+            config: Some(config.to_path_buf()),
             follow_known: file.is_ok(),
             shepherds: match &file {
                 Ok(file) => Arc::new(file.shepherds.clone()),
@@ -297,6 +312,57 @@ impl Place {
     /// it, or is unset, and it isn't one this machine shares.
     pub fn may_follow(&self, herd: &str) -> bool {
         self.follow.as_ref().is_none_or(|only| only.contains(herd)) && !self.shares(herd)
+    }
+
+    /// Fails for a herd of another machine's that `follow` leaves out.
+    pub fn refuse_unfollowed(&self, herd: &str) -> Result<()> {
+        if !self.may_follow(herd) {
+            bail!(
+                "refused: this machine doesn't follow a herd {herd}; if the authority has one, \
+                 `loopherd authority follow {herd}` follows it"
+            );
+        }
+        Ok(())
+    }
+
+    /// [`crate::authority::Herds::hold_start`] of followed `herd`, going by
+    /// what `config.toml` says once held.
+    pub fn hold_start(&self, herd: &str) -> Result<Held> {
+        let (path, file) = self.start_lock(herd)?;
+        let held = Lock::wait_shared(file, UNFOLLOW_WAIT)
+            .with_context(|| format!("lock {}", path.display()))?;
+        let now = match &self.config {
+            Some(config) => self.clone().configured(config),
+            None => self.clone(),
+        };
+        now.refuse_unfollowed(herd)?;
+        Ok(Held::new(held))
+    }
+
+    /// Keeps every member and lead of `herd` from starting here until
+    /// dropped; fails while one is.
+    pub fn hold_off_starts(&self, herd: &str) -> Result<Held> {
+        let (path, file) = self.start_lock(herd)?;
+        match Lock::wait(file, START_WAIT) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => bail!(
+                "refused: a member or lead of {herd} is starting here; once it has started, \
+                 retire it before this machine stops following the herd"
+            ),
+            held => held
+                .map(Held::new)
+                .with_context(|| format!("lock {}", path.display())),
+        }
+    }
+
+    fn start_lock(&self, herd: &str) -> Result<(PathBuf, fs::File)> {
+        if !crate::herd::is_name(herd) {
+            bail!("{herd:?} is not a herd name");
+        }
+        let path = self.starts.join(format!("{herd}.lock"));
+        fs::create_dir_all(&self.starts)
+            .with_context(|| format!("create {}", self.starts.display()))?;
+        let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
+        Ok((path, file))
     }
 
     /// Whether this machine publishes `herd` to the authority it joined (D508).
@@ -392,7 +458,10 @@ impl Place {
         let mut names = FileMailboxes::in_state(&state).names()?;
         names.retain(|name| match crate::lfs_lock::herd_of_mailbox(name) {
             Some(herd) => self.is_own(herd),
-            None => entries.get(name).is_none_or(|r| self.is_own_member(r)),
+            None => {
+                let member = crate::land::lead_of_mailbox(name).unwrap_or(name);
+                (entries.get(member)).is_none_or(|r| self.is_own_member(r))
+            }
         });
         Ok(names)
     }
@@ -470,6 +539,32 @@ impl Place {
     /// The herds followed that their publishers haven't removed, as last synced.
     pub fn live_herds(&self) -> BTreeSet<String> {
         self.shepherds().into_keys().collect()
+    }
+
+    /// The herds followed, those whose saved copies can't be read included.
+    pub fn herds_followed(&self) -> Result<Vec<String>> {
+        let mut herds = self.synced_herds()?;
+        herds.retain(|herd| self.follows(herd));
+        Ok(herds)
+    }
+
+    /// [`Place::live_herds`] but for `left_out`; fails for a herd whose saved
+    /// copy can't be read, which that leaves out unsaid.
+    pub fn live_herds_but(&self, left_out: &str) -> Result<BTreeSet<String>> {
+        let mut live = BTreeSet::new();
+        for herd in self.herds_followed()?.into_iter().filter(|h| h != left_out) {
+            let Some(synced) = self.load(&herd) else {
+                bail!(
+                    "refused: this machine's saved copy of {herd}, {}, can't be read, so whether \
+                     to go on following it can't be told; try again once the authority answers",
+                    self.cursor(&herd).display()
+                );
+            };
+            if !synced.removed() {
+                live.insert(herd);
+            }
+        }
+        Ok(live)
     }
 
     /// The shepherd over each followed herd, as last synced.
@@ -1311,6 +1406,7 @@ impl Folded {
                 definitions,
                 prompts,
                 only_hosts,
+                place: None,
             },
             gates: FoldGates(gates),
         })
@@ -1448,13 +1544,14 @@ impl Place {
     /// or on `authority_host` in a herd `serve` publishes.
     pub fn fold(&self, authority_host: &str, home: &Path) -> Result<Fold> {
         let herds = self.saved()?;
-        let folded = Folded::of(&herds, Some(home))?;
+        let mut folded = Folded::of(&herds, Some(home))?;
         let mut members = folded.ledger;
         for record in members.values_mut() {
             record
                 .host
                 .get_or_insert_with(|| authority_host.to_string());
         }
+        folded.definitions.place = Some(self.clone());
         Ok(Fold {
             herds: Arc::new(folded.definitions),
             paused: Arc::new(SyncedPaused(self.clone())),
@@ -1813,9 +1910,18 @@ struct FoldHerds {
     prompts: BTreeMap<PathBuf, String>,
     /// The device that runs all of a herd's members, for each herd that has one.
     only_hosts: BTreeMap<String, String>,
+    /// Where members of the herds start, `None` where none do.
+    place: Option<Place>,
 }
 
 impl Herds for FoldHerds {
+    fn hold_start(&self, herd: &str) -> Result<Held> {
+        match &self.place {
+            Some(place) => place.hold_start(herd),
+            None => Ok(Held::new(())),
+        }
+    }
+
     fn hosted_on(&self, herd: &str) -> Option<&str> {
         self.only_hosts.get(herd).map(String::as_str)
     }

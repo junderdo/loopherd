@@ -26,6 +26,8 @@ pub struct Join<'a> {
     pub state: &'a Path,
     /// This machine's ledger.
     pub members: &'a BTreeMap<String, AgentRecord>,
+    /// Reads it again, for what changed while the code was typed.
+    pub members_now: &'a dyn Fn() -> Result<BTreeMap<String, AgentRecord>>,
     /// `--follow`: the only herds to follow there; none leaves `follow` as it is.
     pub follow: &'a [String],
     /// Print how to share this machine's herds too.
@@ -92,6 +94,8 @@ pub(super) fn join_reaching(
         refuse_left_members(join, &place, &url)?;
     }
     let follow: BTreeSet<String> = join.follow.iter().cloned().collect();
+    let outbox = Outbox::following(place.clone(), join.state);
+    let mut left_out = vec![];
     if !follow.is_empty() {
         for herd in &follow {
             crate::follow::refuse_own(&place, herd)?;
@@ -103,10 +107,10 @@ pub(super) fn join_reaching(
                 config.display()
             );
         }
-        let outbox = Outbox::following(place.clone(), join.state);
-        let followed = place.followed_herds().into_iter();
-        for herd in followed.filter(|herd| !follow.contains(herd)) {
-            crate::follow::refuse_in_use(&outbox, join.members, &herd)?;
+        left_out = place.herds_followed()?;
+        left_out.retain(|herd| !follow.contains(herd));
+        for herd in &left_out {
+            crate::follow::refuse_in_use(&outbox, join.members, herd)?;
         }
     }
     if let Some(crate::config::AuthoritySetting::Serves(_)) = file.authority {
@@ -155,6 +159,18 @@ pub(super) fn join_reaching(
     input
         .read_line(&mut code)
         .context("read the pairing code")?;
+    // Held until `follow` is written, and checked before the code is spent.
+    let mut held = vec![];
+    for herd in &left_out {
+        held.push(place.hold_off_starts(herd)?);
+    }
+    let mut unanswered = vec![];
+    if !left_out.is_empty() {
+        let members = (join.members_now)()?;
+        for herd in &left_out {
+            unanswered.push(crate::follow::refuse_in_use(&outbox, &members, herd)?);
+        }
+    }
     let token = pairing
         .pair(code.trim(), device)
         .context("pair with the authority")?;
@@ -197,6 +213,10 @@ pub(super) fn join_reaching(
     if !follow.is_empty() {
         // First, so that it never follows the rest meanwhile.
         crate::config::set_follow(&config, &follow)?;
+    }
+    drop(held);
+    for (herd, unanswered) in left_out.iter().zip(unanswered) {
+        crate::follow::say_unanswered(herd, unanswered, out)?;
     }
     let unshared = crate::config::set_joined_authority(&config, &url)?;
     crate::config::set_host(&config, device)?;

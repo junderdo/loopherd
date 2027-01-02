@@ -1738,6 +1738,7 @@ fn joining_named(
             config_dir,
             state: config_dir,
             members,
+            members_now: &|| Ok(members.clone()),
             follow: &[],
             host,
             pin,
@@ -2041,6 +2042,7 @@ fn a_join_with_follow_refuses_to_leave_out_a_herd_whose_members_run_here() {
             config_dir: laptop.path(),
             state: laptop.path(),
             members,
+            members_now: &|| Ok(members.clone()),
             follow: &[follow.to_string()],
             host: false,
             pin: Some(&pin),
@@ -2056,7 +2058,17 @@ fn a_join_with_follow_refuses_to_leave_out_a_herd_whose_members_run_here() {
     assert!(!laptop.path().join("authority/client.json").exists());
 
     members.get_mut("beta-1").unwrap().retired = true;
-    joining(&members, "alpha", &typed_code(&dir)).unwrap();
+    let code = typed_code(&dir);
+    let place =
+        crate::joined::Place::of(laptop.path(), laptop.path(), Some(&running.fingerprint()));
+    let starting = place.hold_start("beta").unwrap();
+    let refusal = format!("{:#}", joining(&members, "alpha", &code).unwrap_err());
+    assert!(refusal.contains("of beta is starting here"), "{refusal}");
+    drop(starting);
+    // Refused before the code was sent, so it isn't spent.
+    joining(&members, "alpha", &code).unwrap();
+    let refused = format!("{:#}", place.hold_start("beta").unwrap_err());
+    assert!(refused.contains("doesn't follow a herd beta"), "{refused}");
     let config = crate::config::read(&laptop.path().join("config.toml")).unwrap();
     assert_eq!(config.follow, Some(["alpha".to_string()].into()));
 }
@@ -2279,6 +2291,7 @@ fn joining_on_443(
             config_dir,
             state: config_dir,
             members: &live_in(live, Some("laptop-2")),
+            members_now: &|| Ok(live_in(live, Some("laptop-2"))),
             follow: &[],
             host: false,
             pin: Some(&pin),

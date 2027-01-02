@@ -16,8 +16,8 @@ pub struct Ground<'a> {
     pub config_dir: &'a Path,
     /// What its members did that the authority may lack.
     pub outbox: &'a Outbox,
-    /// This machine's ledger.
-    pub members: &'a BTreeMap<String, AgentRecord>,
+    /// Reads this machine's ledger as it is now.
+    pub members: &'a dyn Fn() -> Result<BTreeMap<String, AgentRecord>>,
     /// The authority it joined.
     pub url: &'a str,
     /// Its place on that authority, as last synced.
@@ -50,11 +50,13 @@ pub fn refuse_own(place: &Place, herd: &str) -> Result<()> {
 
 /// Fails while this machine has unretired members of `herd`, or writes of
 /// its members' that the authority lacks: unfollowed, nothing would send them.
+/// Returns how many it has that the herd's publisher, perhaps gone for good,
+/// hasn't answered.
 pub fn refuse_in_use(
     outbox: &Outbox,
     members: &BTreeMap<String, AgentRecord>,
     herd: &str,
-) -> Result<()> {
+) -> Result<usize> {
     let running = |r: &&AgentRecord| !r.retired && r.herd.as_deref() == Some(herd);
     let names: Vec<&str> = (members.values().filter(running))
         .map(|record| record.name.as_str())
@@ -66,11 +68,30 @@ pub fn refuse_in_use(
             names.join(", ")
         );
     }
-    if outbox.holds_writes(herd)? {
+    let unsettled = outbox.unsettled(herd)?;
+    if unsettled.unsent > 0 {
+        let why = unsettled.held.map(|why| format!(" ({why})"));
         bail!(
             "refused: the authority doesn't have all that {herd}'s members here did yet; try \
-             again once `loopherd host` has sent it"
+             again once `loopherd host` has sent it{}",
+            why.unwrap_or_default()
         );
+    }
+    Ok(unsettled.unanswered)
+}
+
+/// Says what this machine won't hear of `unanswered` writes of `herd`'s members here.
+pub fn say_unanswered(herd: &str, unanswered: usize, out: &mut dyn Write) -> Result<()> {
+    if unanswered > 0 {
+        let writes = match unanswered {
+            1 => "1 write".to_string(),
+            many => format!("{many} writes"),
+        };
+        writeln!(
+            out,
+            "the machine that publishes {herd} hasn't answered {writes} of its members here; it \
+             can still take them, but this machine won't say so if it refuses one"
+        )?;
     }
     Ok(())
 }
@@ -105,8 +126,15 @@ pub fn follow(ground: &Ground, herd: &str, out: &mut dyn Write) -> Result<()> {
 pub fn unfollow(ground: &Ground, herd: &str, out: &mut dyn Write) -> Result<()> {
     let url = ground.url;
     let (herds, first) = match ground.place.follow_list() {
-        Some(listed) => (listed.clone(), false),
-        None => ((ground.sync)()?.place.live_herds(), true),
+        Some(listed) => (listed.clone(), None),
+        None => {
+            let synced = (ground.sync)()?;
+            let mut herds = synced.place.live_herds_but(herd)?;
+            if synced.place.follows(herd) {
+                herds.insert(herd.to_string());
+            }
+            (herds, Some(synced.fresh))
+        }
     };
     if !herds.contains(herd) && !ground.place.follows(herd) {
         bail!(
@@ -114,7 +142,9 @@ pub fn unfollow(ground: &Ground, herd: &str, out: &mut dyn Write) -> Result<()> 
             named(&herds)
         );
     }
-    refuse_in_use(ground.outbox, ground.members, herd)?;
+    // Held until `follow` leaves it out, which every start reads once it may go on.
+    let _held = ground.place.hold_off_starts(herd)?;
+    let unanswered = refuse_in_use(ground.outbox, &(ground.members)()?, herd)?;
     let left: BTreeSet<String> = herds.into_iter().filter(|other| other != herd).collect();
     let config = ground.config_dir.join("config.toml");
     crate::config::set_follow(&config, &left)?;
@@ -123,15 +153,22 @@ pub fn unfollow(ground: &Ground, herd: &str, out: &mut dyn Write) -> Result<()> 
         "unfollowed {herd}; this machine follows {} on {url}",
         named(&left)
     )?;
-    if first {
+    if let Some(fresh) = first {
         writeln!(
             out,
             "`follow` in {} lists them now, so a herd published later isn't followed until \
              `loopherd authority follow <herd>`",
             config.display()
         )?;
+        if !fresh {
+            writeln!(
+                out,
+                "the herds weren't read from {url} just now, so the list lacks any published \
+                 since they last were; add each with `loopherd authority follow <herd>`"
+            )?;
+        }
     }
-    Ok(())
+    say_unanswered(herd, unanswered, out)
 }
 
 /// Says which herds a machine that joined `url` follows, by its `place` once

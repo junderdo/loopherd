@@ -83,11 +83,17 @@ impl Lock {
     /// the holder the file records, while that process still runs. A file
     /// opened read-only is locked but not written, so it names no new holder.
     pub fn wait(file: File, bound: Duration) -> io::Result<Lock> {
-        let mut lock = poll(file, bound, held_by)?;
+        let mut lock = poll(file, bound, os::try_lock, held_by)?;
         if write_record(&lock.file) {
             lock.record = Record::InLock;
         }
         Ok(lock)
+    }
+
+    /// Waits up to `bound` for a lock on `file` that others may share, but
+    /// that no exclusive holder may hold meanwhile; it records no holder.
+    pub fn wait_shared(file: File, bound: Duration) -> io::Result<Lock> {
+        poll(file, bound, os::try_lock_shared, held_by)
     }
 
     /// Locks `file` and records this process in it, as [`Lock::wait`] does,
@@ -119,7 +125,7 @@ impl Lock {
     /// the holder records itself beside it in `<path>.holder.lock` instead.
     pub fn wait_keeping_contents(file: File, path: &Path, bound: Duration) -> io::Result<Lock> {
         let beside = holder_beside(path);
-        let mut lock = poll(file, bound, |_| named(live_holder(&beside)))?;
+        let mut lock = poll(file, bound, os::try_lock, |_| named(live_holder(&beside)))?;
         if let Ok(record) = open_beside(&beside, path)
             && write_record(&record)
         {
@@ -264,11 +270,16 @@ fn single_plain_file(file: &File) -> bool {
     meta.is_file() && links == 1
 }
 
-fn poll(file: File, bound: Duration, holder: impl Fn(&File) -> String) -> io::Result<Lock> {
+fn poll(
+    file: File,
+    bound: Duration,
+    try_lock: impl Fn(&File) -> io::Result<bool>,
+    holder: impl Fn(&File) -> String,
+) -> io::Result<Lock> {
     let given_up = Instant::now() + bound;
     let mut pause = Duration::from_millis(1);
     loop {
-        if os::try_lock(&file)? {
+        if try_lock(&file)? {
             return Ok(Lock {
                 file,
                 record: Record::None,
@@ -411,15 +422,20 @@ mod os {
         }
     }
 
-    pub fn probe_shared(file: &File) -> io::Result<bool> {
+    pub fn try_lock_shared(file: &File) -> io::Result<bool> {
         match file.try_lock_shared() {
-            Ok(()) => {
-                unlock(file);
-                Ok(false)
-            }
-            Err(TryLockError::WouldBlock) => Ok(true),
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
             Err(TryLockError::Error(e)) => Err(e),
         }
+    }
+
+    pub fn probe_shared(file: &File) -> io::Result<bool> {
+        let free = try_lock_shared(file)?;
+        if free {
+            unlock(file);
+        }
+        Ok(!free)
     }
 
     /// Locks again through a description another process locked and passed
@@ -464,8 +480,13 @@ mod os {
     }
 
     fn try_lock_byte(file: &File, byte: u64) -> io::Result<bool> {
+        try_lock_byte_as(file, byte, LOCKFILE_EXCLUSIVE_LOCK)
+    }
+
+    /// Locks `byte` exclusively, or shared when `kind` is 0.
+    fn try_lock_byte_as(file: &File, byte: u64, kind: u32) -> io::Result<bool> {
         let mut at = at(byte);
-        let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+        let flags = kind | LOCKFILE_FAIL_IMMEDIATELY;
         // SAFETY: `file` keeps its handle open for the call, and the handle is
         // synchronous, so `at` is done with when the call returns.
         if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) } != 0 {
@@ -484,20 +505,17 @@ mod os {
         unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut at) };
     }
 
+    /// Never handed over, so the handover byte isn't asked of.
+    pub fn try_lock_shared(file: &File) -> io::Result<bool> {
+        try_lock_byte_as(file, LOCKED_BYTE, 0)
+    }
+
     pub fn probe_shared(file: &File) -> io::Result<bool> {
         for byte in [LOCKED_BYTE, HANDOVER_BYTE] {
-            let mut at = at(byte);
-            let flags = LOCKFILE_FAIL_IMMEDIATELY;
-            // SAFETY: as in `try_lock_byte`.
-            if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) } != 0 {
-                unlock_byte(file, byte);
-                continue;
+            if !try_lock_byte_as(file, byte, 0)? {
+                return Ok(true);
             }
-            let e = io::Error::last_os_error();
-            return match e.raw_os_error() {
-                Some(code) if code == ERROR_LOCK_VIOLATION as i32 => Ok(true),
-                _ => Err(e),
-            };
+            unlock_byte(file, byte);
         }
         Ok(false)
     }
@@ -599,6 +617,21 @@ mod tests {
         });
 
         assert!(refused_at_once, "every refusal waited as if for a probe");
+    }
+
+    #[test]
+    fn shared_locks_are_held_at_once_and_keep_out_an_exclusive_one_until_all_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let first = Lock::wait_shared(open_at(&path), Duration::ZERO).unwrap();
+        let second = Lock::wait_shared(open_at(&path), Duration::ZERO).unwrap();
+        drop(first);
+        assert!(Lock::try_take(open_at(&path)).unwrap().is_none());
+        drop(second);
+        let _taken = Lock::try_take(open_at(&path)).unwrap().unwrap();
+
+        let refused = Lock::wait_shared(open_at(&path), Duration::ZERO).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

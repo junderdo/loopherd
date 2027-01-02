@@ -630,6 +630,10 @@ pub fn spawn(
         let entries = ledger.entries().context("ledger")?;
         Ok(entries.get(&req.name).is_some_and(|r| !r.retired))
     };
+    let herd = req.member_of.as_ref().map(|member| &member.herd);
+    let _starting = herd
+        .map(|herd| paths.definitions.hold_start(herd))
+        .transpose()?;
     if let Some(MemberOf {
         herd,
         template: Some(template),
