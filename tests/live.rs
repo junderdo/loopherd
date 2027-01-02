@@ -2032,20 +2032,22 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
     }
     let state = tempfile::tempdir().unwrap();
     let config = state.path().join("loopherd/config");
-    // Its own server, with the human's home so Claude is signed in: the lead's bare
-    // `loopherd watch` reads its pane's environment, which the dev server can't point here.
-    let server = IsolatedServer::start_with(&[
-        ("HOME", std::env::var_os("HOME").unwrap().as_os_str()),
-        ("XDG_STATE_HOME", state.path().as_os_str()),
-        ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
-    ]);
     // The lead works in its own trusted clone of this checkout's origin.
     let main = MainCheckout::new();
     let repo = main.repo.clone();
     let herd = format!("lh-live-gitcfg-{}", std::process::id());
     let name = format!("lead-{herd}");
     let worktree = main.worktrees().join(&name);
-    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    let retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    // Its own server, with the human's home so Claude is signed in: the lead's bare
+    // `loopherd watch` reads its pane's environment, which the dev server can't point here.
+    // Declared after the guard, so it drops first, a panic's unwinding included: the guard's
+    // retire goes to the dev server, and a Claude still running would save its trust back.
+    let server = IsolatedServer::start_with(&[
+        ("HOME", std::env::var_os("HOME").unwrap().as_os_str()),
+        ("XDG_STATE_HOME", state.path().as_os_str()),
+        ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
+    ]);
     server.ok(&[
         "workspace",
         "create",
@@ -2185,6 +2187,10 @@ fn a_leads_running_watch_leaves_git_config_writable_in_other_worktrees() {
         assert!(std::time::Instant::now() < given_up, "{shown}");
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
+
+    drop(server);
+    drop(retired);
+    assert_eq!(trust_entry(&worktree), Value::Null);
 }
 
 /// The pid `file` records as its holder while its lock is held; none when it
@@ -2205,20 +2211,22 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
     }
     let state = tempfile::tempdir().unwrap();
     let config = state.path().join("loopherd/config");
-    // Its own server, with the human's home so Claude is signed in: the lead's bare
-    // `loopherd watch` reads its pane's environment, which the dev server can't point here.
-    let server = IsolatedServer::start_with(&[
-        ("HOME", std::env::var_os("HOME").unwrap().as_os_str()),
-        ("XDG_STATE_HOME", state.path().as_os_str()),
-        ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
-    ]);
     // The lead works in its own trusted clone of this checkout's origin.
     let main = MainCheckout::new();
     let repo = main.repo.clone();
     let herd = format!("lh-live-killed-{}", std::process::id());
     let name = format!("lead-{herd}");
     let worktree = main.worktrees().join(&name);
-    let _retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    let retired = RetireMember::new(state.path(), &config, &name, &worktree);
+    // Its own server, with the human's home so Claude is signed in: the lead's bare
+    // `loopherd watch` reads its pane's environment, which the dev server can't point here.
+    // Declared after the guard, so it drops first, a panic's unwinding included: the guard's
+    // retire goes to the dev server, and a Claude still running would save its trust back.
+    let server = IsolatedServer::start_with(&[
+        ("HOME", std::env::var_os("HOME").unwrap().as_os_str()),
+        ("XDG_STATE_HOME", state.path().as_os_str()),
+        ("LOOPHERD_CONFIG_DIR", config.as_os_str()),
+    ]);
     server.ok(&[
         "workspace",
         "create",
@@ -2323,6 +2331,10 @@ fn a_leads_watch_ends_with_its_killed_claude_so_revive_prompts_the_re_arm() {
         "{stdout}{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    drop(server);
+    drop(retired);
+    assert_eq!(trust_entry(&worktree), Value::Null);
 }
 
 /// A file in the first drvfs mount listed in `/proc/mounts`, if this machine has one.
@@ -3396,7 +3408,8 @@ fn plugin_links_enabled_into_an_isolated_herdr_home() {
 /// A herdr server of its own, run with a throwaway home so a plugin linked
 /// through it registers there, unlike through the dev server, which runs as
 /// the human. Its panes run the built `loopherd`, first on `PATH` and, over a
-/// `.bashrc` that puts another ahead of it, as a bash function. Stopped on drop.
+/// `.bashrc` that puts another ahead of it, as a bash function. Stopped on drop,
+/// which returns once what its panes ran has exited too.
 struct IsolatedServer {
     home: tempfile::TempDir,
     socket: PathBuf,
@@ -3545,15 +3558,25 @@ impl IsolatedServer {
         let built = Path::new(env!("CARGO_BIN_EXE_loopherd"))
             .canonicalize()
             .unwrap();
+        let mut found = self.started();
+        found.retain(|(pid, _)| {
+            std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .as_deref()
+                == Some(&built)
+        });
+        found
+    }
+
+    /// The pids of the running processes whose environment names this server's
+    /// socket, such as its panes' shells and Claudes, and that environment.
+    fn started(&self) -> Vec<(u32, Vec<(String, String)>)> {
         let socket = self.socket.to_str().unwrap();
         let mut found = vec![];
         for entry in std::fs::read_dir("/proc").unwrap().flatten() {
             let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
             };
-            if std::fs::read_link(entry.path().join("exe")).ok().as_deref() != Some(&built) {
-                continue;
-            }
             let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
                 continue;
             };
@@ -3622,6 +3645,24 @@ impl Drop for IsolatedServer {
             self.send_server_stop(std::time::Instant::now() + std::time::Duration::from_secs(10));
         let _ = self.server.kill();
         let _ = self.server.wait();
+        // herdr ends its panes before it exits, unless it was killed. A Claude left running
+        // could still save the human's `.claude.json`.
+        for _ in 0..100 {
+            if self.started().is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for (pid, _) in self.started() {
+            // SAFETY: kill takes no pointers.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        for _ in 0..20 {
+            if self.started().is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
@@ -3716,6 +3757,40 @@ fn an_isolated_servers_drop_kills_it_even_when_server_stop_cannot_spawn() {
     drop(server);
 
     assert!(!proc_dir.exists(), "the server outlived its drop");
+}
+
+#[cfg(target_os = "linux")] // /proc
+#[test]
+fn an_isolated_servers_drop_waits_for_what_its_panes_ran_to_exit() {
+    let home = tempfile::tempdir().unwrap();
+    let child = Command::new("sleep").arg("60").spawn().unwrap();
+    // Exits a moment after its server is gone, as a Claude does.
+    let mut claude = Command::new("sh")
+        .args([
+            "-c",
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; sleep 0.5",
+            "sh",
+            &child.id().to_string(),
+        ])
+        .env("HERDR_SOCKET_PATH", home.path().join("herdr.sock"))
+        .spawn()
+        .unwrap();
+    let server = IsolatedServer {
+        socket: home.path().join("herdr.sock"),
+        home,
+        server: child,
+        env: vec![],
+    };
+
+    drop(server);
+
+    let exited = claude.try_wait().unwrap();
+    let _ = claude.kill();
+    let _ = claude.wait();
+    assert!(
+        exited.is_some(),
+        "the server's drop left its Claude running"
+    );
 }
 
 #[test]
