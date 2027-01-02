@@ -183,6 +183,64 @@ mod tests {
     }
 }
 
+/// An authority's log whose herds can be deleted, and that refuses a request
+/// to a herd with no log (D557), folding as an authority does.
+pub(crate) struct DeletingLog(std::sync::Mutex<std::sync::Arc<crate::herd_log::InProcessLog>>);
+
+impl DeletingLog {
+    pub fn new() -> Self {
+        DeletingLog(std::sync::Mutex::new(Self::empty()))
+    }
+
+    fn empty() -> std::sync::Arc<crate::herd_log::InProcessLog> {
+        std::sync::Arc::new(crate::herd_log::InProcessLog::new(crate::herd_state::fold))
+    }
+
+    pub fn log(&self) -> std::sync::Arc<crate::herd_log::InProcessLog> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Deletes every herd.
+    pub fn delete_all(&self) {
+        *self.0.lock().unwrap() = Self::empty();
+    }
+}
+
+impl crate::herd_log::HerdLog for DeletingLog {
+    fn append(
+        &self,
+        herd: &str,
+        write_id: &str,
+        body: serde_json::Value,
+    ) -> Result<crate::herd_log::Appended, crate::herd_log::LogError> {
+        let log = self.log();
+        if body["kind"] == "request" {
+            log.shared_snapshot(herd)?;
+        }
+        log.append(herd, write_id, body)
+    }
+
+    fn read_after(
+        &self,
+        herd: &str,
+        cursor: u64,
+    ) -> Result<Vec<crate::herd_log::Event>, crate::herd_log::LogError> {
+        self.log().read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, crate::herd_log::LogError> {
+        self.log().snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, crate::herd_log::LogError> {
+        self.log().herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), crate::herd_log::LogError> {
+        self.log().compact(herd, through)
+    }
+}
+
 /// A fake authority's log that refuses its next appends with `refusals`, in
 /// order, and appends normally after them. It records every write ID it was sent.
 pub(crate) struct RefusingLog {

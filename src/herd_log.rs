@@ -674,10 +674,12 @@ pub mod conformance {
         operator: &dyn HerdLog,
     ) {
         let herd = format!("alpha{}", fresh_suffix());
+        let note = json!({"kind": "note"});
+        assert_eq!(append(owner, &herd, &format!("{device}-1"), note), 1);
         let resume = json!({"kind": "request", "verb": "resume"});
-        assert_eq!(append(owner, &herd, &format!("{device}-1"), resume), 1);
+        assert_eq!(append(owner, &herd, &format!("{device}-2"), resume), 2);
         let mut done = json!({
-            "kind": "request.done", "request": 1, "verb": "resume", "code": 0, "message": "resumed",
+            "kind": "request.done", "request": 2, "verb": "resume", "code": 0, "message": "resumed",
             "actor": {"person": "p-forged", "device": "forged", "role": "operator"},
         });
 
@@ -688,12 +690,12 @@ pub mod conformance {
         );
 
         let id = format!("{device}-done-1");
-        assert_eq!(append(owner, &herd, &id, done.clone()), 2);
+        assert_eq!(append(owner, &herd, &id, done.clone()), 3);
         let again = owner.append(&herd, &id, done.clone());
-        assert_eq!(again, Ok(Appended::Duplicate(2)));
+        assert_eq!(again, Ok(Appended::Duplicate(3)));
 
-        let answers = owner.read_after(&herd, 1).unwrap();
-        assert_eq!(seqs(&answers), [2]);
+        let answers = owner.read_after(&herd, 2).unwrap();
+        assert_eq!(seqs(&answers), [3]);
         let person = &answers[0].body["actor"]["person"];
         assert!(
             person.as_str().is_some_and(|p| !p.is_empty()) && person != "p-forged",
@@ -875,9 +877,45 @@ pub mod conformance {
 
         let herd = format!("alpha{}", fresh_suffix());
         let resume = json!({"kind": "request", "verb": "resume"});
-        append(owner, &herd, &format!("{device}-1"), resume);
-        let sent = owner.read_after(&herd, 0).unwrap();
+        append(
+            owner,
+            &herd,
+            &format!("{device}-1"),
+            json!({"kind": "note"}),
+        );
+        append(owner, &herd, &format!("{device}-2"), resume);
+        let sent = owner.read_after(&herd, 1).unwrap();
         assert_eq!(sent[0].body["actor"]["person"], owners["you"]);
+    }
+
+    /// That one authority refuses a `request` to a herd with no log, from an
+    /// owner's device named `device`, and creates none, whether or not it names
+    /// a host; any other first write creates the log, and requests are taken
+    /// from then on. A request kept since before a herd was deleted would
+    /// otherwise make it again (D557).
+    pub fn a_request_to_a_herd_with_no_log_is_refused_and_creates_none(
+        owner: &dyn HerdLog,
+        device: &str,
+    ) {
+        let herd = format!("alpha{}", fresh_suffix());
+        let unknown = LogError::UnknownHerd(herd.clone());
+        let resume = json!({"kind": "request", "verb": "resume"});
+        let mut addressed = resume.clone();
+        addressed["host"] = json!("nowhere");
+        for (n, request) in [(1, &resume), (2, &addressed), (1, &resume)] {
+            let refused = owner.append(&herd, &format!("{device}-{n}"), request.clone());
+            assert_eq!(
+                refused,
+                Err(unknown.clone()),
+                "a request to a herd with no log: {request}"
+            );
+            assert_eq!(owner.read_after(&herd, 0), Err(unknown.clone()));
+        }
+        assert!(!owner.herds().unwrap().contains(&herd));
+
+        let note = json!({"kind": "note"});
+        assert_eq!(append(owner, &herd, &format!("{device}-3"), note), 1);
+        assert_eq!(append(owner, &herd, &format!("{device}-1"), resume), 2);
     }
 
     struct FreshHerds {
@@ -1304,9 +1342,16 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "an operator's answer: Ok(New(2))")]
+    #[should_panic(expected = "an operator's answer: Ok(New(3))")]
     fn an_authority_that_takes_an_operators_answer_fails_the_conformance_check() {
         check_answers_on(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "a request to a herd with no log")]
+    fn an_authority_that_makes_a_herd_for_a_request_fails_the_conformance_check() {
+        let log = InProcessLog::new(super::bodies);
+        conformance::a_request_to_a_herd_with_no_log_is_refused_and_creates_none(&log, "laptop");
     }
 
     #[test]

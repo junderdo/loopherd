@@ -96,9 +96,10 @@ impl Hosts {
                 .is_some_and(|(connected, _)| connected)
     }
 
-    /// Why `request`, written to `herd` as `write_id`, is refused: the host it
-    /// would wait for, the one it is addressed to, else the device that
-    /// publishes the herd, isn't connected. `None` when the write may land, or has.
+    /// Why `request`, written to `herd` as `write_id`, is refused: the herd
+    /// has no log, or the host it would wait for, the one it is addressed to,
+    /// else the device that publishes the herd, isn't connected. `None` when
+    /// the write may land, or has.
     pub(super) fn refusal(
         &self,
         log: &dyn HerdLog,
@@ -106,6 +107,11 @@ impl Hosts {
         write_id: &str,
         request: &Value,
     ) -> Result<Option<LogError>, LogError> {
+        // A request may have been queued before its herd was deleted, and
+        // would make it again (D557). Reading from the last cursor copies nothing.
+        if let Err(unknown @ LogError::UnknownHerd(_)) = log.read_after(herd, u64::MAX) {
+            return Ok(Some(unknown));
+        }
         let host = match request["host"].as_str() {
             Some(host) => Some(host.to_string()),
             None => self.publishers.device(log, herd)?,
@@ -553,7 +559,11 @@ impl Session<'_> {
         if !self.send(&frame) {
             return Some(None);
         }
-        close_code(error.code()).map(Some)
+        match (error, write_id) {
+            // Only what reads the herd ends with it.
+            (LogError::UnknownHerd(_), Some(_)) => None,
+            _ => close_code(error.code()).map(Some),
+        }
     }
 
     fn reply(&mut self, frame: &Value) -> Flow {

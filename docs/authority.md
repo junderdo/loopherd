@@ -762,6 +762,12 @@ time ([D363](decisions/D363.md)):
   `doctor` warns of each one. A restart doesn't send it again until the
   outbox's `<herd>.refused` file, which lists it, is removed
   ([D428](decisions/D428.md)).
+- **Herd deleted.** A write to a herd the authority no longer has is refused
+  for good with `unknown_herd`, so it can't make the herd again. Once the herd
+  is shared again, `loopherd host` takes those refusals off `<herd>.refused` by
+  itself and queues whatever the authority lacks of this machine's members as
+  they are then; the dropped writes are never sent again
+  ([D557](decisions/D557.md)).
 - **Refused for now.** `rate_limited` sends the write again after
   `retry_after_ms`; `quota_exceeded` keeps it, and the writes after it,
   until the host takes it. `status` shows the held write.

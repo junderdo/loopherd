@@ -4951,6 +4951,49 @@ fn serve_passes_the_conformance_check_on_whose_answers_it_stamps_and_refuses() {
 }
 
 #[test]
+fn serve_passes_the_conformance_check_on_a_request_to_a_herd_with_no_log() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    crate::herd_log::conformance::a_request_to_a_herd_with_no_log_is_refused_and_creates_none(
+        &client(&running, TOKEN),
+        "laptop",
+    );
+    assert_eq!(log.herds().unwrap().len(), 1);
+}
+
+#[test]
+fn a_request_to_a_herd_with_no_log_is_refused_by_its_write_id_on_a_socket_that_stays_open() {
+    let dir = TempDir::new().unwrap();
+    let (log, running) = served_log(dir.path());
+    let mut socket = client(&running, TOKEN).socket("alpha").unwrap();
+    let mut answer = |write_id: &str, body: Value| -> Value {
+        let write = json!({"type": "write", "write_id": write_id, "body": body});
+        socket
+            .send(tungstenite::Message::text(write.to_string()))
+            .unwrap();
+        loop {
+            match socket.read().unwrap() {
+                tungstenite::Message::Text(text) => break serde_json::from_str(&text).unwrap(),
+                tungstenite::Message::Close(frame) => panic!("closed: {frame:?}"),
+                _ => continue,
+            }
+        }
+    };
+
+    let refused = answer("w1", json!({"kind": "request", "verb": "resume"}));
+    let held = log.herds().unwrap();
+    let note = answer("w2", json!({"kind": "note"}));
+    let taken = answer("w1", json!({"kind": "request", "verb": "resume"}));
+
+    assert_eq!(refused["type"], "error");
+    assert_eq!(refused["code"], "unknown_herd");
+    assert_eq!(refused["write_id"], "w1");
+    assert_eq!(held, Vec::<String>::new());
+    assert_eq!((&note["type"], &note["seq"]), (&json!("ack"), &json!(1)));
+    assert_eq!((&taken["type"], &taken["seq"]), (&json!("ack"), &json!(2)));
+}
+
+#[test]
 fn serve_passes_the_conformance_check_that_no_device_messages_the_shepherd() {
     let dir = TempDir::new().unwrap();
     let (_log, running) = served_log(dir.path());

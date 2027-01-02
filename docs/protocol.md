@@ -1190,8 +1190,13 @@ Keepalive is the client's job (D450). A client sends the exact text
   that as the answer.
 
 Opening a socket to a herd with no log succeeds; its first write creates
-the herd's log. A `snapshot` or `follow` of a herd with no log is refused
-with `unknown_herd`, and the socket closes.
+the herd's log, unless it is a `request`. A `request` to a herd with no log is
+refused with `unknown_herd`, in a frame that names the `write_id`, and creates
+none; the socket stays open. So a request a device queued before the herd was
+deleted doesn't make it again ([D557](decisions/D557.md)). Any other first
+write, a publisher's `herd.defined` among them, still creates the log. A
+`snapshot` or `follow` of a herd with no log is refused with `unknown_herd`
+too, and the socket closes.
 
 ## The phone page
 
@@ -1373,7 +1378,7 @@ either.
 | `method_not_allowed` | 405 | | A method other than `GET`, save `POST /v1/pair` and `POST /v1/phone/herds/<herd>/requests` |
 | `bad_message` | 400 | | A `/v1/pair` body that isn't `{"code": …, "device": …}` with an optional boolean `phone`, one with `"phone": true` on an authority without the phone page, or a phone request that isn't `{"write_id": …, "request": {"verb": …}}` with one of the phone's verbs |
 | `bad_message` | 426 | | A log path requested without a WebSocket upgrade |
-| `unknown_herd` | 404 | frame, then close `4404` | Reading a herd with no log |
+| `unknown_herd` | 404 | frame, then close `4404`; for a write, a frame naming the `write_id`, and the socket stays open | Reading a herd with no log, or a `request` to one, which is dropped for good and creates no log (D557) |
 | `cursor_ahead` | | frame, then close `4409` | `follow` cursor past the last event; carries `cursor` and `head` |
 | `cursor_compacted` | | frame, then close `4410` | `follow` cursor below the log's compaction, at the start or once compaction passes an open follow's next unsent event; carries `cursor` and `compacted` |
 | `bad_message` | | frame, socket stays open | Malformed JSON, unknown `type`, or `snapshot`/`follow` sent twice; naming the `write_id`, a write body with a number the authority can't store exactly (D342) |
@@ -1419,8 +1424,11 @@ LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<device token> \
   cargo test --test cloud_conformance
 ```
 
-The test is skipped unless both are set, and fails if only one is. Five more
-checks use an owner's device and an operator's. One asserts that the
+The test is skipped unless both are set, and fails if only one is. One more
+check asserts that a `request` to a herd with no log is refused with
+`unknown_herd` and creates none, while another first write does
+([D557](decisions/D557.md)); it also needs `LOOPHERD_CLOUD_DEVICE`, below. Five
+more use an owner's device and an operator's. One asserts that the
 authority stamps an owner's `request.done` with its device's `actor` and
 refuses an operator's, without which a host's answers count for nothing
 (D334). Another asserts that a `shepherd.message`, a `shepherd.withdrawn` and a

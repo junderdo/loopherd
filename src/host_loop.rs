@@ -309,7 +309,7 @@ impl MembersHost<'_> {
         let mut requests = Requests::addressed(label, self.places.clone());
         let followed = Following::default();
         let _stop_following = followed.stopping();
-        let mut rebased = false;
+        let mut rebased = BTreeSet::new();
         let mut said: Vec<String> = vec![];
         let mut pushed = PushedAgents::default();
         let mut only_shares = false;
@@ -363,14 +363,15 @@ impl MembersHost<'_> {
     }
 
     /// Syncs the fold, runs the requests addressed here, queues what
-    /// changed, and sends. Until `rebased`, the first fold synced is what's
-    /// taken as last queued.
+    /// changed, and sends. The first fold synced of a herd not in `rebased` is
+    /// what's taken as last queued: at a start, and once a deleted herd is
+    /// shared again (D557).
     fn pass(
         &self,
         fold: &mut JoinedAuthority,
         requests: &mut Requests,
         agents: Option<&[Agent]>,
-        rebased: &mut bool,
+        rebased: &mut BTreeSet<String>,
     ) -> Passed {
         let mut failed = vec![];
         fold.configure(self.dirs.config);
@@ -404,13 +405,23 @@ impl MembersHost<'_> {
                         panes.entry(herd).or_default().push(record.pane_id);
                     }
                 }
-                if synced.is_ok() && !*rebased {
+                if synced.is_ok() {
+                    rebased.retain(|herd| fold.states().contains_key(herd));
+                }
+                let due =
+                    |herd: &String| !rebased.contains(herd) || outbox.refused_without_log(herd);
+                let due: Vec<_> = match synced.is_ok() {
+                    true => fold.states().iter().filter(|(herd, _)| due(herd)).collect(),
+                    false => vec![],
+                };
+                if !due.is_empty() {
                     let label = hosting
                         .ledger()
                         .host()
                         .context("this machine has no host label")?;
-                    outbox.rebase(fold.states(), label)?;
-                    *rebased = true;
+                    let herds: Vec<String> = due.iter().map(|(herd, _)| herd.to_string()).collect();
+                    outbox.rebase(due, label)?;
+                    rebased.extend(herds);
                 }
                 outbox.queue(&hosting, self.dirs.home, agents)
             },
@@ -894,6 +905,134 @@ mod tests {
         assert!(!verbs.contains(&"member_set".to_string()), "{verbs:?}");
     }
 
+    /// Runs `check` on a joined host with one member, pr-7 of `alpha`, which
+    /// its desktop shares on a log whose herds can be deleted. `check` gets
+    /// that log, the host's stores and outbox, and what runs one pass.
+    fn with_a_deletable_herd(
+        check: impl FnOnce(
+            &crate::test_fakes::DeletingLog,
+            &mut EmbeddedAuthority,
+            &Outbox,
+            &mut dyn FnMut(),
+        ),
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let (state, config) = (root.path().join("state"), root.path().join("config"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
+        let log = Arc::new(crate::test_fakes::DeletingLog::new());
+        let mut stores = EmbeddedAuthority::new(&state, Some(&config));
+        stores.ledger_mut().record(pr_7()).unwrap();
+        share_from_the_desktop(&*log);
+        let herdr = FakeHerdr::new(&[("w9", "desk")]).with_agent("pr-7");
+        let paths = Paths::under(root.path());
+        let host = MembersHost {
+            log: log.clone(),
+            hosting: crate::test_fakes::quiet_follows(),
+            key: [3; 32],
+            url: "https://desk:7443",
+            dirs: Dirs {
+                state: &state,
+                config: &config,
+                home: root.path(),
+            },
+            desk: crate::test_fakes::desk(stores.clone(), &paths, &herdr, People::Remote),
+            places: None,
+            watch: crate::tui::watcher::watch(FakeSubscriber::default()),
+            poll: Duration::from_millis(10),
+        };
+        let mut fold = JoinedAuthority::new(log.clone(), &state, &host.key);
+        let mut requests = Requests::addressed(Writer::Device("laptop".into()), None);
+        let mut rebased = Default::default();
+        let mut pass = || drop(host.pass(&mut fold, &mut requests, None, &mut rebased));
+        check(&log, &mut stores, &Outbox::in_state(&state), &mut pass);
+    }
+
+    fn pr_7() -> AgentRecord {
+        serde_json::from_value(json!({
+            "name": "pr-7", "pane_id": PANE, "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-19T00:00:00Z", "herd": "alpha", "host": "laptop",
+        }))
+        .unwrap()
+    }
+
+    /// Publishes `alpha` to `log` as its desktop has it, pr-7 unretired.
+    fn share_from_the_desktop(log: &dyn HerdLog) {
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        log.append("alpha", "authority:adopt-1", defined).unwrap();
+        let set = json!({"kind": "ledger.member_set", "member": "pr-7", "record": pr_7()});
+        log.append("alpha", "authority:adopt-2", set).unwrap();
+    }
+
+    fn retire_pr_7(stores: &mut EmbeddedAuthority) {
+        let retired = AgentRecord {
+            retired: true,
+            ..pr_7()
+        };
+        stores.ledger_mut().record(retired).unwrap();
+    }
+
+    fn retired_there(log: &dyn HerdLog) -> bool {
+        log.snapshot("alpha").unwrap().state["ledger"]["pr-7"]["retired"] == true
+    }
+
+    #[test]
+    fn a_retire_queued_as_its_herd_was_deleted_reaches_the_herd_once_it_is_shared_again() {
+        with_a_deletable_herd(|log, stores, outbox, pass| {
+            pass();
+            retire_pr_7(stores);
+            log.delete_all();
+            pass();
+            pass();
+            let refused = outbox.refused();
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert!(
+                refused[0].contains("(member_set) with unknown_herd"),
+                "{refused:?}"
+            );
+            assert_eq!(log.herds().unwrap(), Vec::<String>::new());
+
+            share_from_the_desktop(log);
+            pass();
+            publish_as_the_desktop(&log.log(), "alpha");
+            assert!(retired_there(log));
+            assert_eq!(outbox.refused(), Vec::<String>::new());
+
+            let entry = crate::report::Entry::new(
+                std::time::SystemTime::now(),
+                crate::report::Body::report(crate::report::Kind::Done, "merged"),
+            );
+            stores.mailboxes().append("pr-7", &entry).unwrap();
+            pass();
+            pass();
+
+            let sent = requests(&log.log(), "alpha");
+            let verbs: Vec<&str> = sent.iter().map(|(_, verb)| verb.as_str()).collect();
+            assert_eq!(verbs, ["member_set", "mailbox_append"]);
+            assert!(sent.iter().all(|(id, _)| !refused[0].contains(id.as_str())));
+        });
+    }
+
+    #[test]
+    fn a_retire_the_deleted_herd_took_but_never_answered_reaches_it_once_it_is_shared_again() {
+        with_a_deletable_herd(|log, stores, outbox, pass| {
+            pass();
+            retire_pr_7(stores);
+            pass();
+            assert_eq!(requests(&log.log(), "alpha").len(), 1);
+            log.delete_all();
+            pass();
+            share_from_the_desktop(log);
+            pass();
+            publish_as_the_desktop(&log.log(), "alpha");
+
+            assert!(retired_there(log));
+            assert_eq!(outbox.refused(), Vec::<String>::new());
+        });
+    }
+
     #[test]
     fn a_joined_hosts_loop_sends_its_members_writes_once() {
         let root = tempfile::tempdir().unwrap();
@@ -1361,7 +1500,7 @@ mod tests {
         let mut fold = JoinedAuthority::new(host.log.clone(), &state, &host.key);
         let mut requests = Requests::addressed(Writer::Device("laptop".into()), None);
 
-        let passed = host.pass(&mut fold, &mut requests, None, &mut false);
+        let passed = host.pass(&mut fold, &mut requests, None, &mut BTreeSet::new());
 
         assert!(passed.failed.is_empty(), "{:?}", passed.failed);
         let mut answers = vec![];
