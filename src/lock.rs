@@ -480,13 +480,20 @@ mod os {
     }
 
     fn try_lock_byte(file: &File, byte: u64) -> io::Result<bool> {
-        try_lock_byte_as(file, byte, LOCKFILE_EXCLUSIVE_LOCK)
+        try_lock_byte_as(
+            file,
+            byte,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+        )
     }
 
-    /// Locks `byte` exclusively, or shared when `kind` is 0.
-    fn try_lock_byte_as(file: &File, byte: u64, kind: u32) -> io::Result<bool> {
+    fn try_lock_byte_shared(file: &File, byte: u64) -> io::Result<bool> {
+        try_lock_byte_as(file, byte, LOCKFILE_FAIL_IMMEDIATELY)
+    }
+
+    /// `flags` must hold `LOCKFILE_FAIL_IMMEDIATELY`, or the call blocks.
+    fn try_lock_byte_as(file: &File, byte: u64, flags: u32) -> io::Result<bool> {
         let mut at = at(byte);
-        let flags = kind | LOCKFILE_FAIL_IMMEDIATELY;
         // SAFETY: `file` keeps its handle open for the call, and the handle is
         // synchronous, so `at` is done with when the call returns.
         if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut at) } != 0 {
@@ -507,12 +514,12 @@ mod os {
 
     /// Never handed over, so the handover byte isn't asked of.
     pub fn try_lock_shared(file: &File) -> io::Result<bool> {
-        try_lock_byte_as(file, LOCKED_BYTE, 0)
+        try_lock_byte_shared(file, LOCKED_BYTE)
     }
 
     pub fn probe_shared(file: &File) -> io::Result<bool> {
         for byte in [LOCKED_BYTE, HANDOVER_BYTE] {
-            if !try_lock_byte_as(file, byte, 0)? {
+            if !try_lock_byte_shared(file, byte)? {
                 return Ok(true);
             }
             unlock_byte(file, byte);

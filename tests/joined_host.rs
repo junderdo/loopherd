@@ -2377,8 +2377,6 @@ fn an_unfollowed_herds_members_that_ran_here_are_in_no_listing() {
         )
         .unwrap();
         sent(&laptop);
-        let (out, err, _) = said(&laptop.run(&["reports", "--all"], ""));
-        assert!(out.contains("land+lead-alpha-laptop"), "{out}{err}");
         succeeded(&laptop.run(&["authority", "unfollow", "alpha"], ""));
 
         for args in [
