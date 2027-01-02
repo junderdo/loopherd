@@ -3422,6 +3422,57 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[test]
+    fn a_reftable_checkout_is_read_again_only_when_its_tables_change() {
+        let root = tempfile::tempdir().unwrap();
+        let Some(repo) = reftable_repo(root.path(), "sha1") else {
+            return;
+        };
+        let branch = || Branches::default().of(&checkout("lh-1", &repo, &repo));
+        assert_eq!(branch().as_deref(), Some("main"));
+
+        // Tables git can't read, which look unchanged until they are opened.
+        let mut blanked = vec![];
+        for table in reftable_tables(&repo) {
+            let meta = table.metadata().unwrap();
+            let modified = meta.modified().unwrap();
+            std::fs::write(&table, vec![0; meta.len() as usize]).unwrap();
+            let file = std::fs::File::options().write(true).open(&table).unwrap();
+            file.set_modified(modified).unwrap();
+            blanked.push((file, modified));
+        }
+        assert_eq!(branch().as_deref(), Some("main"));
+
+        for (file, modified) in blanked {
+            let later = modified + std::time::Duration::from_secs(10);
+            file.set_modified(later).unwrap();
+        }
+        assert_eq!(branch(), None);
+    }
+
+    #[test]
+    fn a_reftable_checkout_with_too_many_bytes_of_refs_shows_no_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let Some(repo) = reftable_repo(root.path(), "sha1") else {
+            return;
+        };
+        let table = reftable_tables(&repo).remove(0);
+        let file = std::fs::File::options().write(true).open(table).unwrap();
+        file.set_len((32 << 20) + 1).unwrap();
+        let branches = Branches::default();
+
+        assert_eq!(branches.of(&checkout("lh-1", &repo, &repo)), None);
+        let refusals = branches.into_refusals();
+        assert!(refusals[0].contains("bytes of refs"), "{refusals:?}");
+    }
+
+    /// The tables `repo`'s refs are in, oldest first.
+    fn reftable_tables(repo: &Path) -> Vec<std::path::PathBuf> {
+        let dir = repo.join(".git/reftable");
+        let list = std::fs::read_to_string(dir.join("tables.list")).unwrap();
+        list.lines().map(|name| dir.join(name)).collect()
+    }
+
+    #[test]
     fn a_reftable_checkout_with_no_head_in_its_tables_shows_no_branch() {
         let root = tempfile::tempdir().unwrap();
         let Some(repo) = reftable_repo(root.path(), "sha1") else {
@@ -3470,8 +3521,10 @@ gone: no live agent matches it; `loopherd revive` can bring it back
     }
 
     #[cfg(unix)]
-    const REFTABLE_TESTS: [&str; 4] = [
+    const REFTABLE_TESTS: [&str; 6] = [
         "status::tests::a_reftable_checkout_shows_its_branch_as_it_moves",
+        "status::tests::a_reftable_checkout_is_read_again_only_when_its_tables_change",
+        "status::tests::a_reftable_checkout_with_too_many_bytes_of_refs_shows_no_branch",
         "status::tests::a_reftable_checkout_with_no_head_in_its_tables_shows_no_branch",
         "status::tests::a_reftable_checkout_with_a_fifo_for_a_ref_file_shows_no_branch_without_blocking",
         "status::tests::a_reftable_checkout_whose_config_is_a_fifo_shows_its_branch_without_blocking",
