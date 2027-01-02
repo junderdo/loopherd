@@ -12,6 +12,7 @@ use crate::herd::{self, Paths};
 use crate::herdr::Herdr;
 use crate::ledger::{AgentRecord, Ledger};
 use crate::private_names;
+use crate::process::Procs;
 use crate::report::{Body, Entry, Mailboxes};
 use crate::sandbox::{
     ALLOWED_ARGS, Sockets, Unavailable, UnixSockets, confine_credentials, disallowed_warning,
@@ -810,11 +811,34 @@ fn checkout_before_prepare(
     }))
 }
 
+/// The command line of `record`'s live claimed Claude, which one resumed by
+/// herdr or Claude Code has without its launch's args. `None` when none is
+/// live or it can't be read, so its `claude_args` stand in.
+fn live_line(procs: &dyn Procs, record: &AgentRecord) -> Option<Vec<String>> {
+    crate::process::live(procs, record.process).and_then(|p| procs.cmdline(p.pid))
+}
+
 /// Why running worker `record` is without the sandbox its herd's `[worker]`
 /// turns on, with that herd and its mode; `None` when it has it or needn't.
 pub fn running_unsandboxed(
     paths: &Paths,
+    procs: &dyn Procs,
     record: &AgentRecord,
+) -> Result<Option<(String, String, WorkerSandbox)>> {
+    let live = live_line(procs, record);
+    unsandboxed_by(
+        paths,
+        record,
+        live.as_deref().unwrap_or(&record.claude_args),
+    )
+}
+
+/// [`running_unsandboxed`], judged by `launched`, its live command line or its
+/// recorded args.
+fn unsandboxed_by(
+    paths: &Paths,
+    record: &AgentRecord,
+    launched: &[String],
 ) -> Result<Option<(String, String, WorkerSandbox)>> {
     let name = &record.name;
     let (herd, mode) = match Member::kept(paths, name)? {
@@ -831,24 +855,31 @@ pub fn running_unsandboxed(
             _ => return Ok(None),
         },
     };
-    if mode == WorkerSandbox::Off
-        || crate::sandbox::launched_with_settings(paths, name, &record.claude_args)
-    {
+    let with_settings = |args| crate::sandbox::launched_with_settings(paths, name, args);
+    if mode == WorkerSandbox::Off || with_settings(launched) {
         return Ok(None);
     }
-    let why = record
-        .unsandboxed
-        .clone()
-        .unwrap_or_else(|| "it was started without its sandbox".into());
+    let why = match &record.unsandboxed {
+        _ if with_settings(&record.claude_args) => {
+            "its Claude runs without the --settings it was started with".into()
+        }
+        Some(why) => why.clone(),
+        None => "it was started without its sandbox".into(),
+    };
     Ok(Some((why, herd, mode)))
 }
 
 /// Checks running worker `record` against its herd's `[worker] sandbox`
-/// without writing anything: its recorded args must pass it its settings,
-/// its kept args must be allowlisted, and the human's settings mustn't loosen
-/// its sandbox. Returns why it runs unsandboxed under `prefer`, and the
-/// warnings; refuses what `prepare` would.
-pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<String>, Vec<String>)> {
+/// without writing anything: its live Claude's command line, else its
+/// recorded args, must pass it its settings, its kept args must be
+/// allowlisted, and the human's settings mustn't loosen its sandbox. Returns
+/// why it runs unsandboxed under `prefer`, and the warnings; refuses what
+/// `prepare` would.
+pub fn check_running(
+    paths: &Paths,
+    procs: &dyn Procs,
+    record: &AgentRecord,
+) -> Result<(Option<String>, Vec<String>)> {
     let name = &record.name;
     let herd = match Member::kept(paths, name)? {
         Some(member) => Some(member.herd),
@@ -858,17 +889,16 @@ pub fn check_running(paths: &Paths, record: &AgentRecord) -> Result<(Option<Stri
         refuse_unsandboxed_in_credentials_herd(paths, name, herd)?;
     }
     let resume = format!("quit its Claude and run loopherd revive --name {name}");
-    let mcp_unlocked = !record
-        .claude_args
-        .iter()
-        .any(|a| a == "--strict-mcp-config");
+    let live = live_line(procs, record);
+    let launched = live.as_deref().unwrap_or(&record.claude_args);
+    let mcp_unlocked = !launched.iter().any(|a| a == "--strict-mcp-config");
     let mcp_warning = mcp_unlocked.then(|| {
         format!(
             "{name} was started with every MCP server you configure, not only its herd's \
              [worker] mcp_servers; {resume}"
         )
     });
-    if let Some((why, herd, mode)) = running_unsandboxed(paths, record)? {
+    if let Some((why, herd, mode)) = unsandboxed_by(paths, record, launched)? {
         let credentials = herd::guards_by_credentials(paths, &herd)?;
         let Some(otherwise) = unsandboxed_fix(&herd, credentials, mode, "run") else {
             let warning = format!("{name} runs unsandboxed ({why})");
@@ -1098,6 +1128,8 @@ fn settings(paths: &Paths, name: &str, herd: &str, worktree: &Path) -> Result<Va
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::ledger::Process;
+    use crate::process::FakeProcs;
     use std::os::unix::fs::PermissionsExt;
 
     struct Herd {
@@ -1909,7 +1941,7 @@ mod tests {
         h.paths.claude_config_dir = Some(config_dir);
 
         let started = prepare(&h.paths, "w1", &kept, ArgsFrom::Fresh, &blocked);
-        let running = check_running(&h.paths, &record);
+        let running = check_running(&h.paths, &FakeProcs::default(), &record);
 
         for err in [started.err().unwrap(), running.err().unwrap()] {
             let shown = format!("{err:#}");
@@ -2804,7 +2836,7 @@ mod tests {
         .unwrap();
         let record = running_worker(&h, &worktree);
 
-        let err = check_running(&h.paths, &record).unwrap_err();
+        let err = check_running(&h.paths, &FakeProcs::default(), &record).unwrap_err();
 
         assert_eq!(
             format!("{err:#}"),
@@ -2869,6 +2901,115 @@ mod tests {
         }
     }
 
+    /// Worker `w1` of a herd whose `[worker]` is `worker`, launched with its
+    /// settings and claimed as pid 30 of [`FakeProcs::pane`].
+    fn claimed_worker(worker: &str) -> (Herd, AgentRecord) {
+        let h = herd(worker);
+        let worktree = worktree_of(&h);
+        std::fs::create_dir_all(h.paths.config_dir().join("sandbox")).unwrap();
+        std::fs::write(
+            member_file(&h.paths, "w1"),
+            serde_json::to_string(&member(Some(&worktree))).unwrap(),
+        )
+        .unwrap();
+        let mut record = running_worker(&h, &worktree);
+        record.process = Some(Process {
+            pid: 30,
+            start: 300,
+        });
+        (h, record)
+    }
+
+    /// [`FakeProcs::pane`] whose Claude's command line is `claude` and `args`.
+    fn pane_running(args: &[String]) -> FakeProcs {
+        let mut procs = FakeProcs::pane();
+        let args = args.iter().map(String::as_str);
+        let line: Vec<&str> = std::iter::once("claude").chain(args).collect();
+        procs.set_cmdline(30, &line);
+        procs
+    }
+
+    fn bare_resume() -> FakeProcs {
+        pane_running(&["--resume".into(), "abc".into()])
+    }
+
+    const RESUMED_BARE: &str = "its Claude runs without the --settings it was started with";
+
+    #[test]
+    fn a_worker_resumed_without_its_settings_is_refused_under_require() {
+        let (h, record) = claimed_worker("sandbox = \"require\"");
+
+        let err = check_running(&h.paths, &bare_resume(), &record).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "w1 can't run sandboxed: {RESUMED_BARE}; quit its Claude and run loopherd revive \
+                 --name w1 to resume it sandboxed, or set [worker] sandbox = \"prefer\" in herd h \
+                 to run it unsandboxed"
+            )
+        );
+    }
+
+    #[test]
+    fn a_worker_resumed_without_its_settings_is_warned_of_its_sandbox_and_mcp_under_prefer() {
+        let (h, record) = claimed_worker("sandbox = \"prefer\"");
+
+        let checked = check_running(&h.paths, &bare_resume(), &record).unwrap();
+
+        assert_eq!(
+            checked,
+            (
+                Some(RESUMED_BARE.to_string()),
+                vec![
+                    format!("w1 runs unsandboxed ({RESUMED_BARE})"),
+                    "w1 was started with every MCP server you configure, not only its herd's \
+                     [worker] mcp_servers; quit its Claude and run loopherd revive --name w1"
+                        .to_string(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn a_live_workers_command_line_with_its_settings_wins_over_its_recorded_args() {
+        let (h, mut record) = claimed_worker("sandbox = \"require\"");
+        let procs = pane_running(&record.claude_args);
+        record.claude_args = vec![];
+
+        assert_eq!(
+            running_unsandboxed(&h.paths, &procs, &record).unwrap(),
+            None
+        );
+        let checked = check_running(&h.paths, &procs, &record).unwrap();
+        assert_eq!(checked, (None, vec![]));
+    }
+
+    #[test]
+    fn a_worker_with_no_readable_live_command_line_is_judged_by_its_recorded_args() {
+        let (h, launched) = claimed_worker("sandbox = \"require\"");
+        let unread = FakeProcs::pane();
+        let mut pid_reused = bare_resume();
+        pid_reused.add(30, crate::process::CLAUDE, 20, 999);
+        let mut unclaimed = launched.clone();
+        unclaimed.process = None;
+        for (case, procs, record) in [
+            ("unread", &unread, &launched),
+            ("pid reused", &pid_reused, &launched),
+            ("unclaimed", &bare_resume(), &unclaimed),
+        ] {
+            let checked = check_running(&h.paths, procs, record).unwrap();
+            assert_eq!(checked, (None, vec![]), "{case}");
+
+            let mut without = record.clone();
+            without.claude_args = vec![];
+            let (why, _, _) = running_unsandboxed(&h.paths, procs, &without)
+                .unwrap()
+                .unwrap();
+            assert_eq!(why, "it was started without its sandbox", "{case}");
+        }
+    }
+
     #[test]
     fn a_running_credentials_herds_worker_its_kept_args_loosen_is_refused_under_prefer() {
         let h = credentials_herd("sandbox = \"prefer\"");
@@ -2882,7 +3023,7 @@ mod tests {
         .unwrap();
         let record = running_worker(&h, &worktree);
 
-        let err = check_running(&h.paths, &record).unwrap_err();
+        let err = check_running(&h.paths, &FakeProcs::default(), &record).unwrap_err();
 
         assert_eq!(
             format!("{err:#}"),
@@ -3127,7 +3268,7 @@ mod tests {
             .unwrap();
             let record = running_worker(&h, &worktree);
 
-            let checked = check_running(&h.paths, &record);
+            let checked = check_running(&h.paths, &FakeProcs::default(), &record);
 
             match refused {
                 true => assert_eq!(
@@ -3221,7 +3362,7 @@ mod tests {
             )
             .unwrap();
 
-            let (_, warnings) = check_running(&h.paths, &record).unwrap();
+            let (_, warnings) = check_running(&h.paths, &FakeProcs::default(), &record).unwrap();
 
             let expected = match warned {
                 true => vec![format!(
