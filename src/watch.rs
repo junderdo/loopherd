@@ -305,7 +305,7 @@ pub fn watch(
     clock: &mut dyn Clock,
     warn: &mut dyn FnMut(&str),
 ) -> Result<Option<Wake>> {
-    let mut reader = reader(ledger, mailboxes, req, warn)?;
+    let mut reader = reader(ledger, mailboxes, watch_locks, req, warn)?;
     if let (Reader::Lead { name, .. }, Some(as_lead)) = (&reader, req.as_lead) {
         as_lead(name)?;
     }
@@ -412,7 +412,7 @@ pub fn watch(
             );
         }
         if let Reader::Shepherd(scope) = &mut reader {
-            scope.refresh(req.herd_files, mailboxes, warn);
+            scope.refresh(req.herd_files, mailboxes, watch_locks, warn);
         }
         let before = last.clone();
         let marks = notify::BlockMarks::read(mailboxes)?;
@@ -3119,6 +3119,7 @@ enum Reader {
 fn reader(
     ledger: &dyn Ledger,
     mailboxes: &dyn Mailboxes,
+    watch_locks: &WatchLocks,
     req: &Request,
     warn: &mut dyn FnMut(&str),
 ) -> Result<Reader> {
@@ -3174,7 +3175,14 @@ fn reader(
         let name = req
             .shepherd
             .map_or_else(|| Ok(SHEPHERD.into()), |resolve| resolve())?;
-        let scope = Scope::start(name, req.herds, req.herd_files, mailboxes, warn)?;
+        let scope = Scope::start(
+            name,
+            req.herds,
+            req.herd_files,
+            mailboxes,
+            watch_locks,
+            warn,
+        )?;
         Ok(Reader::Shepherd(scope))
     };
     let lead = match (member, routed) {
@@ -3961,12 +3969,24 @@ mod tests {
     }
 
     fn default_scope() -> Scope {
-        Scope::start(SHEPHERD.into(), &[], None, &nowhere(), &mut |_| {}).unwrap()
+        Scope::start(
+            SHEPHERD.into(),
+            &[],
+            None,
+            &nowhere(),
+            &no_locks(),
+            &mut |_| {},
+        )
+        .unwrap()
     }
 
     /// Mailboxes no watch without herd files reads or writes for its scope.
     fn nowhere() -> FileMailboxes {
         FileMailboxes::at(Path::new("/nonexistent"))
+    }
+
+    fn no_locks() -> WatchLocks {
+        WatchLocks::in_dir(Path::new("/nonexistent"))
     }
 
     fn default_shepherd() -> Reader {
@@ -7165,14 +7185,14 @@ mod tests {
             ..from_pane("w9:p0")
         };
         assert!(matches!(
-            reader(&ledger, &nowhere(), &req, &mut |_| {}).unwrap(),
+            reader(&ledger, &nowhere(), &no_locks(), &req, &mut |_| {}).unwrap(),
             Reader::Lead { .. }
         ));
 
         ledger.0.get_mut("lead-cards").unwrap().host = Some("laptop".into());
 
         assert!(matches!(
-            reader(&ledger, &nowhere(), &req, &mut |_| {}).unwrap(),
+            reader(&ledger, &nowhere(), &no_locks(), &req, &mut |_| {}).unwrap(),
             Reader::Shepherd(_)
         ));
     }
@@ -14622,6 +14642,155 @@ mod tests {
 
         assert_eq!(prs.map(printed), None);
         assert!(default.is_some());
+    }
+
+    const PRS_UNWATCHED: &str = "warning: herd prs's shepherd can't be read, and shepherd-prs, \
+         last known as its shepherd, has no watch running on this machine, so no shepherd's watch \
+         reads the herd here until one runs or the file is fixed";
+
+    #[test]
+    fn a_broken_herd_whose_shepherd_has_no_watch_is_warned_of_at_every_re_arm() {
+        let world = TwoShepherds::new();
+        assert!(world.watch_as("shepherd-prs", &[]).unwrap().is_none());
+        world.write_herd("prs", "shepherd = \"shepherd\"\n");
+        world.ask("lead-prs", "prs?");
+        let _broker = crate::broker::stand_in(&world.paths, "lead-cards");
+
+        for _ in 0..2 {
+            let mut warnings = vec![];
+            let woke = world.warned_through("shepherd", &mut steps(|_| {}), &mut warnings);
+
+            assert_eq!(woke, None);
+            assert_eq!(warnings, [PRS_UNWATCHED]);
+        }
+    }
+
+    #[test]
+    fn a_broken_herd_is_warned_of_again_once_its_shepherds_watch_ends() {
+        let world = TwoShepherds::new();
+        assert!(world.watch_as("shepherd", &[]).unwrap().is_none());
+        world.ask("lead-prs", "prs?");
+        let _broker = crate::broker::stand_in(&world.paths, "lead-cards");
+        // A wake holds its watch's lock until it drops.
+        let mut live = world.watch_as("shepherd-prs", &[]).unwrap();
+        assert!(live.is_some());
+        let mut warnings = vec![];
+
+        world.write_herd("prs", "shepherd = [");
+        let mut clock = steps(|poll| {
+            if poll == 3 {
+                live = None;
+            }
+        });
+        world.warned_through("shepherd", &mut clock, &mut warnings);
+
+        assert_eq!(
+            warnings,
+            [
+                "warning: herd prs's shepherd can't be read, so this watch keeps reading it as \
+                 shepherd-prs's",
+                PRS_UNWATCHED
+            ]
+        );
+    }
+
+    #[test]
+    fn a_broken_herd_of_the_default_is_warned_of_by_another_watch_while_the_default_has_none() {
+        let world = TwoShepherds::new();
+        world.write_herd("cards", "shepherd = [");
+        let mut warnings = vec![];
+
+        world.warned_through("shepherd-prs", &mut steps(|_| {}), &mut warnings);
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("herd cards's") && warnings[0].contains("no watch running"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_only_one_live_watch_read_before_the_file_broke_moves_the_herd_for_both() {
+        let keyed = "shepherd = \"prs\"\nrepo = \"/src/prs\"\n";
+        let unkeyed = "repo = \"/src/prs\"\n";
+        let asked = || Some(vec!["lead-prs question 2026-11-01 09:00 UTC prs?".into()]);
+        // `live` misses the edit that `other` reads.
+        for (before, edit, live, other, live_prints) in [
+            (unkeyed, keyed, "shepherd-prs", "shepherd", true),
+            (keyed, unkeyed, "shepherd-prs", "shepherd", false),
+            (unkeyed, keyed, "shepherd", "shepherd-prs", false),
+            (keyed, unkeyed, "shepherd", "shepherd-prs", true),
+        ] {
+            let case = format!("{live} misses {edit:?}");
+            let world = TwoShepherds::new();
+            let _brokers =
+                ["lead-cards", "lead-prs"].map(|l| crate::broker::stand_in(&world.paths, l));
+            world.write_herd("prs", before);
+            let mut others = None;
+            let mut clock = steps(|poll| {
+                if poll == 1 {
+                    world.write_herd("prs", edit);
+                    assert!(world.watch_as(other, &[]).unwrap().is_none(), "{case}");
+                    world.write_herd("prs", "shepherd = [");
+                    world.ask("lead-prs", "prs?");
+                    // Not marked read, so the live watch can still print it.
+                    others = world.watch_as(other, &[]).unwrap().map(|w| w.lines.clone());
+                }
+            });
+
+            let woke = world.warned_through(live, &mut clock, &mut vec![]);
+
+            assert_eq!(woke, asked().filter(|_| live_prints), "{case}");
+            assert_eq!(others, asked().filter(|_| !live_prints), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_last_known_shepherd_that_could_not_be_kept_is_written_once_it_can_be() {
+        let world = TwoShepherds::new();
+        let mark = world.reports().join("watch.shepherds");
+        let _broker = crate::broker::stand_in(&world.paths, "lead-cards");
+        // A write replaces a link, but not a directory.
+        fs::create_dir_all(&mark).unwrap();
+        let mut clock = steps(|poll| {
+            if poll == 2 {
+                fs::remove_dir(&mark).unwrap();
+            }
+        });
+
+        world.warned_through("shepherd", &mut clock, &mut vec![]);
+
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "prs shepherd-prs\n");
+    }
+
+    #[test]
+    fn a_deleted_herd_loses_its_last_known_shepherd() {
+        let world = TwoShepherds::new();
+        assert!(world.watch_as("shepherd", &[]).unwrap().is_none());
+        fs::remove_file(world.paths.herds_dir().join("prs.toml")).unwrap();
+        assert!(world.watch_as("shepherd", &[]).unwrap().is_none());
+
+        world.write_herd("prs", "shepherd = [");
+        world.ask("lead-prs", "prs?");
+
+        assert_eq!(
+            world.watch_as("shepherd", &[]).unwrap().map(printed),
+            Some(vec!["lead-prs question 2026-11-01 09:00 UTC prs?".into()])
+        );
+    }
+
+    #[test]
+    fn a_last_known_shepherd_with_no_valid_name_leaves_the_herd_the_defaults() {
+        let world = TwoShepherds::new();
+        fs::create_dir_all(world.reports()).unwrap();
+        fs::write(world.reports().join("watch.shepherds"), "prs nobody\n").unwrap();
+        world.write_herd("prs", "shepherd = [");
+        world.ask("lead-prs", "prs?");
+
+        assert_eq!(
+            world.watch_as("shepherd", &[]).unwrap().map(printed),
+            Some(vec!["lead-prs question 2026-11-01 09:00 UTC prs?".into()])
+        );
     }
 
     #[test]
