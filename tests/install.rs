@@ -710,7 +710,7 @@ fn copy_scripts(tree: &Path) {
     fs::create_dir_all(tree.join("scripts")).unwrap();
     for entry in fs::read_dir(format!("{}/scripts", env!("CARGO_MANIFEST_DIR"))).unwrap() {
         let entry = entry.unwrap();
-        fs::copy(entry.path(), tree.join("scripts").join(entry.file_name())).unwrap();
+        copied(entry.path(), tree.join("scripts").join(entry.file_name()));
     }
 }
 
