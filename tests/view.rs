@@ -249,7 +249,7 @@ fn recorded_view(env: &[(&str, &str)]) -> serde_json::Value {
         .path()
         .join("state/loopherd/views")
         .join(socket.to_str().unwrap().replace('/', "%2F"))
-        .join("w1:p3.json");
+        .join("w1%3Ap3.json");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !record.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));

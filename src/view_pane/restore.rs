@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{BESIDE, Layout, SHARE, VIEW, VIEW_TITLE, views_in_tab_of};
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{ForegroundProcess, Herdr, Placement, wait_for_shell_prompt};
-use crate::replace;
+use crate::{platform, replace};
 
 /// A view running in `pane`, in `tab` of the herdr at `socket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,11 +31,7 @@ pub struct OpenView {
 
 /// One directory per herdr socket: pane IDs repeat across servers.
 fn dir(state: &Path, socket: &Path) -> PathBuf {
-    let socket = socket
-        .to_string_lossy()
-        .replace('%', "%25")
-        .replace('/', "%2F");
-    views_dir(state).join(socket)
+    views_dir(state).join(platform::file_name(&socket.to_string_lossy()))
 }
 
 fn views_dir(state: &Path) -> PathBuf {
@@ -76,7 +72,30 @@ fn records_in(dir: &Path) -> Vec<(PathBuf, OpenView)> {
 }
 
 fn path(state: &Path, socket: &Path, pane: &str) -> PathBuf {
-    dir(state, socket).join(format!("{pane}.json"))
+    dir(state, socket).join(platform::file_name(&format!("{pane}.json")))
+}
+
+/// Removes the view's record under the name a version before
+/// [`platform::file_name`] gave it, which Windows never took.
+fn forget_earlier(state: &Path, socket: &Path, pane: &str) -> Result<()> {
+    let folder = socket
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('/', "%2F");
+    let earlier = views_dir(state).join(folder).join(format!("{pane}.json"));
+    match cfg!(unix) && earlier != path(state, socket, pane) {
+        true => remove_if_there(&earlier),
+        false => Ok(()),
+    }
+}
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Records the view and clears its socket's gone-stamp: the herdr is back.
@@ -97,6 +116,8 @@ fn record_racing(state: &Path, view: &OpenView, mut before_persist: impl FnMut()
     serde_json::to_writer_pretty(&mut temp, view).with_context(written)?;
     let mut temp = temp.into_temp_path();
     clear_gone_stamp(&dir)?;
+    // Or a restart would reopen the pane's earlier view beside this one.
+    forget_earlier(state, &view.socket, &view.pane)?;
     for attempt in 1.. {
         before_persist();
         match replace::persist(temp, &path) {
@@ -114,13 +135,8 @@ fn record_racing(state: &Path, view: &OpenView, mut before_persist: impl FnMut()
 
 /// Forgets the view in `pane` on the herdr at `socket`, so no restart reopens it.
 pub fn forget(state: &Path, socket: &Path, pane: &str) -> Result<()> {
-    let path = path(state, socket, pane);
-    match fs::remove_file(&path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("remove {}", path.display()))
-        }
-        _ => Ok(()),
-    }
+    remove_if_there(&path(state, socket, pane))?;
+    forget_earlier(state, socket, pane)
 }
 
 /// The panes of the views recorded on the herdr at `socket`. After a restart
@@ -1456,17 +1472,109 @@ mod portable_tests {
         assert_eq!(clear(&directory), (false, 1));
     }
 
+    fn view_on(socket: &Path, pane: &str) -> OpenView {
+        OpenView {
+            pane: pane.into(),
+            tab: "w1:t1".into(),
+            socket: socket.into(),
+            beside: None,
+            plugin: true,
+        }
+    }
+
+    /// Every file and folder name under `dir`.
+    fn names_under(dir: &Path) -> Vec<String> {
+        let mut names = vec![];
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            names.push(entry.file_name().into_string().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                names.extend(names_under(&entry.path()));
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn a_view_is_recorded_read_back_and_forgotten_under_names_ntfs_takes() {
+        let state = tempfile::tempdir().unwrap();
+        let socket = Path::new(r"C:\Users\me\AppData\Roaming\herdr\herdr.sock");
+
+        record(state.path(), &view_on(socket, "w1:p1")).unwrap();
+
+        assert_eq!(recorded_panes(state.path(), socket), ["w1:p1"]);
+        let names = names_under(state.path());
+        assert_eq!(names.len(), 3, "{names:?}");
+        for name in &names {
+            assert!(!name.contains([':', '\\', '/']), "{names:?}");
+        }
+
+        forget(state.path(), socket, "w1:p1").unwrap();
+
+        assert_eq!(recorded_panes(state.path(), socket), [""; 0]);
+    }
+
+    /// Records a view as the version before percent-encoded names did.
+    #[cfg(unix)]
+    fn recorded_earlier(state: &Path, view: &OpenView) -> PathBuf {
+        let socket = view.socket.to_str().unwrap().replace('/', "%2F");
+        let dir = state.join("views").join(socket);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}.json", view.pane));
+        fs::write(&path, serde_json::to_vec(view).unwrap()).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_an_earlier_version_left_is_reopened_and_removed() {
+        use crate::herdr::fake::FakeHerdr;
+        for socket in ["/run/herdr.sock", "/run/a:b/herdr.sock"].map(Path::new) {
+            let state = tempfile::tempdir().unwrap();
+            let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+            let created = herdr.create_tab("w1", Path::new("/src"), "shepherd", &[]);
+            let pane = created.unwrap().pane_id;
+            herdr.set_label(&pane, VIEW_TITLE);
+            let earlier = recorded_earlier(state.path(), &view_on(socket, &pane));
+
+            let lines = reopen(
+                &herdr,
+                state.path(),
+                socket,
+                Layout::Stacked,
+                Duration::ZERO,
+                &mut || false,
+            );
+
+            assert_eq!(lines, [format!("view in {pane} reopened beside {pane}")]);
+            assert!(!earlier.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recording_or_forgetting_a_view_removes_an_earlier_versions_record_of_its_pane() {
+        for socket in ["/run/herdr.sock", "/run/a:b/herdr.sock"].map(Path::new) {
+            let state = tempfile::tempdir().unwrap();
+            let view = view_on(socket, "w1:p1");
+
+            let earlier = recorded_earlier(state.path(), &view);
+            record(state.path(), &view).unwrap();
+            assert!(!earlier.exists());
+            assert_eq!(recorded_panes(state.path(), socket), ["w1:p1"]);
+
+            let earlier = recorded_earlier(state.path(), &view);
+            forget(state.path(), socket, "w1:p1").unwrap();
+            assert!(!earlier.exists());
+            assert_eq!(recorded_panes(state.path(), socket), [""; 0]);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_directory_in_a_gone_stamps_place_fails_a_record_and_a_sweep_without_the_denied_wait() {
         let state = tempfile::tempdir().unwrap();
-        let view = OpenView {
-            pane: "w1:p2".into(),
-            tab: "w1:t1".into(),
-            socket: "/nonexistent/named.sock".into(),
-            beside: None,
-            plugin: true,
-        };
+        let view = view_on(Path::new("/nonexistent/named.sock"), "w1:p2");
         fs::create_dir_all(gone_stamp(&dir(state.path(), &view.socket))).unwrap();
         let started = std::time::Instant::now();
 

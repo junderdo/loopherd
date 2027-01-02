@@ -16,6 +16,23 @@ pub fn unsupported(what: &str) -> io::Error {
     )
 }
 
+/// What Windows refuses in a file name or, as `:`, reads as another stream of
+/// the file before it, and the `%` that escapes them.
+const ESCAPED: &str = "<>:\"/\\|?*%";
+
+/// `text` as one file name NTFS takes, percent-encoded alike on every
+/// platform, as a pane id such as `w1:p1` or a path isn't one.
+pub fn file_name(text: &str) -> String {
+    let mut name = String::new();
+    for c in text.chars() {
+        match c.is_ascii_control() || ESCAPED.contains(c) {
+            true => name += &format!("%{:02X}", u32::from(c)),
+            false => name.push(c),
+        }
+    }
+    name
+}
+
 /// Whether a file's mode lets someone run it; on Windows any file does.
 pub fn executable(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]

@@ -4398,6 +4398,7 @@ fn view_beside_the_shepherd(server: &IsolatedServer) -> (u32, String) {
 /// Where a view in `pane` records itself, under the server's socket.
 fn view_record(server: &IsolatedServer, pane: &str) -> PathBuf {
     let socket = server.socket.to_str().unwrap().replace('/', "%2F");
+    let pane = pane.replace(':', "%3A");
     server
         .home
         .path()
