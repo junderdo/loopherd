@@ -182,7 +182,8 @@ fn restart_since(
         }
     };
     let (unsandboxed, warnings) = match running {
-        None => crate::worker_sandbox::check_running(req.paths, &record).context("sandbox")?,
+        None => crate::worker_sandbox::check_running(req.paths, req.procs, &record)
+            .context("sandbox")?,
         Some(Running::Sandboxed(warnings)) => {
             sandbox::create_state(req.paths, name).context("sandbox")?;
             (None, warnings)
