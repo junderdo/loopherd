@@ -1690,6 +1690,10 @@ impl Mailboxes for CopiedMailboxes {
         self.files.marks()
     }
 
+    fn holds_marks(&self) -> bool {
+        false
+    }
+
     fn shared(&self) -> Arc<dyn Mailboxes> {
         Arc::new(self.clone())
     }
@@ -6258,6 +6262,51 @@ mod status_tests {
             .map(|(n, s, g)| (n.to_string(), s.to_string(), *g))
             .collect();
         assert_eq!(shown, want);
+    }
+
+    #[test]
+    fn status_shows_a_member_elsewhere_blocked_on_its_question_by_its_entries_alone() {
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let mut n = 0;
+        let mut append = |body: Value| {
+            n += 1;
+            log.append("alpha", &format!("authority:sync-{n}"), body)
+                .unwrap();
+        };
+        let entry = |index: u64, entry: Value| json!({"kind": "mailbox.appended", "member": "lh-1", "index": index, "entry": entry});
+        append(json!({"kind": "ledger.member_set", "member": "lh-1", "record": record("lh-1")}));
+        append(json!({"kind": "pane.state", "member": "lh-1", "state": "idle"}));
+        // From a version that never recorded its answer.
+        let old = json!({"at": "2026-12-17T08:00:00Z", "kind": "question", "text": "which OS?"});
+        append(entry(0, old));
+        let state = TempDir::new().unwrap();
+        let text = Format::Text { color: false };
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+        let out = status(&mut joined, Options::default(), text).unwrap();
+        assert!(out.stdout.contains("lh-1  idle  "), "{out:?}");
+
+        let asked = crate::report::Entry::new(
+            humantime::parse_rfc3339("2026-12-17T10:00:00Z").unwrap(),
+            Body::Question {
+                text: "which DB?".into(),
+            },
+        );
+        append(entry(1, serde_json::to_value(asked).unwrap()));
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+
+        let out = status(&mut joined, Options::default(), text).unwrap();
+        assert!(
+            out.stdout.contains("  blocked, question waiting "),
+            "{out:?}"
+        );
+
+        append(entry(
+            2,
+            json!({"at": "2026-12-17T10:05:00Z", "kind": "answered"}),
+        ));
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+        let out = status(&mut joined, Options::default(), text).unwrap();
+        assert!(out.stdout.contains("lh-1  idle  "), "{out:?}");
     }
 
     /// A joined machine's `status` of `lh-1`, as JSON and as text, once its

@@ -4440,6 +4440,7 @@ mod tests {
         let hand_off_at = |at: &str| {
             let handoff = Entry {
                 at: at.into(),
+                answerable: false,
                 body: Body::Handoff {
                     text: "step 3".into(),
                 },
@@ -4572,6 +4573,7 @@ mod tests {
             name: name.into(),
             entries: vec![Entry {
                 at: "2026-11-01T09:00:00Z".into(),
+                answerable: false,
                 body: stop(1, 0),
             }],
             unread: 0,
@@ -7761,6 +7763,7 @@ mod tests {
                     "lead-cards",
                     &Entry {
                         at: at.into(),
+                        answerable: false,
                         body,
                     },
                 )
@@ -7809,6 +7812,7 @@ mod tests {
                     "lead-cards",
                     &Entry {
                         at: at.into(),
+                        answerable: false,
                         body,
                     },
                 )
@@ -7995,6 +7999,7 @@ mod tests {
                     "lead-cards",
                     &Entry {
                         at: at.into(),
+                        answerable: false,
                         body,
                     },
                 )
@@ -11409,6 +11414,7 @@ mod tests {
         fn hand_off_at(&self, at: &str) {
             let handoff = Entry {
                 at: at.into(),
+                answerable: false,
                 body: Body::report(Kind::Handoff, "step 3"),
             };
             self.mailboxes.append("lead-cards", &handoff).unwrap();

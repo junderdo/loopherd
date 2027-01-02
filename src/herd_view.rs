@@ -82,7 +82,7 @@ pub struct Member {
     /// filled by the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stalled: Option<u64>,
-    /// A lead's oldest unanswered question or gate request; filled by the caller.
+    /// Its oldest unanswered question, else a lead's oldest gate request; filled by the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
     /// A worker that reported done since its latest start and has stopped
@@ -109,6 +109,23 @@ impl Member {
             true => followed_key(&self.name),
             false => self.name.clone(),
         }
+    }
+
+    /// Its unanswered question, if any.
+    pub fn question(&self) -> Option<&Question> {
+        self.waiting.as_ref()?.question.as_ref()
+    }
+
+    /// Stopped with an unanswered question, so shown as blocked. Its
+    /// [`Member::status`] stays herdr's, which is what anything acting on it reads.
+    pub fn blocked_on_question(&self) -> bool {
+        let stopped = matches!(self.status, AgentStatus::Idle | AgentStatus::Done);
+        stopped && !self.gone && self.retired.is_none() && self.question().is_some()
+    }
+
+    /// Whether it shows as blocked, by herdr's status or on a question.
+    pub fn shows_blocked(&self) -> bool {
+        self.status == AgentStatus::Blocked || self.blocked_on_question()
     }
 
     fn counts_toward_queue(&self) -> bool {
@@ -187,10 +204,25 @@ pub fn lead_wait_known(members: &[Member]) -> bool {
         .all(|m| m.status != AgentStatus::Unknown)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Waiting {
     pub kind: crate::report::Kind,
     pub minutes: u64,
+    /// The question waited on; `None` for a gate request.
+    #[serde(skip)]
+    pub question: Option<Question>,
+}
+
+/// A member's oldest unanswered question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub text: String,
+    /// When it was asked, as [`crate::report::Entry::when`] shows it.
+    pub asked: String,
+    /// How many more wait behind it.
+    pub more: usize,
+    /// Whom it waits for: its herd's lead by name, or `you or the shepherd`.
+    pub waits_for: String,
 }
 
 /// A subagent a member's Claude started and hasn't finished.
@@ -513,6 +545,7 @@ fn rank(member: &Member) -> u8 {
     }
     match member.status {
         AgentStatus::Blocked => 0,
+        _ if member.blocked_on_question() => 0,
         _ if member.in_review => 1,
         AgentStatus::Done => 1,
         AgentStatus::Idle => 2,
