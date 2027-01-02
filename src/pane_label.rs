@@ -1183,3 +1183,36 @@ pub(crate) mod tests {
         assert_eq!(herdr.label("w9:p0"), None);
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::*;
+    use crate::herdr::fake::FakeHerdr;
+    use crate::report::FileMailboxes;
+
+    /// An earlier version's `.pane-label-w1:p1` is a stream of `.pane-label-w1`.
+    #[test]
+    fn a_label_an_earlier_version_set_is_cleared_with_its_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        let created = herdr.create_tab("w1", Path::new("/src"), "lead", &[]);
+        let pane = created.unwrap().pane_id;
+        herdr
+            .label_pane(&pane, Some("lead-h asks: ship it?"))
+            .unwrap();
+        let stream = dir.path().join(format!(".pane-label-{pane}"));
+        fs::write(&stream, "").unwrap();
+        fs::write(dir.path().join(format!(".pane-label-{pane}.lock")), "").unwrap();
+        assert!(stream.exists());
+        let mailboxes = FileMailboxes::at(dir.path());
+
+        clear(&herdr, &mailboxes, &pane).unwrap();
+
+        assert_eq!(herdr.pane(&pane).unwrap().label, None);
+        assert!(!stream.exists());
+        assert!(!mailboxes.marks().exists("", &kind(&pane)));
+    }
+}

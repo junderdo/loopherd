@@ -626,21 +626,9 @@ pub struct Stamp {
     pub modified: SystemTime,
 }
 
-/// What Windows refuses in a file name or, as `:`, reads as another stream of
-/// the file before it, and the `%` that escapes them.
-const ESCAPED: &str = "<>:\"/\\|?*%";
-
-/// The file name of the mark `<member>.<kind>`, percent-encoded alike on every
-/// platform, as a kind may hold a pane id such as `w1:p1`.
+/// The file name of the mark `<member>.<kind>`, as a kind may hold a pane id.
 fn mark_file(member: &str, kind: &str) -> String {
-    let mut name = String::new();
-    for c in format!("{member}.{kind}").chars() {
-        match c.is_ascii_control() || ESCAPED.contains(c) {
-            true => name += &format!("%{:02X}", u32::from(c)),
-            false => name.push(c),
-        }
-    }
-    name
+    crate::platform::file_name(&format!("{member}.{kind}"))
 }
 
 /// The `<member>.<kind>` that [`mark_file`] spelled as `file`. An earlier
@@ -672,22 +660,42 @@ impl FileMarks<'_> {
     /// Where a version before [`mark_file`] kept the mark, if elsewhere. Only
     /// marks keyed by a pane id differ, and they change only under
     /// [`Marks::hold`], which moves one here to its new name. On Windows that
-    /// name is a stream, which can't be renamed or listed, so none is looked for.
+    /// name is a stream, which can't be listed, and which only NTFS takes, so
+    /// it is given only when there is one.
     fn earlier_path(&self, member: &str, kind: &str) -> Option<PathBuf> {
         let name = format!("{member}.{kind}");
-        let elsewhere = cfg!(unix) && name != mark_file(member, kind) && !name.contains('/');
-        elsewhere.then(|| self.dir.join(name))
+        if name == mark_file(member, kind) || name.contains('/') {
+            return None;
+        }
+        let earlier = self.dir.join(&name);
+        #[cfg(windows)]
+        if mark_file(member, kind) != name.replacen(':', "%3A", 1) || !earlier.exists() {
+            return None;
+        }
+        Some(earlier)
     }
 
-    /// Moves a mark at its earlier path to its new one, replacing any there:
-    /// only an earlier version still running can have written it since.
-    fn adopt_earlier(&self, member: &str, kind: &str) -> Result<()> {
+    /// Moves a mark at its earlier path to its new one, which `held` holds,
+    /// replacing any there: only an earlier version still running can have
+    /// written it since.
+    fn adopt_earlier(&self, member: &str, kind: &str, held: &Held) -> Result<()> {
         let Some(earlier) = self.earlier_path(member, kind) else {
             return Ok(());
         };
-        match fs::rename(&earlier, self.path(member, kind)) {
+        #[cfg(unix)]
+        let moved = fs::rename(&earlier, &held.path);
+        // A stream can't be renamed to a file.
+        #[cfg(windows)]
+        let moved = {
+            let Some(text) = read_regular(&earlier)? else {
+                return Ok(());
+            };
+            held.write(&text)?;
+            fs::remove_file(&earlier)
+        };
+        match moved {
             Err(e) if e.kind() != ErrorKind::NotFound => {
-                Err(e).with_context(|| format!("rename {}", earlier.display()))
+                Err(e).with_context(|| format!("move {}", earlier.display()))
             }
             _ => Ok(()),
         }
@@ -840,12 +848,13 @@ impl Marks for FileMarks<'_> {
         let Some(lock) = taken else {
             return Ok(None);
         };
-        self.adopt_earlier(member, kind)?;
-        Ok(Some(Held {
+        let held = Held {
             path: self.path(member, kind),
             new: self.path(member, &format!("{kind}.new")),
             _lock: lock,
-        }))
+        };
+        self.adopt_earlier(member, kind, &held)?;
+        Ok(Some(held))
     }
 
     fn named(&self, prefix: &str) -> Result<Vec<String>> {
