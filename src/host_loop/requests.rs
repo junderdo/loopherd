@@ -749,8 +749,8 @@ pub struct Requests {
     /// Once set, no request is started; the one running finishes and is answered.
     stop: Arc<AtomicBool>,
     read: BTreeMap<String, u64>,
-    /// Who published each herd as of `read`, whose answers count beside this writer's own.
-    publisher: BTreeMap<String, Writer>,
+    /// Who published each herd up to `read`, whose answers count beside this writer's own.
+    published: BTreeMap<String, History>,
     waiting: BTreeMap<String, BTreeMap<u64, Asked>>,
     /// Requests run whose `request.done` couldn't be appended yet, so they are never run again.
     unsent: BTreeMap<String, BTreeMap<u64, Value>>,
@@ -780,10 +780,11 @@ struct Unlogged {
     body: Value,
 }
 
-/// A request waiting to run, and who published its herd when it was sent.
+/// A request waiting to run, and the answers to it that don't count so far:
+/// one does once its writer publishes the herd.
 struct Asked {
     body: Value,
-    publisher: Writer,
+    answers: Vec<Event>,
 }
 
 /// A herd's place in its log as [`Requests::new`] keeps it: every request
@@ -856,7 +857,7 @@ impl Requests {
             store,
             stop: Arc::default(),
             read: BTreeMap::new(),
-            publisher: BTreeMap::new(),
+            published: BTreeMap::new(),
             waiting: BTreeMap::new(),
             unsent: BTreeMap::new(),
             unlogged: BTreeMap::new(),
@@ -962,7 +963,7 @@ impl Requests {
             };
             let theirs = theirs.map_err(|e| anyhow!(e));
             let ran = theirs.and_then(|theirs| match theirs {
-                true => Ok(vec![]),
+                true => self.send_left(log, desk, herd),
                 false => self.herd(log, desk, herd),
             });
             match ran {
@@ -1071,10 +1072,11 @@ impl Requests {
             let ran = match self.publishers.others(&self.writer, log, herd) {
                 Ok(false) => self.herd(log, desk, herd),
                 // Whoever publishes it answers, until this machine takes it over.
-                Ok(true) if !defined.contains(herd) => Ok(vec![]),
+                Ok(true) if !defined.contains(herd) => self.send_left(log, desk, herd),
                 Ok(true) => {
                     self.publishers.forget(herd);
-                    grants.doubt(herd).map(|()| vec![])
+                    let doubted = grants.doubt(herd);
+                    doubted.and_then(|()| self.send_left(log, desk, herd))
                 }
                 Err(e) => Err(anyhow!(e)),
             };
@@ -1218,6 +1220,23 @@ impl Requests {
         caught_up
     }
 
+    /// Sends what this runner answered in `herd` before another writer took it
+    /// over and couldn't send: left here, the new host would run it again.
+    fn send_left(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
+        if !self.read.contains_key(herd) {
+            if !self.place_file(herd).is_some_and(|path| path.exists()) {
+                return Ok(vec![]);
+            }
+            self.load(log, herd)?;
+        }
+        if self.unsent.get(herd).is_none_or(BTreeMap::is_empty) {
+            return Ok(vec![]);
+        }
+        let sent = self.send_unsent(log, desk, herd);
+        self.save(herd)?;
+        sent
+    }
+
     fn catch_up(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
         let label = self
             .label
@@ -1291,8 +1310,9 @@ impl Requests {
         let Some(grants) = Grants::of(desk.paths)? else {
             return Ok(vec![]);
         };
-        if let Some(Writer::Device(device)) = self.publisher.get(herd)
-            && self.writer != Writer::Device(device.clone())
+        let publisher = self.published.get(herd).and_then(History::last);
+        if let Some(Writer::Device(_)) = publisher
+            && publisher != Some(&self.writer)
         {
             grants.doubt(herd)?;
             return Ok(vec![]);
@@ -1311,8 +1331,8 @@ impl Requests {
     /// Reads `herd`'s new events, keeping as waiting each request this runner
     /// runs: one addressed to `label`, or to no host when it runs those. An
     /// answer of this writer's own ends the wait, as does, for a request
-    /// addressed to no host, one from the herd's publisher when the request
-    /// was sent or when it was answered: another host may have run the herd meanwhile.
+    /// addressed to no host, one [`History::counts`]: another host may have
+    /// run the herd meanwhile.
     fn read_new(
         &mut self,
         log: &dyn HerdLog,
@@ -1345,34 +1365,36 @@ impl Requests {
         }
         let waiting = self.waiting.entry(herd.into()).or_default();
         let unsent = self.unsent.entry(herd.into()).or_default();
-        let publisher = (self.publisher.entry(herd.into())).or_insert(Writer::Authority);
+        let published = self.published.entry(herd.into()).or_default();
         for event in events {
-            if let Some(publishing) = Writer::publishing(&event.write_id) {
-                *publisher = publishing;
-            }
+            published.read(&event);
             let ours = match addressee(&event.body) {
                 Some(host) => Some(host) == label,
                 None => self.unaddressed,
             };
             if event.body["kind"] == "request.done"
                 && let Some(seq) = event.body["request"].as_u64()
-                && let Some(asked) = waiting.get(&seq)
+                && let Some(asked) = waiting.get_mut(&seq)
             {
-                let by =
-                    |writer: &Writer| answers(&event, seq, &Answerer::Publisher(writer.clone()));
-                let unaddressed = addressee(&asked.body).is_none();
-                if by(&self.writer) || unaddressed && (by(&asked.publisher) || by(publisher)) {
-                    waiting.remove(&seq);
-                }
+                self.read.insert(herd.into(), event.seq);
+                asked.answers.push(event);
+                continue;
             } else if event.body["kind"] == "request" && ours && !unsent.contains_key(&event.seq) {
                 let asked = Asked {
                     body: event.body,
-                    publisher: publisher.clone(),
+                    answers: vec![],
                 };
                 waiting.insert(event.seq, asked);
             }
             self.read.insert(herd.into(), event.seq);
         }
+        // Once all are read, as a host may answer before it first publishes the herd.
+        let own = Answerer::Publisher(self.writer.clone());
+        waiting.retain(|&seq, asked| {
+            let unaddressed = addressee(&asked.body).is_none();
+            !(asked.answers.iter())
+                .any(|e| answers(e, seq, &own) || unaddressed && published.counts(e, seq, None))
+        });
         Ok(())
     }
 
@@ -1481,7 +1503,8 @@ impl Requests {
             }
             kept => kept,
         };
-        (self.publisher).insert(herd.into(), publisher.unwrap_or(Writer::Authority));
+        let publisher = publisher.unwrap_or(Writer::Authority);
+        (self.published).insert(herd.into(), History::from(publisher, place.cursor));
         self.read.insert(herd.into(), place.cursor);
         self.unsent.insert(herd.into(), place.unsent);
         self.unlogged.insert(herd.into(), place.unlogged);
@@ -1494,13 +1517,11 @@ impl Requests {
         };
         let read = self.read.get(herd).copied().unwrap_or(0);
         let first_waiting = (self.waiting.get(herd)).and_then(|w| w.first_key_value());
-        let publisher = match first_waiting {
-            Some((_, asked)) => Some(&asked.publisher),
-            None => self.publisher.get(herd),
-        };
+        let as_of = first_waiting.map_or(read, |(seq, _)| *seq);
+        let publisher = (self.published.get(herd)).map(|published| published.at(as_of));
         let place = Place {
             cursor: first_waiting.map_or(read, |(seq, _)| seq - 1),
-            publisher: publisher.filter(|_| self.unaddressed).cloned(),
+            publisher: publisher.filter(|_| self.unaddressed),
             unsent: self.unsent.get(herd).cloned().unwrap_or_default(),
             unlogged: self.unlogged.get(herd).cloned().unwrap_or_default(),
             shared: self.shared.get(herd).copied(),
@@ -1539,25 +1560,26 @@ pub fn send(
         },
         Ok(seq) => seq,
     };
-    let host = match to {
-        Some(to) => Answerer::Host(to.into()),
-        None => Answerer::Publisher(
-            publisher_of(log, herd).map_err(|e| unheard(e, seq, format!("read herd {herd}")))?,
-        ),
+    let published = match to {
+        Some(_) => History::default(),
+        None => LastPublishers::default()
+            .history(log, herd)
+            .map_err(|e| unheard(e, seq, format!("read herd {herd}")))?,
     };
+    let mut awaited = Awaited::new(seq, to, published);
     let deadline = Instant::now() + wait;
     let mut compacted = false;
     let mut next_look: Option<Instant> = None;
     let mut failed_look: Option<LogError> = None;
     let (sent, received) = mpsc::channel();
     let mut follow = follow(herd, seq);
-    let answerer = host.clone();
+    let mut listening = awaited.clone();
     // Detached: a socket's follow blocks until its next event, which mustn't hold up giving up.
     std::thread::spawn(move || {
         loop {
             let next = follow.next();
             let last = next.is_err();
-            let answered = matches!(&next, Ok(Followed::Event(e)) if answers(e, seq, &answerer));
+            let answered = matches!(&next, Ok(Followed::Event(e)) if listening.hear(e).is_some());
             if sent.send(next).is_err() || last || answered {
                 return;
             }
@@ -1567,8 +1589,8 @@ pub fn send(
         if next_look.is_some_and(|at| at <= Instant::now()) {
             next_look = match events_left_after(log, herd, seq) {
                 Ok(left) => {
-                    if let Some(answer) = left.iter().find(|e| answers(e, seq, &host)) {
-                        return Ok(Done::told_by(answer));
+                    if let Some(answer) = left.iter().find_map(|e| awaited.hear(e)) {
+                        return Ok(Done::told_by(&answer));
                     }
                     failed_look = None;
                     None
@@ -1582,8 +1604,10 @@ pub fn send(
         }
         let until = next_look.map_or(deadline, |at| at.min(deadline));
         match received.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Ok(Followed::Event(event))) if answers(&event, seq, &host) => {
-                return Ok(Done::told_by(&event));
+            Ok(Ok(Followed::Event(event))) => {
+                if let Some(answer) = awaited.hear(&event) {
+                    return Ok(Done::told_by(&answer));
+                }
             }
             Ok(Ok(Followed::Restarted(_))) => {
                 compacted = true;
@@ -1740,43 +1764,96 @@ pub(crate) fn request_host(log: &dyn HerdLog, herd: &str, seq: u64) -> Option<Op
     Some(addressee(&request.body).map(str::to_string))
 }
 
-/// Whether `done`, a `request.done` in `herd`'s log answering a request
-/// addressed to `host`, answers it: from that host, else from the herd's
-/// publisher. `publishers` keeps each herd's publisher once read; one that
-/// can't be read counts no answer.
-pub(crate) fn answers_its_request(
-    log: &dyn HerdLog,
-    herd: &str,
-    done: &Event,
-    host: Option<&str>,
-    publishers: &mut BTreeMap<String, Writer>,
-) -> bool {
-    let Some(seq) = done.body["request"].as_u64() else {
-        return false;
-    };
-    let by = match host {
-        Some(host) => Answerer::Host(host.into()),
-        None => match publishers.get(herd) {
-            Some(publisher) => Answerer::Publisher(publisher.clone()),
-            None => {
-                let Ok(publisher) = publisher_of(log, herd) else {
-                    return false;
-                };
-                publishers.insert(herd.into(), publisher.clone());
-                Answerer::Publisher(publisher)
-            }
-        },
-    };
-    answers(done, seq, &by)
+/// Who published a herd, and from which event on, as far as its log was read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct History {
+    through: u64,
+    /// The writer that published each event at which the publisher changed.
+    changes: BTreeMap<u64, Writer>,
 }
 
-/// The writer that publishes `herd`, whose answers alone count: the last whose
-/// `adopt-<n>` or `sync-<n>` events its log holds, else the authority itself.
-pub fn publisher_of(log: &dyn HerdLog, herd: &str) -> Result<Writer, LogError> {
-    Ok(last_publisher(log, herd)?.unwrap_or(Writer::Authority))
+impl History {
+    /// Of a log read on from `cursor`, as of which `publisher` published the herd.
+    fn from(publisher: Writer, cursor: u64) -> History {
+        History {
+            through: cursor,
+            changes: BTreeMap::from([(cursor, publisher)]),
+        }
+    }
+
+    /// Takes in `event`, unless it was read already.
+    fn read(&mut self, event: &Event) {
+        if event.seq <= self.through {
+            return;
+        }
+        self.through = event.seq;
+        if let Some(writer) = Writer::publishing(&event.write_id)
+            && self.last() != Some(&writer)
+        {
+            self.changes.insert(event.seq, writer);
+        }
+    }
+
+    fn last(&self) -> Option<&Writer> {
+        self.changes.values().next_back()
+    }
+
+    /// The herd's publisher as of event `seq`, the authority before anyone's first event.
+    fn at(&self, seq: u64) -> Writer {
+        let last = self.changes.range(..=seq).next_back();
+        last.map_or(Writer::Authority, |(_, writer)| writer.clone())
+    }
+
+    /// Whether `done` answers request `seq`, addressed to `host`: it is that
+    /// host's or, for a request addressed to none, of any writer that has
+    /// published the herd since the request was sent. That may be after it
+    /// answered, as a host's runner can be ahead of its mirror (D334).
+    pub(crate) fn counts(&self, done: &Event, seq: u64, host: Option<&str>) -> bool {
+        if let Some(host) = host {
+            return answers(done, seq, &Answerer::Host(host.into()));
+        }
+        let since = self.changes.range(seq.saturating_add(1)..);
+        std::iter::once(self.at(seq))
+            .chain(since.map(|(_, writer)| writer.clone()))
+            .any(|writer| answers(done, seq, &Answerer::Publisher(writer)))
+    }
 }
 
-/// The last writer whose published events `herd`'s log holds, `None` when it holds none.
+/// A request sent, and what was heard since of who answers it.
+#[derive(Clone)]
+pub(crate) struct Awaited {
+    seq: u64,
+    host: Option<String>,
+    published: History,
+    /// The answers that don't count so far.
+    answers: Vec<Event>,
+}
+
+impl Awaited {
+    /// Request `seq`, addressed to `host`, in a herd published as `published` says.
+    pub(crate) fn new(seq: u64, host: Option<&str>, published: History) -> Awaited {
+        Awaited {
+            seq,
+            host: host.map(str::to_string),
+            published,
+            answers: vec![],
+        }
+    }
+
+    /// Takes in `event`, the next after the request; returns the request's
+    /// answer once one counts, which may be an earlier event's.
+    pub(crate) fn hear(&mut self, event: &Event) -> Option<Event> {
+        self.published.read(event);
+        if event.body["kind"] == "request.done" && event.body["request"] == self.seq {
+            self.answers.push(event.clone());
+        }
+        let counts = |e: &&Event| self.published.counts(e, self.seq, self.host.as_deref());
+        self.answers.iter().find(counts).cloned()
+    }
+}
+
+/// The last writer whose `adopt-<n>` or `sync-<n>` events `herd`'s log holds:
+/// its publisher, which is the authority itself when this is `None`.
 pub fn last_publisher(log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
     last_publisher_through(log, herd, u64::MAX)
 }
@@ -1841,31 +1918,84 @@ fn last_publisher_through(
     Ok(newest_first.find_map(|e| Writer::publishing(&e.write_id)))
 }
 
-/// Each herd's last publisher, kept with how far its log was read for it, so
+/// Each herd's publishers, kept with how far its log was read for them, so
 /// asking again reads only what came since. A compaction that dropped the
-/// events naming it keeps the one last known.
-#[derive(Default)]
-pub struct LastPublishers(Mutex<BTreeMap<String, (u64, Option<Writer>)>>);
+/// events naming them keeps those known.
+pub struct LastPublishers {
+    known: Mutex<BTreeMap<String, Known>>,
+    /// How long a herd found to be another's is left unread.
+    reread_after: Duration,
+}
+
+struct Known {
+    published: History,
+    read_at: Instant,
+}
+
+impl Default for LastPublishers {
+    fn default() -> Self {
+        LastPublishers {
+            known: Mutex::default(),
+            reread_after: Duration::from_secs(60),
+        }
+    }
+}
 
 impl LastPublishers {
-    /// As [`last_publisher`], but still the one last known once compaction drops its events.
-    fn last(&self, log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
-        let mut known = self.0.lock().unwrap();
-        let (cursor, publisher) = known.get(herd).cloned().unwrap_or_default();
-        let events = match log.read_after(herd, cursor) {
+    /// Who published `herd`, as its log says now.
+    pub(crate) fn history(&self, log: &dyn HerdLog, herd: &str) -> Result<History, LogError> {
+        self.history_through(log, herd, u64::MAX)
+    }
+
+    /// As [`Self::history`], reading the log only when it wasn't read through event `seq` yet.
+    pub(crate) fn history_through(
+        &self,
+        log: &dyn HerdLog,
+        herd: &str,
+        seq: u64,
+    ) -> Result<History, LogError> {
+        let mut known = self.known.lock().unwrap();
+        let kept = known.get(herd).map(|known| known.published.clone());
+        let mut published = kept.unwrap_or_default();
+        if published.through >= seq {
+            return Ok(published);
+        }
+        let events = match log.read_after(herd, published.through) {
             Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
-            Err(LogError::UnknownHerd(_)) => return Ok(None),
+            // Another log than the one read before.
+            Err(LogError::CursorAhead { .. }) => {
+                published = History::default();
+                match log.read_after(herd, 0) {
+                    Err(LogError::CursorCompacted { compacted, .. }) => {
+                        log.read_after(herd, compacted)
+                    }
+                    read => read,
+                }
+            }
+            Err(LogError::UnknownHerd(_)) => return Ok(History::default()),
             read => read,
         }?;
-        let Some(last) = events.last() else {
-            return Ok(publisher);
+        events.iter().for_each(|event| published.read(event));
+        let read = Known {
+            published: published.clone(),
+            read_at: Instant::now(),
         };
-        let mut newest_first = events.iter().rev();
-        let publisher = newest_first
-            .find_map(|e| Writer::publishing(&e.write_id))
-            .or(publisher);
-        known.insert(herd.into(), (last.seq, publisher.clone()));
-        Ok(publisher)
+        known.insert(herd.into(), read);
+        Ok(published)
+    }
+
+    /// Takes in `event` of `herd`'s log, followed elsewhere, when it is the next unread one.
+    pub(crate) fn followed(&self, herd: &str, event: &Event) {
+        if let Some(known) = self.known.lock().unwrap().get_mut(herd)
+            && event.seq == known.published.through + 1
+        {
+            known.published.read(event);
+        }
+    }
+
+    /// As [`last_publisher`], but still the one last known once compaction drops its events.
+    fn last(&self, log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
+        Ok(self.history(log, herd)?.last().cloned())
     }
 
     /// The device that publishes `herd` to `log`, `None` when the authority
@@ -1878,14 +2008,18 @@ impl LastPublishers {
     }
 
     /// Whether `herd` is another writer's than `writer`, who leaves it to
-    /// them: by [`publisher_of`]'s rule, so whoever runs its requests is the
-    /// one whose answers count. A herd found to be another's isn't read again
-    /// until [`Self::forget`], since each read of a remote log is a connection.
+    /// them: by [`last_publisher`]'s rule, so whoever runs its requests is the
+    /// one whose answers count. A herd found to be another's is read again only
+    /// once a minute or after [`Self::forget`], since each read of a remote
+    /// log is a connection. The minute catches one that was this writer's in
+    /// between, defined and removed faster than its caller looks.
     pub fn others(&self, writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
-        let known = self.0.lock().unwrap().get(herd).cloned();
-        if let Some((_, Some(publisher))) = known
-            && publisher != *writer
-        {
+        let anothers = |known: &Known| {
+            let publisher = known.published.last();
+            publisher.is_some_and(|publisher| publisher != writer)
+                && known.read_at.elapsed() < self.reread_after
+        };
+        if self.known.lock().unwrap().get(herd).is_some_and(anothers) {
             return Ok(true);
         }
         let publisher = self.last(log, herd)?.unwrap_or(Writer::Authority);
@@ -1893,18 +2027,15 @@ impl LastPublishers {
     }
 
     /// Reads `herd`'s log again from its start when next asked: for a herd
-    /// defined here, the only kind that can turn from another's into this writer's.
+    /// defined here, which turns from another's into this writer's.
     pub fn forget(&self, herd: &str) {
-        self.0.lock().unwrap().remove(herd);
+        self.known.lock().unwrap().remove(herd);
     }
 
     /// Whether `writer` was the last to publish `herd` when last asked.
     pub fn known_own(&self, writer: &Writer, herd: &str) -> bool {
-        let known = self.0.lock().unwrap();
-        known
-            .get(herd)
-            .and_then(|(_, publisher)| publisher.as_ref())
-            == Some(writer)
+        let known = self.known.lock().unwrap();
+        known.get(herd).and_then(|known| known.published.last()) == Some(writer)
     }
 }
 
@@ -4289,7 +4420,7 @@ mod tests {
 
     /// `log`, failing its next `failures` reads after an event with `error`.
     /// One from cursor 0 succeeds, since [`send`] makes one through
-    /// [`publisher_of`] before it follows, and would end there if it failed.
+    /// [`LastPublishers::history`] before it follows, and would end there if it failed.
     struct FailingReads {
         log: Arc<InProcessLog>,
         failures: std::sync::atomic::AtomicU32,
@@ -6330,6 +6461,166 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_a_host_gave_before_its_first_publish_counts_once_it_has_published() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        publishes_alpha(&host, "desktop-adopt-1", false);
+        host.send("alpha", "phone-1", tell("answered"));
+        host.send("alpha", "laptop-done-2", answered_by("laptop", 2));
+        publishes_alpha(&host, "laptop-sync-4", false);
+        publishes_alpha(&host, "desktop-sync-5", false);
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(prompted(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_third_host_counts_the_answer_of_any_host_since_the_request_was_sent() {
+        for (case, answered_after_the_third_published) in [("while", false), ("after", true)] {
+            let host = Host::new();
+            let remote = Remote::over(&host);
+            publishes_alpha(&host, "laptop-adopt-1", false);
+            host.send("alpha", "phone-1", tell("answered"));
+            publishes_alpha(&host, "tower-sync-3", false);
+            if answered_after_the_third_published {
+                publishes_alpha(&host, "desktop-sync-4", false);
+            }
+            host.send("alpha", "tower-done-2", answered_by("tower", 2));
+            publishes_alpha(&host, "desktop-sync-6", false);
+            assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+            assert_eq!(prompted(&host), Vec::<String>::new(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_published_before_a_request_was_sent_but_not_since_answers_nothing() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        publishes_alpha(&host, "laptop-adopt-1", false);
+        publishes_alpha(&host, "desktop-sync-2", false);
+        host.send("alpha", "phone-1", tell("unanswered"));
+        host.send("alpha", "laptop-done-3", answered_by("laptop", 3));
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(prompted(&host), ["unanswered"]);
+    }
+
+    #[test]
+    fn an_answer_not_yet_sent_goes_out_though_another_host_publishes_the_herd_now() {
+        for restarted in [false, true] {
+            let host = Host::new();
+            let remote = Remote::over(&host);
+            let desk = remote_desk(&host);
+            publishes_alpha(&host, "desktop-adopt-1", false);
+            host.send("alpha", "phone-1", tell("once"));
+            let mut requests = hosting(&host);
+            remote.refuse_answers(Some("connection reset"));
+            assert_eq!(requests.pass(&remote, &desk).len(), 1);
+
+            undefines(&host, "alpha");
+            publishes_alpha(&host, "laptop-sync-3", false);
+            remote.refuse_answers(None);
+            if restarted {
+                requests = hosting(&host);
+            }
+            for _ in 0..2 {
+                assert_eq!(requests.pass(&remote, &desk), Vec::<String>::new());
+            }
+            let dones = host.dones("alpha");
+            let ids: Vec<&str> = dones.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids, ["desktop-done-2"], "restarted: {restarted}");
+
+            defines(&host, "alpha");
+            let laptop = Writer::Device("laptop".into());
+            let mut laptop = Requests::new(laptop, None);
+            assert_eq!(laptop.pass(&remote, &desk), Vec::<String>::new());
+            assert_eq!(prompted(&host), ["once"], "restarted: {restarted}");
+        }
+    }
+
+    #[test]
+    fn a_herd_defined_and_removed_again_between_two_passes_is_answered_without_a_restart() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        let desk = remote_desk(&host);
+        undefines(&host, "alpha");
+        publishes_alpha(&host, "laptop-adopt-1", false);
+        let mut requests = hosting(&host);
+        assert!(requests.pass(&remote, &desk).is_empty());
+
+        publishes_alpha(&host, "desktop-sync-2", false);
+        publishes_alpha(&host, "desktop-sync-3", true);
+        host.send("alpha", "phone-1", tell("hello"));
+        requests.publishers.reread_after = Duration::ZERO;
+        assert!(requests.pass(&remote, &desk).is_empty());
+        assert_eq!(host.dones("alpha").len(), 1);
+    }
+
+    #[test]
+    fn a_herd_taken_over_here_is_known_as_this_hosts_at_the_next_pass() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        let desk = remote_desk(&host);
+        undefines(&host, "alpha");
+        publishes_alpha(&host, "laptop-adopt-1", false);
+        let mut requests = hosting(&host);
+        assert!(requests.pass(&remote, &desk).is_empty());
+
+        defines(&host, "alpha");
+        publishes_alpha(&host, "desktop-sync-2", false);
+        assert!(requests.pass(&remote, &desk).is_empty());
+        undefines(&host, "alpha");
+        publishes_alpha(&host, "desktop-sync-3", true);
+        host.send("alpha", "phone-1", tell("hello"));
+        assert!(requests.pass(&remote, &desk).is_empty());
+        assert_eq!(host.dones("alpha").len(), 1);
+    }
+
+    #[test]
+    fn a_restart_after_compaction_still_knows_who_published_the_herd_at_its_place() {
+        let host = Host::new();
+        let remote = Remote::over(&host);
+        publishes_alpha(&host, "laptop-adopt-1", false);
+        host.send("alpha", "phone-1", tell("first"));
+        host.send("alpha", "phone-2", tell("answered late"));
+        publishes_alpha(&host, "desktop-sync-4", false);
+        remote.refuse_answers(Some("connection reset"));
+        assert_eq!(hosting(&host).pass(&remote, &remote_desk(&host)).len(), 1);
+        assert_eq!(prompted(&host), ["first"]);
+
+        host.send("alpha", "laptop-done-3", answered_by("laptop", 3));
+        host.log.compact("alpha", 2).unwrap();
+        remote.refuse_answers(None);
+        assert!(hosting(&host).pass(&remote, &remote_desk(&host)).is_empty());
+        assert_eq!(prompted(&host), ["first"]);
+    }
+
+    #[test]
+    fn a_sender_hears_the_answer_of_a_host_that_took_the_herd_over_since() {
+        let take_over = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        let answer = answered_by("laptop", 2);
+        let published = ("laptop-sync-3", take_over);
+        let done = ("laptop-done-2", answer);
+        for events in [
+            [published.clone(), done.clone()],
+            [done.clone(), published.clone()],
+        ] {
+            let host = Host::new();
+            publishes_alpha(&host, "desktop-adopt-1", false);
+            let request = Request::Resume;
+            let follow = |herd: &str, seq: u64| {
+                for (write_id, body) in &events {
+                    host.send(herd, write_id, body.clone());
+                }
+                host.follows()(herd, seq)
+            };
+            let wait = Duration::from_secs(10);
+            let sent = send(
+                &*host.log, &follow, "alpha", "phone-1", &request, None, wait,
+            );
+            assert_eq!(sent.unwrap().message, "not run", "{events:?}");
+        }
+    }
+
+    #[test]
     fn a_place_an_earlier_loopherd_kept_names_no_publisher_so_the_log_is_read_for_it() {
         let host = Host::new();
         let remote = Remote::over(&host);
@@ -6375,10 +6666,11 @@ mod tests {
         log.append("gamma", write_id, defined).unwrap();
     }
 
-    /// Asserts that `publisher_of` names `publisher`, and that of `serve`
+    /// Asserts that `last_publisher` names `publisher`, and that of `serve`
     /// and two devices only it finds the herd to be its own.
     fn assert_published_by(log: &InProcessLog, publishers: &LastPublishers, publisher: &Writer) {
-        assert_eq!(publisher_of(log, "gamma").unwrap(), *publisher);
+        let last = last_publisher(log, "gamma").unwrap();
+        assert_eq!(last.unwrap_or(Writer::Authority), *publisher);
         let device = |name: &str| Writer::Device(name.into());
         for writer in [Writer::Authority, device("desktop"), device("laptop")] {
             let others = publishers.others(&writer, log, "gamma").unwrap();

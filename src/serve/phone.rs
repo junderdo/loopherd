@@ -12,7 +12,7 @@ use super::socket::Hosts;
 use super::trust::{Holder, Role, Trust};
 use crate::herd_log::{Appended, HerdLog, LogError, Snapshot};
 use crate::herd_state::mailboxes::{self, Asks};
-use crate::host_loop::requests::{Answerer, LastPublishers, Request, Writer, answers};
+use crate::host_loop::requests::{Awaited, LastPublishers, Request, Writer};
 use crate::keeper::Roster;
 use crate::shepherd_mail;
 
@@ -266,7 +266,7 @@ pub fn request(
     Ok(json!({"seq": seq, "duplicate": duplicate}))
 }
 
-/// The authority's answer to request `seq`, waiting up to [`LONG_POLL`] for it; `{"done": null}` if none came.
+/// The answer the herd's host gave request `seq`, as its runner counts it, waiting up to [`LONG_POLL`] for it; `{"done": null}` if none came.
 pub fn answer(
     log: &dyn HerdLog,
     publishers: &LastPublishers,
@@ -274,11 +274,13 @@ pub fn answer(
     seq: u64,
 ) -> Result<Value, Failure> {
     let deadline = Instant::now() + LONG_POLL;
-    let device = publishers.device(log, herd).map_err(log_failure)?;
-    let host = Answerer::Publisher(device.map_or(Writer::Authority, Writer::Device));
+    let published = publishers.history(log, herd).map_err(log_failure)?;
+    let mut awaited = Awaited::new(seq, None, published);
+    let mut read = seq;
     loop {
-        let events = log.read_after(herd, seq).map_err(log_failure)?;
-        if let Some(done) = events.iter().find(|e| answers(e, seq, &host)) {
+        let events = log.read_after(herd, read).map_err(log_failure)?;
+        read = events.last().map_or(read, |last| last.seq);
+        if let Some(done) = events.iter().find_map(|e| awaited.hear(e)) {
             return Ok(
                 json!({"done": {"code": done.body["code"], "message": done.body["message"]}}),
             );
