@@ -181,6 +181,11 @@ impl LogError {
         )
     }
 
+    /// Whether a new connection may get past it, as after one that was lost.
+    pub fn may_pass(&self) -> bool {
+        matches!(self, LogError::Transport(_) | LogError::Undecodable(_))
+    }
+
     /// Whether the authority refused the write as one this device may not make.
     pub fn forbidden(&self) -> bool {
         matches!(self, LogError::Transport(message) if message.starts_with("forbidden:"))

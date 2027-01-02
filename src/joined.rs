@@ -3,7 +3,9 @@
 //! to the desktop.
 
 mod copies;
+mod new_herds;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read as _, Write};
@@ -41,11 +43,15 @@ use crate::replace::{REPLACE_DENIED_WAIT, retry_denied};
 use crate::report::{Body, Entry, FileMailboxes, Filter, Mailbox, Mailboxes, Marks, Pending, Read};
 use crate::report::{MailboxVersion, SinceHandoff, Skipped};
 use crate::serve::TokenHidden;
+use crate::serve::{RECONNECT_BACKOFF, RECONNECT_TRIES};
 use crate::shepherd_inbox::{Claimed, Printed};
 use crate::shepherd_mail;
 use crate::shepherd_resume::FileShepherd;
 use crate::status::{Format, Output, Shown};
 use crate::watch::{LeadWatches, NoStarts, WatchLocks, line};
+
+pub use new_herds::LOOK_EVERY;
+use new_herds::NewHerds;
 
 /// The herd's host keeps this; a joined machine only reads it.
 fn on_the_host(what: &str) -> anyhow::Error {
@@ -934,6 +940,11 @@ fn catch_up(
     }
 }
 
+/// Whether `e` is the authority's answer that it has no such herd.
+fn is_gone(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(LogError::UnknownHerd(_)))
+}
+
 /// Whether `state` is a fold's from before it held the loop lines.
 fn folded_without_loop(state: &Value) -> bool {
     state.is_object() && state["loop"].is_null()
@@ -960,6 +971,8 @@ pub struct JoinedAuthority {
     gates: FoldGates,
     /// [`crate::herd_log::Listing::published_by_you`], as last synced.
     published_by_you: Option<BTreeSet<String>>,
+    /// [`crate::herd_log::Listing::self_hosted`], as last synced.
+    self_hosted: bool,
 }
 
 impl JoinedAuthority {
@@ -989,6 +1002,7 @@ impl JoinedAuthority {
             locks: HostLocks,
             gates: FoldGates::default(),
             published_by_you: None,
+            self_hosted: false,
             log,
         }
     }
@@ -1099,45 +1113,115 @@ impl JoinedAuthority {
     /// the cursors, and brings the mailboxes' copy in step. Returns a
     /// warning when only the time of the sync couldn't be saved.
     pub fn sync(&mut self) -> Result<Option<String>> {
+        let unsaved = self.sync_listed(None)?;
+        self.rebuild(&mut |_, e| Err(e))?;
+        Ok(unsaved)
+    }
+
+    /// Syncs for a watch, and returns what it is to warn of. Its first start
+    /// reads every herd, as [`JoinedAuthority::sync`] does. One begun anew reads
+    /// only those the watch before it read, so that it starts no other partway
+    /// through its first publish, and goes on wherever that watch would have: it
+    /// rides out a lost connection as long as a follow does, and leaves out a
+    /// record it can't read.
+    pub fn sync_for_watch(&mut self, handover: &mut Handover) -> Result<Vec<String>> {
+        let Some(read) = handover.read.clone() else {
+            let unsaved = self.sync()?;
+            handover.read = Some(self.herds.keys().cloned().collect());
+            return Ok(unsaved.into_iter().collect());
+        };
+        let mut tries = 0;
+        let unsaved = loop {
+            let synced = self.sync_listed(Some(&read));
+            let passing =
+                |e: &anyhow::Error| (e.downcast_ref::<LogError>()).is_some_and(LogError::may_pass);
+            match synced {
+                Err(e) if tries < RECONNECT_TRIES && passing(&e) => {
+                    tries += 1;
+                    std::thread::sleep(RECONNECT_BACKOFF * tries);
+                }
+                synced => break synced?,
+            }
+        };
+        let mut warnings: Vec<String> = unsaved.into_iter().collect();
+        self.rebuild(&mut |herd, e| {
+            let why =
+                format!("warning: the watch goes on over {herd} without what it can't read: {e:#}");
+            warnings.extend(handover.untold(herd, why));
+            Ok(())
+        })?;
+        handover.read = Some(self.herds.keys().cloned().collect());
+        Ok(warnings)
+    }
+
+    /// Catches up each herd the authority lists, or those of them in `only`.
+    fn sync_listed(&mut self, only: Option<&BTreeSet<String>>) -> Result<Option<String>> {
         let log = self.log()?;
         let listing = log.listing().context("list the authority's herds")?;
         self.place.forget_unlisted(&listing.herds)?;
+        self.self_hosted = listing.self_hosted;
         let mut herds = BTreeMap::new();
         for herd in listing.herds {
-            if !self.place.takes(&herd) {
+            if !self.place.takes(&herd) || only.is_some_and(|only| !only.contains(&herd)) {
                 continue;
             }
-            let stored = self.herds.remove(&herd).or_else(|| self.place.load(&herd));
-            let known = stored.as_ref().and_then(|synced| synced.publisher.clone());
-            let whole = stored.as_ref().filter(|s| !folded_without_loop(&s.state));
-            let before = whole.map(Synced::version);
-            let read = || format!("read {herd} from the authority");
-            let (mut synced, events) = catch_up(&*log, &herd, stored).with_context(read)?;
-            if synced.publisher.is_none() {
-                let found = requests::last_publisher(&*log, &herd).with_context(read)?;
-                // A compaction may have dropped the events that named it.
-                synced.publisher = found.or(known);
-            }
-            synced.self_hosted = listing.self_hosted;
-            // First, as these events aren't read again once the cursor is saved.
-            self.place.copy_mailboxes(&events, &synced)?;
-            // `loopherd host` syncs every second, and a state may take 9 MiB.
-            let saved = || self.place.saved_cursor(&herd) == Some(synced.cursor);
-            if before != Some(synced.version()) || !saved() {
-                self.place.save(&herd, &synced)?;
-            }
-            herds.insert(herd, synced);
+            match self.sync_herd(&*log, &herd) {
+                Ok((synced, _)) => herds.insert(herd, synced),
+                // Unshared since it was listed.
+                Err(e) if only.is_some() && is_gone(&e) => None,
+                Err(e) => return Err(e),
+            };
         }
         self.herds = herds;
         self.published_by_you = listing.published_by_you;
-        let unsaved = self.place.save_synced(SystemTime::now()).err().map(|e| {
+        Ok(self.place.save_synced(SystemTime::now()).err().map(|e| {
             format!(
                 "warning: the time of this sync isn't saved, so an offline `status` \
                  shows an older one: {e:#}"
             )
+        }))
+    }
+
+    /// Catches `herd` up from its stored cursor, saves that, and brings its
+    /// mailboxes' copy in step; returns it with the events that took.
+    fn sync_herd(&mut self, log: &dyn HerdLog, herd: &str) -> Result<(Synced, Vec<Event>)> {
+        let stored = self.herds.remove(herd).or_else(|| self.place.load(herd));
+        let known = stored.as_ref().and_then(|synced| synced.publisher.clone());
+        let whole = stored.as_ref().filter(|s| !folded_without_loop(&s.state));
+        let before = whole.map(Synced::version);
+        let read = || format!("read {herd} from the authority");
+        let (mut synced, events) = catch_up(log, herd, stored).with_context(read)?;
+        if synced.publisher.is_none() {
+            let found = requests::last_publisher(log, herd).with_context(read)?;
+            // A compaction may have dropped the events that named it.
+            synced.publisher = found.or(known);
+        }
+        synced.self_hosted = self.self_hosted;
+        // First, as these events aren't read again once the cursor is saved.
+        self.place.copy_mailboxes(&events, &synced)?;
+        // `loopherd host` syncs every second, and a state may take 9 MiB.
+        let saved = || self.place.saved_cursor(herd) == Some(synced.cursor);
+        if before != Some(synced.version()) || !saved() {
+            self.place.save(herd, &synced)?;
+        }
+        Ok((synced, events))
+    }
+
+    /// [`JoinedAuthority::sync`] of `herd` alone, which the last one may not
+    /// have listed; returns the events since it was last read.
+    fn sync_one(&mut self, herd: &str) -> Result<Vec<Event>> {
+        let log = self.log()?;
+        let (synced, events) = self.sync_herd(&*log, herd)?;
+        self.herds.insert(herd.to_string(), synced);
+        let rebuilt = self.rebuild(&mut |of, e| match of == herd {
+            true => Err(e),
+            false => Ok(()),
         });
-        self.rebuild()?;
-        Ok(unsaved)
+        if let Err(e) = rebuilt {
+            self.herds.remove(herd);
+            return Err(e);
+        }
+        Ok(events)
     }
 
     /// Syncs, or in a sandbox that hides this machine's token reads the
@@ -1193,7 +1277,7 @@ impl JoinedAuthority {
             return Ok(None);
         };
         self.herds = self.place.saved()?;
-        self.rebuild()?;
+        self.rebuild(&mut |_, e| Err(e))?;
         Ok(Some(synced))
     }
 
@@ -1243,8 +1327,8 @@ impl JoinedAuthority {
         away
     }
 
-    fn rebuild(&mut self) -> Result<()> {
-        let folded = Folded::of(&self.herds, None)?;
+    fn rebuild(&mut self, unreadable: &mut Unreadable) -> Result<()> {
+        let folded = Folded::of(&self.herds, None, unreadable)?;
         self.ledger = FoldLedger {
             entries: folded.ledger,
             panes: folded.panes,
@@ -1373,12 +1457,19 @@ struct Folded {
     gates: FoldGates,
 }
 
+/// Told of a herd's ledger record that can't be read, which is left out unless this fails.
+type Unreadable<'a> = dyn FnMut(&str, anyhow::Error) -> Result<()> + 'a;
+
 impl Folded {
     /// `herds`' folds. A record naming no host is on its herd's publisher's
     /// device, and stays without one in a herd `serve` publishes. With
     /// `home`, a prompt file is also found by its `prompt_file` with `~`
     /// expanded to it, as an `add` here asks for it.
-    fn of(herds: &BTreeMap<String, Synced>, home: Option<&Path>) -> Result<Folded> {
+    fn of(
+        herds: &BTreeMap<String, Synced>,
+        home: Option<&Path>,
+        unreadable: &mut Unreadable,
+    ) -> Result<Folded> {
         let mut ledger = BTreeMap::new();
         let mut paused = BTreeMap::new();
         let mut definitions = BTreeMap::new();
@@ -1393,8 +1484,15 @@ impl Folded {
             }
             let state = &synced.state;
             for (name, record) in state["ledger"].as_object().into_iter().flatten() {
-                let mut record: AgentRecord = serde_json::from_value(record.clone())
-                    .with_context(|| format!("{herd}'s ledger record for {name}"))?;
+                let record = serde_json::from_value(record.clone())
+                    .with_context(|| format!("{herd}'s ledger record for {name}"));
+                let mut record: AgentRecord = match record {
+                    Ok(record) => record,
+                    Err(e) => {
+                        unreadable(herd, e)?;
+                        continue;
+                    }
+                };
                 record.host = record.host.or_else(|| publisher.map(str::to_string));
                 ledger.insert(name.clone(), record);
             }
@@ -1519,7 +1617,7 @@ pub struct Fold {
     pub herds: Arc<dyn Herds>,
     pub paused: Arc<dyn Paused + Send>,
     pub gates: Arc<dyn Gates + Send>,
-    /// Every member's record, each naming its host.
+    /// The record of each of the [`Members`] asked for, naming its host.
     pub members: BTreeMap<String, AgentRecord>,
 }
 
@@ -1565,11 +1663,19 @@ impl Place {
 
     /// Each herd's fold as this machine last saved it, read without the
     /// network. A record naming no host is on its herd's publisher's device,
-    /// or on `authority_host` in a herd `serve` publishes.
-    pub fn fold(&self, authority_host: &str, home: &Path) -> Result<Fold> {
+    /// or on `authority_host` in a herd `serve` publishes. One that can't be
+    /// read fails only who asks for every host's `members`.
+    pub fn fold(&self, authority_host: &str, home: &Path, members: Members) -> Result<Fold> {
         let herds = self.saved()?;
-        let mut folded = Folded::of(&herds, Some(home))?;
-        let mut members = folded.ledger;
+        let every = members == Members::Every;
+        let mut folded = Folded::of(&herds, Some(home), &mut |_, e| match every {
+            true => Err(e),
+            false => Ok(()),
+        })?;
+        let mut members = match every {
+            true => folded.ledger,
+            false => BTreeMap::new(),
+        };
         for record in members.values_mut() {
             record
                 .host
@@ -1626,10 +1732,7 @@ pub fn hosting(
     members: Members,
 ) -> Result<EmbeddedAuthority> {
     let place = Place::of(dirs.state, dirs.config, Some(key));
-    let mut fold = place.fold(url_host(url), dirs.home)?;
-    if members == Members::Own {
-        fold.members.clear();
-    }
+    let fold = place.fold(url_host(url), dirs.home, members)?;
     Ok(EmbeddedAuthority::hosting(dirs.state, dirs.config, fold).joined_at(&place))
 }
 
@@ -2714,6 +2817,40 @@ pub struct Watcher<'a> {
     pub roster: Option<&'a Roster>,
     /// Lines of this machine's own the watch is to say, asked as it starts and while it is idle.
     pub own_lines: Option<&'a dyn Fn() -> Vec<String>>,
+    /// How often it asks for herds first shared since it began, which a
+    /// shepherd's watch given no herds takes up.
+    pub look_every: Duration,
+    /// What the watch this one goes on from left, and where it leaves its own.
+    pub handover: Option<&'a RefCell<Handover>>,
+}
+
+/// A herd's `request.done` that doesn't count so far: it does once its writer
+/// publishes the herd.
+type EarlyAnswer = (String, Event);
+
+/// What one watch leaves the next begun in its place, however it ended.
+#[derive(Default)]
+pub struct Handover {
+    /// The shepherd whose watch it is, once told. A herd shared since may leave
+    /// another start unable to tell.
+    pub shepherd: Option<String>,
+    /// The herds it read, its shepherd's or not; `None` for a watch that takes
+    /// up no others, which reads all there are. What else the authority lists is
+    /// new, so it may be partway through its first publish.
+    read: Option<BTreeSet<String>>,
+    /// The answers read that don't count, or whose lines aren't marked read.
+    /// The saved cursor may be past them.
+    early: Vec<EarlyAnswer>,
+    /// What was last said of each herd that can't be read.
+    told: BTreeMap<String, String>,
+}
+
+impl Handover {
+    /// `why` `herd` can't be read, unless that was the last thing said of it.
+    fn untold(&mut self, herd: &str, why: String) -> Option<String> {
+        let told = self.told.insert(herd.to_string(), why.clone());
+        (told.as_ref() != Some(&why)).then_some(why)
+    }
 }
 
 /// How a joined watch ended.
@@ -2752,7 +2889,8 @@ const IDLE_POLL: Duration = Duration::from_secs(2);
 /// Follows `herds`, every herd on the authority when empty, from the
 /// watcher's cursor, until a member's report, stop, block or gone,
 /// a pane herdr shows blocked or gone, or a finished request wakes it, or
-/// `timeout` passes, or its shepherd's herds change. A herd it watches for the first time starts
+/// `timeout` passes, or its shepherd's herds change, as when one is first
+/// shared. A herd it watches for the first time starts
 /// from now, or for a lead from this machine's shepherd's cursor. A watch
 /// with nothing to print moves the cursor past what it read.
 pub fn watch(
@@ -2764,7 +2902,17 @@ pub fn watch(
     mut restarts: Option<&mut OwnRestarts>,
     mut claims: Option<&mut ClaimMessages>,
 ) -> Result<Ended> {
-    if let Some(warning) = authority.sync()? {
+    let first = RefCell::default();
+    let mut handover = watcher.handover.unwrap_or(&first).borrow_mut();
+    let looks = watcher.lead.is_none() && herds.is_empty();
+    if !looks {
+        handover.read = None;
+    }
+    let warnings = match looks {
+        true => authority.sync_for_watch(&mut handover)?,
+        false => authority.sync()?.into_iter().collect(),
+    };
+    for warning in warnings {
         eprintln!("loopherd watch: {warning}");
     }
     // Only another machine's shepherd can revive that machine's lead.
@@ -2837,8 +2985,11 @@ pub fn watch(
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut caught_up = BTreeSet::new();
     let publishers = requests::LastPublishers::default();
-    // Answers that don't count so far: one does once its writer publishes the herd.
-    let mut early: Vec<(String, Event)> = vec![];
+    // One past the cursor is read again, and a herd no longer its own isn't read.
+    (handover.early).retain(|(herd, done)| started.get(herd).is_some_and(|from| done.seq <= *from));
+    // Those that have come to count, kept until the wake they are in is marked read.
+    let mut counted = BTreeSet::new();
+    let mut new_herds = looks.then(|| NewHerds::look(log.clone(), watcher.look_every));
     // The host of each request followed or read here, so its answer needs no more reads of the log.
     let mut followed: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
     let mut lines = vec![];
@@ -2901,6 +3052,18 @@ pub fn watch(
             if saved != read {
                 cursors.save_all(&read)?;
                 saved = read.clone();
+            }
+            let mut warn = |why: &str| eprintln!("loopherd watch: {why}");
+            let settled = (new_herds.as_mut()).map_or(vec![], |new| {
+                new.settled(authority, &scope.place, &mut handover, &mut warn)
+            });
+            for herd in settled {
+                let synced = &authority.states()[&herd];
+                folds.insert(herd.clone(), synced.state.clone());
+                // Kept now, so nothing is missed until the watch begun anew reads it.
+                if scope.among(&folds).contains(&herd) {
+                    cursors.load_or_start(&herd, synced.cursor)?;
+                }
             }
             if scope.moved(&folds) {
                 return Ok(Ended::Rescoped);
@@ -2973,14 +3136,14 @@ pub fn watch(
                 }
                 publishers.followed(&herd, &event);
                 if requests::Writer::publishing(&event.write_id).is_some() {
-                    early.retain(|(of, done)| {
-                        let counts = *of == herd
-                            && answered(&*log, of, done, event.seq, &mut followed, &publishers);
-                        if counts {
+                    for (of, done) in handover.early.iter().filter(|(of, _)| *of == herd) {
+                        if !counted.contains(&(of.clone(), done.seq))
+                            && answered(&*log, of, done, event.seq, &mut followed, &publishers)
+                        {
+                            counted.insert((of.clone(), done.seq));
                             lines.extend(wake_lines(of, &done.body));
                         }
-                        !counts
-                    });
+                    }
                 }
                 let counts = woken.is_empty()
                     || event.body["kind"] != "request.done"
@@ -2988,7 +3151,7 @@ pub fn watch(
                 let request = event.body["request"].as_u64();
                 let asked = request.and_then(|seq| followed.get(&(herd.clone(), seq)));
                 if !counts && asked.is_some_and(Option::is_none) {
-                    early.push((herd.clone(), event.clone()));
+                    handover.early.push((herd.clone(), event.clone()));
                 }
                 if counts {
                     if watcher.lead.is_none()
@@ -3023,9 +3186,8 @@ pub fn watch(
             }
             Ok(Followed::Restarted(snapshot)) => {
                 leads.restart(&herd, &snapshot.state["ledger"]);
-                if let Some(warning) = authority.sync()? {
-                    eprintln!("loopherd watch: {warning}");
-                }
+                // It alone, as a herd first shared since is for `new_herds` to read.
+                authority.sync_one(&herd)?;
                 folds.insert(herd.clone(), snapshot.state.clone());
                 tell_open(&folds);
                 let passed = read[&herd].min(snapshot.cursor.saturating_sub(1));
@@ -3506,7 +3668,7 @@ mod tests {
         let hosting = EmbeddedAuthority::hosting(
             root.path(),
             root.path(),
-            place.fold("desk", root.path()).unwrap(),
+            place.fold("desk", root.path(), Members::Every).unwrap(),
         );
         assert!(hosting.paused().read("alpha").pause().is_none());
 
@@ -3639,7 +3801,9 @@ mod tests {
     }
 
     fn hosts_in_fold(state: &Path) -> BTreeMap<String, Option<String>> {
-        let fold = Place::new(state, &PIN).fold("desk.lan", state).unwrap();
+        let fold = Place::new(state, &PIN)
+            .fold("desk.lan", state, Members::Every)
+            .unwrap();
         let members = fold.members.into_iter();
         members.map(|(name, r)| (name, r.host)).collect()
     }
@@ -3665,6 +3829,26 @@ mod tests {
         let to_publisher = Some(("alpha".to_string(), None));
         assert_eq!(joined.addressee("lap-1"), to_publisher);
         assert_eq!(joined.addressee("nobody"), None);
+    }
+
+    #[test]
+    fn a_followed_record_that_cant_be_read_fails_only_who_reads_every_hosts_members() {
+        let log = InProcessLog::new(herd_state::fold);
+        let unreadable = json!({"kind": "ledger.member_set", "member": "b-1", "record": 7});
+        log.append("beta", "desk-adopt-1", unreadable).unwrap();
+        let root = TempDir::new().unwrap();
+        let dir = root.path();
+        let mut joined = JoinedAuthority::new(Arc::new(log), dir, &PIN);
+        assert!(joined.sync().is_err());
+
+        let dirs = Dirs {
+            state: dir,
+            config: dir,
+            home: dir,
+        };
+        let hosting = |members| super::hosting(dirs, &PIN, "https://desk.lan:7443", members);
+        assert!(hosting(Members::Own).is_ok());
+        assert!(hosting(Members::Every).is_err());
     }
 
     #[test]
@@ -4605,6 +4789,8 @@ mod watch_tests {
         open: None,
         roster: None,
         own_lines: None,
+        look_every: Duration::from_millis(10),
+        handover: None,
     };
 
     #[test]
@@ -4699,14 +4885,8 @@ mod watch_tests {
             }
         });
         let on_the_phone = Watcher {
-            lead: None,
             here: Some("phone"),
-            herd_host: "desktop",
-            shepherd: None,
-            config: None,
-            open: None,
-            roster: None,
-            own_lines: None,
+            ..ON_THE_LAPTOP
         };
 
         let mut joined = desktop.joined(state.path());
@@ -5293,6 +5473,511 @@ mod watch_tests {
             let ended = super::watch(&mut joined, follows, &[], timeout, &watcher, None, None);
             assert!(matches!(ended.unwrap(), Ended::Rescoped));
         });
+    }
+
+    /// The lines that wake the default shepherd's watch on the laptop, begun
+    /// anew each time its herds change, as its callers do.
+    fn woken(desktop: &Desktop, state: &Path, config: &Path) -> Vec<String> {
+        woken_by(desktop.log.clone(), desktop.follows(), state, config)
+    }
+
+    /// [`woken`], reading the herds from `log` and following them by `follows`.
+    fn woken_by(
+        log: Arc<dyn HerdLog>,
+        follows: Arc<Follows>,
+        state: &Path,
+        config: &Path,
+    ) -> Vec<String> {
+        let handover = RefCell::default();
+        loop {
+            let mut joined = JoinedAuthority::new(log.clone(), state, &PIN).configured(config);
+            let minute = Some(Duration::from_secs(60));
+            let ended = going_on(&mut joined, follows.clone(), config, &handover, minute);
+            match ended.unwrap() {
+                Ended::Woke(wake) => {
+                    wake.mark_read(&mut |w| panic!("{w}")).unwrap();
+                    return wake.lines;
+                }
+                Ended::TimedOut => panic!("nothing woke it"),
+                Ended::Rescoped => {}
+            }
+        }
+    }
+
+    /// The default shepherd's watch on the laptop, going on from `handover`.
+    fn going_on(
+        joined: &mut JoinedAuthority,
+        follows: Arc<Follows>,
+        config: &Path,
+        handover: &RefCell<Handover>,
+        timeout: Option<Duration>,
+    ) -> Result<Ended> {
+        let watcher = Watcher {
+            shepherd: Some("shepherd"),
+            config: Some(config),
+            handover: Some(handover),
+            ..ON_THE_LAPTOP
+        };
+        super::watch(joined, follows, &[], timeout, &watcher, None, None)
+    }
+
+    /// A log that first asks `hook` before each listing, or read of the herd it is given.
+    struct Hooked<F> {
+        log: Arc<InProcessLog>,
+        hook: F,
+    }
+
+    impl<F> HerdLog for Hooked<F>
+    where
+        F: Fn(Option<&str>) -> Result<(), LogError> + Send + Sync,
+    {
+        fn append(
+            &self,
+            herd: &str,
+            id: &str,
+            body: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            self.log.append(herd, id, body)
+        }
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            (self.hook)(Some(herd))?;
+            self.log.read_after(herd, cursor)
+        }
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            (self.hook)(Some(herd))?;
+            self.log.snapshot(herd)
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            (self.hook)(None)?;
+            self.log.herds()
+        }
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    /// The first publish of `gamma`, one old report of `g-1`'s more at each
+    /// listing and each read of it, for as long as it is `going`.
+    #[derive(Default)]
+    struct Publish {
+        going: std::sync::atomic::AtomicBool,
+        sent: std::sync::Mutex<u64>,
+    }
+
+    impl Publish {
+        fn set(&self, going: bool) {
+            self.going.store(going, Ordering::SeqCst);
+        }
+
+        fn log(self: &Arc<Self>, desktop: &Desktop) -> Arc<dyn HerdLog> {
+            let (publish, log) = (self.clone(), desktop.log.clone());
+            let hook = move |herd: Option<&str>| {
+                let mut sent = publish.sent.lock().unwrap();
+                if publish.going.load(Ordering::SeqCst) && herd.is_none_or(|herd| herd == "gamma") {
+                    let body = match *sent {
+                        0 => defined(""),
+                        n => json!({
+                            "kind": "mailbox.appended", "member": "g-1", "index": n - 1,
+                            "entry": entry(Body::report(Kind::Question, &format!("old {n}?"))),
+                        }),
+                    };
+                    *sent += 1;
+                    log.append("gamma", &format!("desktop-adopt-{sent}"), body)?;
+                }
+                Ok(())
+            };
+            Arc::new(Hooked {
+                log: desktop.log.clone(),
+                hook,
+            })
+        }
+
+        fn sent(&self) -> u64 {
+            *self.sent.lock().unwrap()
+        }
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < until, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The laptop's shepherd's watch's place in `herd`'s log.
+    fn read_to(state: &Path, herd: &str) -> Option<u64> {
+        Place::new(state, &PIN).watch_cursors(None).load(herd)
+    }
+
+    /// Waits until the laptop's shepherd's watch has its place in `herd`'s log at `seq` or past it.
+    fn once_read(state: &Path, herd: &str, seq: u64) {
+        until(&format!("{herd} isn't read"), || {
+            read_to(state, herd).is_some_and(|read| read >= seq)
+        });
+    }
+
+    #[test]
+    fn a_waiting_watch_takes_up_a_herd_shared_since_if_its_followed_and_its_shepherds() {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        let state = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        let follow = "follow = [\"alpha\", \"anns\", \"beta\"]\n";
+        fs::write(config.path().join("config.toml"), follow).unwrap();
+        let lines = thread::scope(|scope| {
+            let watching = scope.spawn(|| woken(&desktop, state.path(), config.path()));
+            once_read(state.path(), "alpha", 1);
+            desktop.append("unfollowed", defined(""));
+            desktop.append("anns", defined("shepherd = \"ann\"\n"));
+            desktop.append("beta", defined(""));
+            let question = Body::report(Kind::Question, "from before?");
+            desktop.mailbox("beta", "b-1", 0, entry(question));
+            once_read(state.path(), "beta", 1);
+
+            desktop.pane("unfollowed", "u-1", "blocked");
+            desktop.pane("anns", "a-1", "blocked");
+            desktop.pane("beta", "b-1", "blocked");
+            watching.join().unwrap()
+        });
+
+        assert_eq!(lines, ["b-1 blocked (herd beta)"]);
+        let cursors = Place::new(state.path(), &PIN).watch_cursors(None);
+        assert_eq!(cursors.load("unfollowed"), None);
+        assert_eq!(cursors.load("anns"), None);
+    }
+
+    #[test]
+    fn taking_up_a_herd_leaves_out_another_still_in_its_first_publish() {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        let (state, config) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        fs::write(config.path().join("config.toml"), "").unwrap();
+        let publish = Arc::new(Publish::default());
+        let (log, follows) = (publish.log(&desktop), desktop.follows());
+        let followed = Arc::new(std::sync::Mutex::new(vec![]));
+        let noting = followed.clone();
+        let follows: Arc<Follows> = Arc::new(move |herd: &str, cursor: u64| {
+            noting.lock().unwrap().push(herd.to_string());
+            follows(herd, cursor)
+        });
+        let follows_it = |herd: &str| followed.lock().unwrap().iter().any(|h| h == herd);
+
+        let lines = thread::scope(|scope| {
+            let watching = scope.spawn(|| woken_by(log, follows, state.path(), config.path()));
+            once_read(state.path(), "alpha", 1);
+            publish.set(true);
+            desktop.append("beta", defined(""));
+            until("beta isn't taken up", || follows_it("beta"));
+            let sent = publish.sent();
+            until("gamma's publish stopped", || publish.sent() > sent + 5);
+            assert!(!follows_it("gamma"));
+            publish.set(false);
+            until("gamma isn't taken up", || follows_it("gamma"));
+            desktop.pane("gamma", "g-1", "blocked");
+            watching.join().unwrap()
+        });
+
+        assert_eq!(lines, ["g-1 blocked (herd gamma)"]);
+    }
+
+    /// Checks that the watch begun after one that read `alpha` and was ended
+    /// by `end` leaves out `gamma`, still in its first publish, and that
+    /// `gamma` was `arriving` by then unless it is only shared after.
+    fn leaves_out_gamma_after(
+        arriving: bool,
+        ended_as: fn(&Result<Ended>) -> bool,
+        end: impl Fn(&Desktop, &Path) + Sync,
+    ) {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        let (state, config) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        fs::write(config.path().join("config.toml"), "").unwrap();
+        let publish = Arc::new(Publish::default());
+        let log = publish.log(&desktop);
+        let inner = desktop.follows();
+        let follows: Arc<Follows> = Arc::new(move |herd: &str, cursor: u64| {
+            Box::new(Breaking(inner(herd, cursor))) as Box<dyn Follow>
+        });
+        let joined =
+            || JoinedAuthority::new(log.clone(), state.path(), &PIN).configured(config.path());
+        let watch = |handover: RefCell<Handover>, timeout: Duration| {
+            let (follows, timeout) = (follows.clone(), Some(timeout));
+            let ended = going_on(&mut joined(), follows, config.path(), &handover, timeout);
+            (ended, handover)
+        };
+        let place = Place::new(state.path(), &PIN);
+        let handover = thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let (ended, handover) = watch(RefCell::default(), Duration::from_secs(60));
+                assert!(ended_as(&ended));
+                handover
+            });
+            once_read(state.path(), "alpha", 1);
+            if arriving {
+                publish.set(true);
+                until("gamma isn't seen", || place.load("gamma").is_some());
+            }
+            end(&desktop, config.path());
+            first.join().unwrap()
+        });
+        publish.set(true);
+
+        let (ended, _) = watch(handover, Duration::from_millis(200));
+
+        if let Ok(Ended::Woke(wake)) = ended {
+            assert_eq!(wake.lines, ["a-1 blocked (herd alpha)"]);
+        }
+        assert!(publish.sent() > 0);
+        assert_eq!(read_to(state.path(), "gamma"), None);
+    }
+
+    /// Loses its connection for good once the herd's log says so.
+    struct Breaking(Box<dyn Follow>);
+
+    impl Follow for Breaking {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            match self.0.next()? {
+                Followed::Event(event) if event.body["kind"] == "broken" => {
+                    Err(LogError::Transport("connection reset".into()))
+                }
+                followed => Ok(followed),
+            }
+        }
+    }
+
+    fn give_alpha_to_ann(config: &Path) {
+        let split = "[shepherds]\nalpha = \"ann\"\n";
+        fs::write(config.join("config.toml"), split).unwrap();
+    }
+
+    #[test]
+    fn however_a_watch_ends_the_next_leaves_out_a_herd_in_its_first_publish() {
+        let rescoped = |ended: &Result<Ended>| matches!(ended, Ok(Ended::Rescoped));
+        let moved = |_: &Desktop, config: &Path| give_alpha_to_ann(config);
+        thread::scope(|scope| {
+            scope.spawn(move || leaves_out_gamma_after(true, rescoped, moved));
+            scope.spawn(move || leaves_out_gamma_after(false, rescoped, moved));
+            scope.spawn(|| {
+                let woke = |ended: &Result<Ended>| matches!(ended, Ok(Ended::Woke(_)));
+                leaves_out_gamma_after(true, woke, |desktop, _| {
+                    desktop.pane("alpha", "a-1", "blocked");
+                });
+            });
+            scope.spawn(|| {
+                leaves_out_gamma_after(true, Result::is_err, |desktop, _| {
+                    desktop.append("alpha", json!({"kind": "broken"}));
+                });
+            });
+        });
+    }
+
+    /// Says once, after `beta` was shared, that its herd was compacted past its cursor.
+    struct RestartedOnce(Box<dyn Follow>, Arc<InProcessLog>, Arc<std::sync::Once>);
+
+    impl Follow for RestartedOnce {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            let mut snapshot = None;
+            let (log, next) = (&self.1, self.0.next());
+            if matches!(next, Ok(Followed::CaughtUp(_))) {
+                self.2.call_once(|| {
+                    log.append("beta", "desktop-adopt-1", defined("")).unwrap();
+                    snapshot = Some(log.snapshot("alpha").unwrap());
+                });
+            }
+            snapshot.map_or(next, |snapshot| Ok(Followed::Restarted(snapshot)))
+        }
+    }
+
+    #[test]
+    fn a_herd_shared_before_a_follow_restarts_is_taken_up_all_the_same() {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        // It stops no re-read of another.
+        let unreadable = json!({"kind": "ledger.member_set", "member": "b-1", "record": 7});
+        let (state, config) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        fs::write(config.path().join("config.toml"), "").unwrap();
+        let (log, inner) = (desktop.log.clone(), desktop.follows());
+        let once = Arc::new(std::sync::Once::new());
+        let follows: Arc<Follows> = Arc::new(move |herd: &str, cursor: u64| {
+            log.append("anns", "desktop-adopt-1", unreadable.clone())
+                .unwrap();
+            let follow = inner(herd, cursor);
+            Box::new(RestartedOnce(follow, log.clone(), once.clone())) as Box<dyn Follow>
+        });
+
+        let lines = thread::scope(|scope| {
+            let log = desktop.log.clone();
+            let watching = scope.spawn(|| woken_by(log, follows, state.path(), config.path()));
+            once_read(state.path(), "beta", 1);
+            desktop.pane("beta", "b-1", "blocked");
+            watching.join().unwrap()
+        });
+
+        assert_eq!(lines, ["b-1 blocked (herd beta)"]);
+    }
+
+    #[test]
+    fn a_herd_that_cant_be_read_doesnt_end_the_watch_as_another_is_taken_up() {
+        let desktop = Desktop::new();
+        desktop.append("alpha", defined(""));
+        let (state, config) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        fs::write(config.path().join("config.toml"), "").unwrap();
+        let unreadable = |herd: &str| {
+            let body =
+                json!({"kind": "ledger.member_set", "member": format!("{herd}-9"), "record": 7});
+            desktop.append(herd, body);
+        };
+
+        let lines = thread::scope(|scope| {
+            let watching = scope.spawn(|| woken(&desktop, state.path(), config.path()));
+            once_read(state.path(), "alpha", 1);
+            unreadable("alpha");
+            unreadable("beta");
+            desktop.append("gamma", defined(""));
+            once_read(state.path(), "gamma", 1);
+            desktop.pane("alpha", "a-1", "blocked");
+            watching.join().unwrap()
+        });
+
+        assert_eq!(lines, ["a-1 blocked (herd alpha)"]);
+        assert_eq!(read_to(state.path(), "beta"), None);
+    }
+
+    #[test]
+    fn a_start_anew_reads_only_the_herds_read_before_and_rides_out_a_lost_connection() {
+        let desktop = Desktop::new();
+        for herd in ["alpha", "beta", "gone"] {
+            desktop.append(herd, defined(""));
+        }
+        let state = TempDir::new().unwrap();
+        let failing = || {
+            let listings = std::sync::atomic::AtomicU32::new(0);
+            let hook = move |herd: Option<&str>| match herd {
+                Some("gone") => Err(LogError::UnknownHerd("gone".into())),
+                None if listings.fetch_add(1, Ordering::SeqCst) < 2 => {
+                    Err(LogError::Transport("connection reset".into()))
+                }
+                _ => Ok(()),
+            };
+            let log = desktop.log.clone();
+            JoinedAuthority::new(Arc::new(Hooked { log, hook }), state.path(), &PIN)
+        };
+        assert!(failing().sync_for_watch(&mut Handover::default()).is_err());
+
+        let read = ["alpha", "gone", "unlisted"].map(String::from);
+        let mut handover = Handover {
+            read: Some(read.into()),
+            ..Handover::default()
+        };
+        let mut joined = failing();
+        assert!(joined.sync_for_watch(&mut handover).unwrap().is_empty());
+
+        let alpha = BTreeSet::from(["alpha".to_string()]);
+        assert!(joined.states().keys().eq(&alpha));
+        assert_eq!(handover.read, Some(alpha));
+    }
+
+    #[test]
+    fn only_a_shepherds_watch_that_names_no_herd_looks_for_new_ones() {
+        let takes_up_beta = |watcher: &Watcher, herds: &[String], timeout: Duration| {
+            let desktop = Desktop::new();
+            desktop.append("alpha", defined(""));
+            let state = TempDir::new().unwrap();
+            let mut joined = desktop.joined(state.path());
+            let sharing = desktop.log.clone();
+            let follows = as_it_follows(&desktop, move || {
+                let id = "authority:adopt-1";
+                sharing.append("beta", id, defined("")).unwrap();
+            });
+            let timeout = Some(timeout);
+            let ended = super::watch(&mut joined, follows, herds, timeout, watcher, None, None);
+            let read = joined.states().contains_key("beta");
+            match ended.unwrap() {
+                Ended::Rescoped => assert!(read),
+                Ended::TimedOut => assert!(!read),
+                Ended::Woke(wake) => panic!("{:?}", wake.lines),
+            }
+            read
+        };
+        // A watch that looks takes it up at its second look, after two polls.
+        let two_looks = IDLE_POLL * 2 + Duration::from_secs(1);
+        thread::scope(|scope| {
+            let minute = Duration::from_secs(60);
+            let shepherds = scope.spawn(move || takes_up_beta(&ON_THE_LAPTOP, &[], minute));
+            let naming =
+                scope.spawn(move || takes_up_beta(&ON_THE_LAPTOP, &["alpha".into()], two_looks));
+            let leads = scope.spawn(move || takes_up_beta(&THE_LEAD, &[], two_looks));
+            assert!(shepherds.join().unwrap());
+            assert!(!naming.join().unwrap());
+            assert!(!leads.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn an_answer_that_doesnt_count_yet_outlasts_the_taking_up_of_a_herd() {
+        let desktop = Desktop::new();
+        let append = |herd: &str, write_id: &str, body: Value| {
+            desktop.log.append(herd, write_id, body).unwrap();
+        };
+        append("alpha", "desktop-adopt-1", defined(""));
+        let state = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        fs::write(config.path().join("config.toml"), "").unwrap();
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+        append(
+            "alpha",
+            "phone-1",
+            json!({"kind": "request", "verb": "tell"}),
+        );
+        let done = json!({
+            "kind": "request.done", "request": 2, "verb": "tell", "code": 0,
+            "message": "told", "actor": {"device": "laptop"},
+        });
+        append("alpha", "laptop-done-2", done);
+
+        let lines = thread::scope(|scope| {
+            let watching = scope.spawn(|| woken(&desktop, state.path(), config.path()));
+            // The answer is behind the watch, which waits on.
+            once_read(state.path(), "alpha", 3);
+            append("beta", "desktop-adopt-1", defined(""));
+            once_read(state.path(), "beta", 1);
+            append("alpha", "laptop-sync-4", defined(""));
+            watching.join().unwrap()
+        });
+
+        assert_eq!(lines, ["request tell done (herd alpha): exit 0, told"]);
+        assert_eq!(watched(&desktop, state.path(), &[]), None);
+    }
+
+    #[test]
+    fn an_answer_that_comes_to_count_as_a_herd_moves_away_is_told_by_the_next_start() {
+        let desktop = Desktop::new();
+        let append = |herd: &str, write_id: &str, body: Value| {
+            desktop.log.append(herd, write_id, body).unwrap();
+        };
+        append("alpha", "desktop-adopt-1", defined(""));
+        append("zeta", "desktop-adopt-1", defined(""));
+        let (state, config) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        fs::write(config.path().join("config.toml"), "").unwrap();
+        let request = json!({"kind": "request", "verb": "tell"});
+        append("zeta", "phone-1", request);
+        let done = json!({
+            "kind": "request.done", "request": 2, "verb": "tell", "code": 0,
+            "message": "told", "actor": {"device": "laptop"},
+        });
+
+        let lines = thread::scope(|scope| {
+            let watching = scope.spawn(|| woken(&desktop, state.path(), config.path()));
+            once_read(state.path(), "zeta", 2);
+            append("zeta", "laptop-done-2", done);
+            once_read(state.path(), "zeta", 3);
+            give_alpha_to_ann(config.path());
+            append("zeta", "laptop-sync-4", defined(""));
+            watching.join().unwrap()
+        });
+
+        assert_eq!(lines, ["request tell done (herd zeta): exit 0, told"]);
     }
 
     #[test]
@@ -6046,7 +6731,9 @@ mod status_tests {
         let state = TempDir::new().unwrap();
         let root = state.path();
         fs::write(root.join("config.toml"), "host = \"laptop\"\n").unwrap();
-        let fold = Place::new(root, &[1; 32]).fold("desk", root).unwrap();
+        let fold = Place::new(root, &[1; 32])
+            .fold("desk", root, Members::Every)
+            .unwrap();
         let mut hosting = EmbeddedAuthority::hosting(root, root, fold);
         let mut member = record("pr-7");
         member["host"] = json!("laptop");

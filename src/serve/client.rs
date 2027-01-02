@@ -48,8 +48,9 @@ const ACCOUNT_SUSPENDED: u16 = 4403;
 const SERVICE_PAUSED: u16 = 4503;
 const CONNECT_BACKOFF: Duration = Duration::from_millis(10);
 /// How often a follower whose socket dropped tries to open another before giving up.
-const RECONNECT_TRIES: u32 = 5;
-const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
+pub(crate) const RECONNECT_TRIES: u32 = 5;
+/// How long a follower waits before its first try, and that much longer before each after it.
+pub(crate) const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 
 /// The authority's host name couldn't be looked up, as on a machine that is offline.
 #[derive(Debug, Clone)]
@@ -495,9 +496,7 @@ impl Follow for Follower {
         let mut tries = 0;
         loop {
             match self.read_frame_or_restart() {
-                Err(LogError::Transport(_) | LogError::Undecodable(_))
-                    if tries < RECONNECT_TRIES && !self.stop.is_stopped() =>
-                {
+                Err(e) if e.may_pass() && tries < RECONNECT_TRIES && !self.stop.is_stopped() => {
                     self.socket = None;
                     tries += 1;
                     std::thread::sleep(RECONNECT_BACKOFF * tries);
