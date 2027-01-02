@@ -153,13 +153,15 @@ pub trait Github {
     fn merge(&self, pr: u64, sha: &str, method: &str) -> Result<()>;
 }
 
-/// The members whose branch a PR is from; each field holds only when it does
-/// for all of them, so no other host's record lifts a member's gate (D478).
+/// What holds for every member on a PR's branch, so no other host's record
+/// lifts a member's gate (D478).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
-    /// An attended grill's PR runs no gate (D250).
+    /// An attended grill's PR runs no gate (D250). A retired member counts
+    /// until it is released: its PR may still be open.
     pub attended: bool,
-    /// Its template's `merged` check wakes the lead once the PR merges.
+    /// Its template's `merged` check wakes the lead once the PR merges. Only
+    /// unretired members count, as a watch runs no other's check.
     pub merged_check: bool,
 }
 
@@ -878,11 +880,9 @@ pub struct BrokerHerd<'a> {
 }
 
 impl BrokerHerd<'_> {
-    /// Whether `record` is an unretired member of the herd on `branch`.
+    /// Whether `record` is a member of the herd on `branch`, retired or not.
     fn has_branch(&self, record: &AgentRecord, branch: &str) -> bool {
-        !record.retired
-            && record.herd.as_deref() == Some(self.herd)
-            && record.branch.as_deref() == Some(branch)
+        record.herd.as_deref() == Some(self.herd) && record.branch.as_deref() == Some(branch)
     }
 
     /// `op`'s answer from the lead's broker, or why it refused or failed
@@ -934,8 +934,10 @@ impl Herd for BrokerHerd<'_> {
 
     fn owner(&self, branch: &str) -> Option<Owner> {
         let entries = self.ledger.entries().ok()?;
+        // A retired member whose name was spawned again is in `earlier`.
         let on_branch: Vec<&AgentRecord> = (entries.values())
-            .filter(|r| self.has_branch(r, branch))
+            .flat_map(|r| r.earlier.iter().chain([r]))
+            .filter(|r| r.released_at.is_none() && self.has_branch(r, branch))
             .collect();
         if on_branch.is_empty() {
             return None;
@@ -945,16 +947,17 @@ impl Herd for BrokerHerd<'_> {
             .merged;
         let has_merged_check =
             |r: &AgentRecord| (r.template.as_ref()).is_some_and(|t| merged.contains_key(t));
+        let mut unretired = on_branch.iter().filter(|r| !r.retired).peekable();
         Some(Owner {
             attended: on_branch.iter().all(|r| r.attended.is_some()),
-            merged_check: on_branch.iter().all(|r| has_merged_check(r)),
+            merged_check: unretired.peek().is_some() && unretired.all(|r| has_merged_check(r)),
         })
     }
 
     fn landed_elsewhere(&self, branch: &str) -> Result<Option<String>> {
         let entries = self.ledger.entries().context("ledger")?;
         let here = self.ledger.host();
-        let on_branch = || entries.values().filter(|r| self.has_branch(r, branch));
+        let on_branch = || (entries.values()).filter(|r| !r.retired && self.has_branch(r, branch));
         if on_branch().any(|r| r.hosted_elsewhere(here).is_none()) {
             return Ok(None);
         }
@@ -1942,41 +1945,207 @@ mod tests {
         );
     }
 
-    #[test]
-    fn another_hosts_attended_record_on_a_workers_branch_leaves_its_pr_gated() {
-        let attended_on = |host, name: &str, branch: &str| AgentRecord {
-            branch: Some(branch.into()),
+    fn attended(record: AgentRecord) -> AgentRecord {
+        AgentRecord {
             attended: Some(Default::default()),
-            ..on(host, name, None)
-        };
-        let ledger = crate::ledger::MemLedger(
-            records(vec![
-                attended_on(Some("laptop"), "a-made-up", "feat/desk-1"),
-                attended_on(Some("laptop"), "b-made-up", "feat/tow-1"),
-                on(None, "desk-1", None),
-                on(Some("tower"), "tow-1", None),
-                attended_on(None, "grill-1", "docs/grill-1"),
-            ]),
-            vec![],
-        );
+            ..record
+        }
+    }
+
+    fn retired(record: AgentRecord) -> AgentRecord {
+        AgentRecord {
+            retired: true,
+            ..record
+        }
+    }
+
+    /// A member here of `template`, on the branch [`green`]'s PR is from.
+    fn on_the_prs_branch(name: &str, template: &str) -> AgentRecord {
+        AgentRecord {
+            branch: Some(green().head_branch),
+            template: Some(template.into()),
+            ..on(None, name, None)
+        }
+    }
+
+    /// Who owns `branch` in herd `h`, whose template `checked` alone has a
+    /// `merged` check, when its ledger holds `members`.
+    fn owner_among(members: Vec<AgentRecord>, branch: &str) -> Option<Owner> {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
         std::fs::create_dir_all(paths.config_dir().join("herds")).unwrap();
-        std::fs::write(paths.config_dir().join("herds/h.toml"), "repo = \"/r\"\n").unwrap();
+        std::fs::write(
+            paths.config_dir().join("herds/h.toml"),
+            "repo = \"/r\"\n\
+             [template.checked]\nname = \"c-{n}\"\nparams = [\"n\"]\nprompt = \"p\"\n\
+             merged = \"true\"\n\
+             [template.unchecked]\nname = \"u-{n}\"\nparams = [\"n\"]\nprompt = \"p\"\n",
+        )
+        .unwrap();
+        // Unreadable, every branch would have no owner.
+        crate::herd::member_checks(&paths, "h").unwrap();
         let herd = BrokerHerd {
             paths: &paths,
-            ledger: &ledger,
+            ledger: &crate::ledger::MemLedger(records(members), vec![]),
             mailboxes: &crate::report::FileMailboxes::in_state(dir.path()),
             lead: "lead-h",
             created: "",
             herd: "h",
         };
-        let attended = |branch: &str| herd.owner(branch).map(|owner| owner.attended);
+        herd.owner(branch)
+    }
+
+    /// The herd after it merged [`green`]'s PR with `members` in its ledger.
+    fn landed_among(members: Vec<AgentRecord>) -> FakeHerd {
+        let mut herd = FakeHerd {
+            owner: owner_among(members, &green().head_branch),
+            ..FakeHerd::merging()
+        };
+        let github = FakeGithub::answering(vec![green()]);
+        assert_eq!(run(&github, &mut herd), Ending::Merged);
+        herd
+    }
+
+    #[test]
+    fn another_hosts_attended_record_on_a_workers_branch_leaves_its_pr_gated() {
+        let attended_on = |host, name: &str, branch: &str| AgentRecord {
+            branch: Some(branch.into()),
+            ..attended(on(host, name, None))
+        };
+        let attended = |branch: &str| {
+            let members = vec![
+                attended_on(Some("laptop"), "a-made-up", "feat/desk-1"),
+                attended_on(Some("laptop"), "b-made-up", "feat/tow-1"),
+                on(None, "desk-1", None),
+                on(Some("tower"), "tow-1", None),
+                attended_on(None, "grill-1", "docs/grill-1"),
+            ];
+            owner_among(members, branch).map(|owner| owner.attended)
+        };
 
         assert_eq!(attended("feat/desk-1"), Some(false));
         assert_eq!(attended("feat/tow-1"), Some(false));
         assert_eq!(attended("docs/grill-1"), Some(true));
         assert_eq!(attended("feat/nobodys"), None);
+    }
+
+    #[test]
+    fn a_retired_workers_pr_is_gated_beside_an_attended_member() {
+        let worker = || retired(on_the_prs_branch("lh-1", "checked"));
+        let grill = |name: &str| attended(on_the_prs_branch(name, "checked"));
+        let respawned_as_a_grill = AgentRecord {
+            created: "2026-12-21T00:00:00Z".into(),
+            earlier: vec![worker()],
+            ..grill("lh-1")
+        };
+        for (what, members) in [
+            ("an attended member", vec![worker(), grill("grill-1")]),
+            (
+                "another host's attended record",
+                vec![
+                    worker(),
+                    AgentRecord {
+                        host: Some("laptop".into()),
+                        ..grill("a-made-up")
+                    },
+                ],
+            ),
+            (
+                "a retired attended member",
+                vec![worker(), retired(grill("grill-1"))],
+            ),
+            (
+                "an attended member of its own name",
+                vec![respawned_as_a_grill],
+            ),
+        ] {
+            let herd = landed_among(members);
+
+            assert_eq!(
+                herd.gated,
+                [(SHA.to_string(), "main".to_string())],
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pr_whose_members_are_all_attended_runs_no_gate_retired_or_not() {
+        let grill = |name: &str| attended(on_the_prs_branch(name, "checked"));
+        for (what, members) in [
+            ("unretired", vec![grill("grill-1"), grill("grill-2")]),
+            (
+                "one retired",
+                vec![retired(grill("grill-1")), grill("grill-2")],
+            ),
+            ("all retired", vec![retired(grill("grill-1"))]),
+        ] {
+            let herd = landed_among(members);
+
+            assert_eq!(herd.gated, Vec::<(String, String)>::new(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_released_workers_record_leaves_a_grills_pr_ungated() {
+        let released = || AgentRecord {
+            released_at: Some("2026-12-20T12:00:00Z".into()),
+            ..retired(on_the_prs_branch("lh-1", "checked"))
+        };
+        let grill = |name: &str| attended(on_the_prs_branch(name, "checked"));
+        let respawned_as_a_grill = AgentRecord {
+            created: "2026-12-21T00:00:00Z".into(),
+            earlier: vec![released()],
+            ..grill("lh-1")
+        };
+
+        for members in [
+            vec![released(), grill("grill-1")],
+            vec![respawned_as_a_grill],
+        ] {
+            let herd = landed_among(members);
+
+            assert_eq!(herd.gated, Vec::<(String, String)>::new());
+        }
+        assert_eq!(owner_among(vec![released()], &green().head_branch), None);
+    }
+
+    #[test]
+    fn a_merge_goes_unannounced_only_when_every_unretired_member_has_a_merged_check() {
+        let checked = |name: &str| on_the_prs_branch(name, "checked");
+        let unchecked = |name: &str| on_the_prs_branch(name, "unchecked");
+        let after_gate = "PR 12 merged at 0123456789ab, after its checks and gate passed";
+        let after_checks = "PR 12 merged at 0123456789ab, after its checks passed";
+        for (what, members, woken) in [
+            ("all checked", vec![checked("a"), checked("b")], vec![]),
+            (
+                "one unchecked",
+                vec![checked("a"), unchecked("b")],
+                vec![after_gate],
+            ),
+            (
+                "a retired one unchecked",
+                vec![checked("a"), retired(unchecked("b"))],
+                vec![],
+            ),
+            (
+                "only a retired one checked",
+                vec![retired(checked("a")), unchecked("b")],
+                vec![after_gate],
+            ),
+            (
+                "all retired",
+                vec![retired(checked("a")), retired(checked("b"))],
+                vec![after_gate],
+            ),
+            (
+                "a retired grill alone",
+                vec![retired(attended(checked("a")))],
+                vec![after_checks],
+            ),
+        ] {
+            assert_eq!(landed_among(members).woken, woken, "{what}");
+        }
     }
 
     #[test]
