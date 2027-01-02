@@ -934,10 +934,16 @@ impl Sandbox {
         fs::write(self.mailbox(), "").unwrap();
         let old = self.path("old/loopherd");
         loopherd_copy(&old);
-        let watch = self.loopherd(&["watch", "--timeout", "10"]);
-        let watch = Command::new(&old)
-            .args(watch.get_args())
-            .envs(watch.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        let loopherd = self.loopherd(&["watch", "--timeout", "10"]);
+        let mut watch = Command::new(&old);
+        watch.args(loopherd.get_args());
+        for (key, value) in loopherd.get_envs() {
+            match value {
+                Some(value) => watch.env(key, value),
+                None => watch.env_remove(key),
+            };
+        }
+        let watch = watch
             .env("PATH", self.path("bin"))
             .env("HERDR_SOCKET_PATH", "/run/watched.sock")
             .stdout(Stdio::piped())
