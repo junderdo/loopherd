@@ -11,12 +11,13 @@ use crate::away::HerdsAway;
 use crate::feed::{claimable, run_in_repo, run_source};
 use crate::herd::{self, Paths};
 use crate::herd_view::{
-    Herd, HostWait, LeadWait, Member, Options, QueueTasks, Tasks, View, Waiting, lead_wait, view,
+    Herd, HostWait, LeadWait, Member, Options, Question, QueueTasks, Tasks, View, Waiting,
+    lead_wait, view,
 };
 use crate::herdr::{AgentStatus, Herdr, MalformedReply};
 use crate::ledger::{AgentRecord, Ledger};
 use crate::pause;
-use crate::report::Mailboxes;
+use crate::report::{Kind, Mailboxes};
 use crate::sharing::{Kinds, Tag};
 use crate::shepherds::Shepherds;
 use crate::stall;
@@ -645,17 +646,36 @@ fn mark_away(view: &mut View, away: &HerdsAway) {
     }
 }
 
-/// Marks each open lead waiting on a question or gate request with its age.
+/// Marks each open member waiting on a question, or lead on a gate request,
+/// with its age, and sorts those it blocks where blocked ones go.
 fn mark_waits(view: &mut View, mailboxes: &Subagents) {
-    let leads = view.herds.iter_mut().flat_map(|h| h.members.iter_mut());
-    for lead in leads.filter(|m| m.lead && !m.gone && m.retired.is_none()) {
-        lead.waiting = crate::awaiting::wait(mailboxes.mailboxes, &lead.name).map(|wait| {
-            let age = mailboxes.now.duration_since(wait.since).unwrap_or_default();
-            Waiting {
-                kind: wait.kind,
-                minutes: age.as_secs() / 60,
-            }
-        });
+    let store = mailboxes.mailboxes;
+    let groups = view.herds.iter_mut().map(|h| &mut h.members);
+    for members in groups.chain([&mut view.ungrouped]) {
+        let lead = members.iter().find(|m| m.lead).map(|m| m.name.clone());
+        for member in members.iter_mut().filter(|m| !m.gone) {
+            let elsewhere = member.host.is_some() || !store.holds_marks();
+            let wait = match elsewhere {
+                true => crate::awaiting::wait_elsewhere(store, &member.name, member.lead),
+                false => crate::awaiting::wait(store, &member.name, member.lead),
+            };
+            let wait = wait.filter(|w| member.lead || w.kind == Kind::Question);
+            member.waiting = wait.map(|wait| {
+                let age = mailboxes.now.duration_since(wait.since).unwrap_or_default();
+                let waits_for = lead.clone().filter(|_| !member.lead);
+                Waiting {
+                    kind: wait.kind,
+                    minutes: age.as_secs() / 60,
+                    question: (wait.kind == Kind::Question).then(|| Question {
+                        text: wait.text,
+                        asked: wait.at,
+                        more: wait.more,
+                        waits_for: waits_for.unwrap_or_else(|| "you or the shepherd".into()),
+                    }),
+                }
+            });
+        }
+        crate::herd_view::sort(members);
     }
 }
 
@@ -852,30 +872,31 @@ fn label_aged(member: &Member, aged: bool) -> String {
         true => format!("{status}, {SESSION_MISMATCH}"),
         false => status,
     };
+    let waiting = |status: String| match &member.waiting {
+        Some(Waiting { kind, minutes, .. }) => {
+            format!("{status}, {} waiting{}", kind.as_str(), age(*minutes))
+        }
+        None => status,
+    };
     match (member.retired.as_deref(), member.gone) {
         (Some("unknown"), _) => "retired".into(),
         (Some(at), _) => format!("retired {at}"),
         (None, true) => "gone".into(),
         (None, false) if let Some(host) = &member.host => {
-            mismatch(match &member.unreachable_since {
+            waiting(mismatch(match &member.unreachable_since {
                 Some(since) => crate::away::unreachable(host, since, member.host_out_of_date),
                 None => format!("on {host}"),
-            })
+            }))
         }
         (None, false) => {
             let status = match member.stalled {
                 _ if member.trust_dialog => TRUST_DIALOG.into(),
+                _ if member.blocked_on_question() => AgentStatus::Blocked.as_str().into(),
                 Some(minutes) => format!("stalled{}", age(minutes)),
                 None if member.in_review => "in review".into(),
                 None => member.status.as_str().into(),
             };
-            let status = mismatch(status);
-            match member.waiting {
-                Some(Waiting { kind, minutes }) => {
-                    format!("{status}, {} waiting{}", kind.as_str(), age(minutes))
-                }
-                None => status,
-            }
+            waiting(mismatch(status))
         }
     }
 }
@@ -2418,20 +2439,21 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             "2026-11-24T23:22:00Z",
             Body::report(Kind::Gate, "Gate request: #424"),
         );
+        assert!(lead_row("2026-11-24T23:40:00Z").contains("  idle  "));
+        crate::awaiting::mark(&FileMailboxes::at(m), "w1:plead-prs", "lead-prs").unwrap();
+        let row = lead_row("2026-11-24T23:40:00Z");
+        assert!(row.contains("  idle, gate waiting 18m  "), "{row}");
         post(
             m,
             "lead-prs",
             "2026-11-24T23:30:00Z",
             Body::report(Kind::Question, "which DB?"),
         );
-        assert!(lead_row("2026-11-24T23:40:00Z").contains("  idle  "));
-        crate::awaiting::mark(&FileMailboxes::at(m), "w1:plead-prs", "lead-prs").unwrap();
-
         let row = lead_row("2026-11-24T23:40:00Z");
-        assert!(row.contains("  idle, gate waiting 18m  "), "{row}");
+        assert!(row.contains("  blocked, question waiting 10m  "), "{row}");
         assert_eq!(
             in_the_view("2026-11-24T23:40:00Z"),
-            "idle, gate waiting 18m"
+            "blocked, question waiting 10m"
         );
         post(m, "lead-prs", "2026-11-24T23:45:00Z", Body::Answered {});
         post(
@@ -2441,7 +2463,7 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             Body::report(Kind::Question, "which DB?"),
         );
         crate::awaiting::mark(&FileMailboxes::at(m), "w1:plead-prs", "lead-prs").unwrap();
-        assert!(lead_row("2026-11-25T00:02:00Z").contains("  idle, question waiting 12m  "));
+        assert!(lead_row("2026-11-25T00:02:00Z").contains("  blocked, question waiting 12m  "));
         post(m, "lead-prs", "2026-11-25T00:03:00Z", Body::Answered {});
         assert!(lead_row("2026-11-25T00:10:00Z").contains("  idle  "));
     }
@@ -3851,6 +3873,135 @@ gone: no live agent matches it; `loopherd revive` can bring it back
         FakeHerdr::new(&[("w1", "main")])
             .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Idle))
             .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Done))
+    }
+
+    /// Asks as `name`, a mark letting a prompt in its pane answer.
+    fn ask(dir: &Path, name: &str, at: &str, text: &str) {
+        post(dir, name, at, Body::Question { text: text.into() });
+        let pane = format!("w1:p{name}");
+        crate::awaiting::mark(&FileMailboxes::at(dir), &pane, name).unwrap();
+    }
+
+    /// `status`'s row of `name`, as [`status_text`] reads it.
+    fn row_of(herdr: &FakeHerdr, dir: &Path, name: &str) -> String {
+        let text = status_text(herdr, &ledger(), dir);
+        let row = text.lines().find(|l| l.contains(&format!("  {name}  ")));
+        row.unwrap_or_else(|| panic!("{name}: {text}")).to_string()
+    }
+
+    fn with_zpr_1(status: AgentStatus) -> FakeHerdr {
+        FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", status))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Done))
+    }
+
+    #[test]
+    fn a_stopped_worker_shows_blocked_on_its_question_until_it_is_answered() {
+        for status in [AgentStatus::Idle, AgentStatus::Done] {
+            let mailboxes = tempfile::tempdir().unwrap();
+            let m = mailboxes.path();
+            let herdr = with_zpr_1(status);
+            ask(m, "zpr-1", "2026-11-25T11:18:00Z", "which DB?");
+
+            let row = row_of(&herdr, m, "zpr-1");
+            assert!(row.contains("  blocked, question waiting 42m  "), "{row}");
+
+            post(m, "zpr-1", "2026-11-25T11:30:00Z", Body::Answered {});
+            let row = row_of(&herdr, m, "zpr-1");
+            assert!(row.contains(&format!("  {}  ", status.as_str())), "{row}");
+        }
+    }
+
+    #[test]
+    fn a_workers_question_from_before_its_answers_were_recorded_never_comes_back() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        let old = crate::report::Entry {
+            at: "2026-11-25T08:00:00Z".into(),
+            answerable: false,
+            body: Body::Question {
+                text: "which OS?".into(),
+            },
+        };
+        FileMailboxes::at(m).append("zpr-1", &old).unwrap();
+        let done = Body::Done { text: "PR".into() };
+        post(m, "zpr-1", "2026-11-25T09:00:00Z", done);
+        ask(m, "zpr-1", "2026-11-25T11:18:00Z", "which DB?");
+
+        let row = row_of(&with_zpr_1(AgentStatus::Idle), m, "zpr-1");
+        assert!(row.contains("  blocked, question waiting 42m  "), "{row}");
+    }
+
+    #[test]
+    fn a_member_still_working_or_at_a_dialog_keeps_its_own_status_beside_its_question() {
+        for status in [AgentStatus::Working, AgentStatus::Blocked] {
+            let mailboxes = tempfile::tempdir().unwrap();
+            let m = mailboxes.path();
+            ask(m, "zpr-1", "2026-11-25T11:18:00Z", "which DB?");
+            let row = row_of(&with_zpr_1(status), m, "zpr-1");
+            let shown = format!("  {}, question waiting 42m  ", status.as_str());
+            assert!(row.contains(&shown), "{row}");
+        }
+    }
+
+    #[test]
+    fn an_ungrouped_member_shows_blocked_on_its_question_too() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        let herdr = FakeHerdr::new(&[("w1", "main")]).with_raw_agent(agent(
+            Some("lh-42"),
+            "w1:plh-42",
+            AgentStatus::Idle,
+        ));
+        ask(m, "lh-42", "2026-11-25T11:18:00Z", "which DB?");
+        let row = row_of(&herdr, m, "lh-42");
+        assert!(row.contains("  blocked, question waiting 42m  "), "{row}");
+    }
+
+    #[test]
+    fn a_member_blocked_on_a_question_sorts_first_and_json_keeps_herdrs_status() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(Some("zpr-1"), "w1:pzpr-1", AgentStatus::Done))
+            .with_raw_agent(agent(Some("zpr-2"), "w1:pzpr-2", AgentStatus::Idle));
+        ask(m, "zpr-2", "2026-11-25T11:18:00Z", "which DB?");
+
+        let json = status_as(&herdr, &ledger(), m, Format::Json);
+
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let first = &json["herds"][0]["members"][0];
+        assert_eq!(first["name"], "zpr-2");
+        assert_eq!(first["status"], "idle");
+        assert_eq!(
+            first["waiting"],
+            serde_json::json!({"kind": "question", "minutes": 42})
+        );
+    }
+
+    #[test]
+    fn a_done_member_blocked_on_a_question_still_counts_as_waiting_on_its_lead() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        let herdr = two_members_waiting_on_their_lead(m);
+        ask(m, "zpr-1", "2026-11-25T09:30:00Z", "which DB?");
+        started_then_done(m, "zpr-1");
+        ask(m, "zpr-2", "2026-11-25T10:30:00Z", "which DB?");
+        post(
+            m,
+            "zpr-2",
+            "2026-11-25T11:00:00Z",
+            Body::Done { text: "PR".into() },
+        );
+
+        let text = status_text(&herdr, &ledger(), m);
+
+        let header = "prs  waiting on lead: 2, oldest 60m  lead saturated";
+        assert!(text.lines().any(|l| l == header), "{text}");
+        let row = row_of(&herdr, m, "zpr-2");
+        assert!(row.contains("  blocked, question waiting 90m  "), "{row}");
+        let row = row_of(&herdr, m, "zpr-1");
+        assert!(row.contains("  in review  "), "{row}");
     }
 
     #[test]
