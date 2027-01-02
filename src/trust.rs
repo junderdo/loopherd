@@ -543,7 +543,8 @@ impl Trust {
         let Some(value) = read_json(&self.record)? else {
             return Ok(vec![]);
         };
-        serde_json::from_value(value).with_context(|| format!("read {}", self.record.display()))
+        serde_json::from_value(value)
+            .with_context(|| format!("read {}", private_names::path(&self.record)))
     }
 
     /// Each distinct file `recorded` went into, in the order first named.
@@ -753,7 +754,7 @@ fn gone(path: &Path) -> bool {
 /// The `projects` key Claude uses for `dir`: its real path, through any
 /// symlink. A dir already removed is named through its parent's real path.
 fn key(dir: &Path, keys: Keys) -> Result<String> {
-    let dir = std::path::absolute(dir).with_context(|| format!("{}", dir.display()))?;
+    let dir = std::path::absolute(dir).with_context(|| private_names::path(dir))?;
     let real = dir.canonicalize().ok().or_else(|| {
         let parent = dir.parent()?.canonicalize().ok()?;
         Some(parent.join(dir.file_name()?))
@@ -867,9 +868,14 @@ fn write_json(file: &Path, value: &Value) -> Result<()> {
         .parent()
         .with_context(|| format!("{shown} has no parent"))?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", private_names::path(dir)))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // Not `tempfile_in`, whose error names the temp file's path, which no mark cuts.
     let temp = tempfile::Builder::new()
         .prefix(".loopherd-")
-        .tempfile_in(dir)
+        .make_in(dir, |path| options.open(path))
         .with_context(|| format!("write beside {shown}"))?;
     let mut text = serde_json::to_string_pretty(value)?;
     text.push('\n');
@@ -972,6 +978,73 @@ mod tests {
         assert!(lost.contains("/[private]/pr didn't hold in "), "{lost}");
         assert!(lost.contains("/[private]/claude.json: "), "{lost}");
         assert!(!lost.contains("topsecret"), "{lost}");
+    }
+
+    #[test]
+    fn an_answer_names_no_private_folder_a_claude_config_cant_be_written_in() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let answer = private_names::tests::answer(root.path(), "topsecret", "bobby", "");
+        let clone = root.path().join("pr");
+        let folder = root.path().join("topsecret");
+        std::fs::create_dir_all(&clone).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let plain = folder.join(".claude.json");
+        std::fs::write(&plain, "{}").unwrap();
+        // An earlier grant left its lock file, so only the temp file can't be made.
+        std::fs::write(folder.join(".loopherd-trust.lock"), "").unwrap();
+        let linked = root.path().join("linked.json");
+        std::os::unix::fs::symlink(&plain, &linked).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        mode(0o500);
+        let said = [&plain, &linked].map(|config| {
+            let trust = Trust {
+                config: config.clone(),
+                ..trust(root.path())
+            };
+            private_names::answering(&answer, || trust.grant(&clone).unwrap_err().to_string())
+        });
+        mode(0o700);
+
+        let root = root.path().display();
+        let why = |config: &str| {
+            format!(
+                "its trust in {root}/pr can't be written: write beside {root}/{config}: \
+                 Permission denied (os error 13)"
+            )
+        };
+        assert_eq!(said, [why("[private]/.claude.json"), why("linked.json")]);
+    }
+
+    #[test]
+    fn an_answer_names_no_private_folder_a_trust_lock_that_isnt_a_plain_file_is_in() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let answer = private_names::tests::answer(root.path(), "topsecret", "bobby", "");
+        let folder = root.path().join("topsecret");
+        std::fs::create_dir(&folder).unwrap();
+        let lock = folder.join(".loopherd-trust.lock");
+        let fifo = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let trust = Trust {
+            config: folder.join("claude.json"),
+            ..trust(root.path())
+        };
+
+        let refused = || trust.grant(root.path()).unwrap_err().to_string();
+        let answered = private_names::answering(&answer, refused);
+
+        let cut = "/[private]/.loopherd-trust.lock isn't a plain file";
+        assert!(answered.ends_with(cut), "{answered}");
+        assert!(!answered.contains("topsecret"), "{answered}");
     }
 
     #[test]
