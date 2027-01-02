@@ -341,6 +341,11 @@ impl<'a> Mirror<'a> {
         }
     }
 
+    /// Reads who publishes each herd on from where `publishers` did.
+    pub fn knowing(self, publishers: LastPublishers) -> Self {
+        Mirror { publishers, ..self }
+    }
+
     /// Publishes what `shepherds` finds the herds' shepherds do.
     pub fn with_shepherds(self, shepherds: ShepherdWork<'a>) -> Self {
         let shepherds = Some(shepherds);

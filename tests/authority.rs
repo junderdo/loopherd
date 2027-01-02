@@ -2043,6 +2043,50 @@ fn a_herd_made_at_once_after_a_removal_that_never_landed_stays_private() {
     assert_stays_private_after(Cut::new("herd.removed", false), true);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_feed_while_a_removal_hasnt_landed_tells_the_authority_nothing_of_the_new_herd() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    root.certify(&desktop);
+    let (_served, url) = serve(&desktop);
+    let cut = Cut::each("herd.removed");
+    let url = relay_in_front_of(&desktop, &root, &url, Some(cut.clone()));
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    retire_all(&laptop);
+    let repo = laptop.0.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    fakes::executable(&laptop.bin().join("herdr"), HERDR_THAT_STARTS_WORKERS);
+    let file = laptop.config().join("herds/alpha.toml");
+    std::fs::remove_file(&file).unwrap();
+    let before = logged(&desktop, "alpha");
+    let feeds = |card: u32| {
+        let alpha = format!(
+            "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+             prompt = \"work on pr {{n}}\"\n[queue]\ntemplate = \"pr\"\nsource = \"echo {card}\"\n\
+             max = 9\n[worker]\nsandbox = \"off\"\n"
+        );
+        std::fs::write(&file, alpha).unwrap();
+        let start = Instant::now();
+        let (out, err, code) = laptop.run_loopherd(&["feed", "alpha"], "");
+        assert!(out.contains(&format!("added pr-{card}")), "{out}{err}");
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(start.elapsed() < Duration::from_secs(60), "it waited");
+    };
+
+    let (hosting, said) = hosting_until(&laptop, KEEPS_URL);
+    assert!(cut.was_made(), "{said}");
+    feeds(1);
+    drop(hosting);
+    // With no host, and beside one that began nothing itself.
+    feeds(2);
+    let (_hosting, _) = hosting_until(&laptop, KEEPS_URL);
+    feeds(3);
+
+    assert_eq!(logged(&desktop, "alpha"), before);
+}
+
 #[test]
 fn a_host_that_keeps_trying_converts_once_its_machine_is_paired_again_after_a_revoke() {
     let desktop = Machine::new();
@@ -2744,12 +2788,15 @@ fn relay_in_front_of(
     cloud
 }
 
-/// When a relay goes away, once and for a few seconds: at the first request that holds `at`.
+/// When a relay goes away: at the first request that holds `at`, once and for a few seconds,
+/// or at each.
 #[cfg_attr(not(unix), allow(dead_code))] // only Unix tests make one
 struct Cut {
     at: &'static str,
     /// Whether `serve` still gets that request, and only its answer is lost.
     lands: bool,
+    /// Whether each such request is cut, and no other ever.
+    always: bool,
     since: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -2757,7 +2804,24 @@ impl Cut {
     #[cfg_attr(not(unix), allow(dead_code))] // only Unix tests make one
     fn new(at: &'static str, lands: bool) -> std::sync::Arc<Cut> {
         let since = std::sync::Mutex::default();
-        std::sync::Arc::new(Cut { at, lands, since })
+        let always = false;
+        std::sync::Arc::new(Cut {
+            at,
+            lands,
+            always,
+            since,
+        })
+    }
+
+    /// One that lets no request that holds `at` through.
+    #[cfg_attr(not(unix), allow(dead_code))] // only Unix tests make one
+    fn each(at: &'static str) -> std::sync::Arc<Cut> {
+        std::sync::Arc::new(Cut {
+            at,
+            lands: false,
+            always: true,
+            since: Default::default(),
+        })
     }
 
     fn was_made(&self) -> bool {
@@ -2766,7 +2830,7 @@ impl Cut {
 
     fn is_away(&self) -> bool {
         let since = self.since.lock().unwrap();
-        since.is_some_and(|since| since.elapsed() < Duration::from_secs(2))
+        !self.always && since.is_some_and(|since| since.elapsed() < Duration::from_secs(2))
     }
 
     /// Whether `asked`, a connection's requests so far, holds the one to go away at.
@@ -2778,7 +2842,7 @@ impl Cut {
                 .collect();
             mask.windows(5).all(|w| w[0] == w[4])
         };
-        !self.was_made() && asked.windows(self.at.len()).any(masked)
+        (self.always || !self.was_made()) && asked.windows(self.at.len()).any(masked)
     }
 
     fn make(&self) -> std::io::Result<()> {

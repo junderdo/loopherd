@@ -1768,39 +1768,59 @@ pub enum Whose {
     /// Nobody does, or it was removed since, as a herd made under its name
     /// then is another.
     Nobodys,
+    /// Somebody does, but compaction dropped every event that would name them.
+    CantTell,
+}
+
+/// Why nothing is done to `herd` that depends on [`Whose`] it is.
+pub fn cant_tell(herd: &str) -> anyhow::Error {
+    anyhow!(
+        "can't tell who publishes {herd}, as its log was compacted and no longer says; if \
+         this stays so, write in config.toml yourself which herds are shared \
+         (docs/authority.md)"
+    )
 }
 
 /// Whose `herd` is to `writer` on an authority that lists the herds `listed`
-/// (D508 item 14). Asks about none by name that isn't listed.
+/// (D508 item 14). Asks about none by name that isn't listed. Reads each log
+/// on from where `publishers` did.
 pub fn whose(
     writer: &Writer,
     log: &dyn HerdLog,
+    publishers: &LastPublishers,
     listed: &[String],
     herd: &str,
 ) -> Result<Whose, LogError> {
     if !listed.iter().any(|name| name == herd) {
         return Ok(Whose::Nobodys);
     }
-    let Some(publisher) = last_publisher(log, herd)? else {
+    let known = publishers.read(log, herd)?;
+    if known.publisher.is_none() && !known.dropped {
         return Ok(Whose::Nobodys);
-    };
+    }
     if log.snapshot(herd)?.state["herd"].is_null() {
         return Ok(Whose::Nobodys);
     }
-    Ok(match publisher {
-        publisher if publisher == *writer => Whose::Own,
-        Writer::Device(device) => Whose::Another(device),
-        Writer::Authority => Whose::Another("the authority itself".into()),
+    Ok(match known.publisher {
+        None => Whose::CantTell,
+        Some(publisher) if publisher == *writer => Whose::Own,
+        Some(Writer::Device(device)) => Whose::Another(device),
+        Some(Writer::Authority) => Whose::Another("the authority itself".into()),
     })
 }
 
 /// Whether `writer` began publishing the removal of `herd`, which an
 /// authority lists, and stopped partway: to [`whose`] it is nobody's.
-pub fn half_removed(writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
+pub fn half_removed(
+    writer: &Writer,
+    log: &dyn HerdLog,
+    publishers: &LastPublishers,
+    herd: &str,
+) -> Result<bool, LogError> {
     let state = log.snapshot(herd)?.state;
     Ok(state["herd"].is_null()
         && !crate::herd_state::removal(&state).is_empty()
-        && last_publisher(log, herd)?.as_ref() == Some(writer))
+        && publishers.last(log, herd)?.as_ref() == Some(writer))
 }
 
 /// As [`last_publisher`], as of the event `through`.
@@ -1820,29 +1840,56 @@ fn last_publisher_through(
 
 /// Each herd's last publisher, kept with how far its log was read for it, so
 /// asking again reads only what came since. A compaction that dropped the
-/// events naming it keeps the one last known.
-#[derive(Default)]
-pub struct LastPublishers(Mutex<BTreeMap<String, (u64, Option<Writer>)>>);
+/// events naming it keeps the one last known. A clone shares what it knows.
+#[derive(Default, Clone)]
+pub struct LastPublishers(Arc<Mutex<BTreeMap<String, LastKnown>>>);
+
+/// What a herd's log said of its publisher, read through `cursor`.
+#[derive(Default, Clone)]
+struct LastKnown {
+    cursor: u64,
+    publisher: Option<Writer>,
+    /// Whether compaction dropped events before they were read.
+    dropped: bool,
+}
 
 impl LastPublishers {
     /// As [`last_publisher`], but still the one last known once compaction drops its events.
     fn last(&self, log: &dyn HerdLog, herd: &str) -> Result<Option<Writer>, LogError> {
-        let mut known = self.0.lock().unwrap();
-        let (cursor, publisher) = known.get(herd).cloned().unwrap_or_default();
-        let events = match log.read_after(herd, cursor) {
-            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
-            Err(LogError::UnknownHerd(_)) => return Ok(None),
+        Ok(self.read(log, herd)?.publisher)
+    }
+
+    /// Reads what came in `herd`'s log since it was last read.
+    fn read(&self, log: &dyn HerdLog, herd: &str) -> Result<LastKnown, LogError> {
+        let mut all = self.0.lock().unwrap();
+        let mut known = all.get(herd).cloned().unwrap_or_default();
+        let mut events = log.read_after(herd, known.cursor);
+        if let Err(LogError::CursorAhead { .. }) = events {
+            // Another log than the one read before, as of a herd erased since.
+            known = LastKnown::default();
+            events = log.read_after(herd, 0);
+        }
+        let events = match events {
+            Err(LogError::CursorCompacted { compacted, .. }) => {
+                known.dropped = true;
+                known.cursor = compacted;
+                log.read_after(herd, compacted)
+            }
+            Err(LogError::UnknownHerd(_)) => {
+                all.remove(herd);
+                return Ok(LastKnown::default());
+            }
             read => read,
         }?;
-        let Some(last) = events.last() else {
-            return Ok(publisher);
-        };
+        if let Some(last) = events.last() {
+            known.cursor = last.seq;
+        }
         let mut newest_first = events.iter().rev();
-        let publisher = newest_first
-            .find_map(|e| Writer::publishing(&e.write_id))
-            .or(publisher);
-        known.insert(herd.into(), (last.seq, publisher.clone()));
-        Ok(publisher)
+        if let Some(publisher) = newest_first.find_map(|e| Writer::publishing(&e.write_id)) {
+            known.publisher = Some(publisher);
+        }
+        all.insert(herd.into(), known.clone());
+        Ok(known)
     }
 
     /// The device that publishes `herd` to `log`, `None` when the authority
@@ -1860,7 +1907,7 @@ impl LastPublishers {
     /// until [`Self::forget`], since each read of a remote log is a connection.
     pub fn others(&self, writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
         let known = self.0.lock().unwrap().get(herd).cloned();
-        if let Some((_, Some(publisher))) = known
+        if let Some(publisher) = known.and_then(|known| known.publisher)
             && publisher != *writer
         {
             return Ok(true);
@@ -1878,10 +1925,7 @@ impl LastPublishers {
     /// Whether `writer` was the last to publish `herd` when last asked.
     pub fn known_own(&self, writer: &Writer, herd: &str) -> bool {
         let known = self.0.lock().unwrap();
-        known
-            .get(herd)
-            .and_then(|(_, publisher)| publisher.as_ref())
-            == Some(writer)
+        known.get(herd).and_then(|known| known.publisher.as_ref()) == Some(writer)
     }
 }
 
@@ -6383,11 +6427,33 @@ mod tests {
         let laptop = Writer::Device("laptop".into());
         let listed = ["gamma".to_string()];
         publishes(&log, "laptop-adopt-1");
-        assert_eq!(whose(&laptop, &log, &listed, "gamma").unwrap(), Whose::Own);
+        let fresh = LastPublishers::default;
+        let whose = |kept: &LastPublishers| whose(&laptop, &log, kept, &listed, "gamma").unwrap();
+        let kept = fresh();
+        assert_eq!(whose(&kept), Whose::Own);
         let removed = json!({"kind": "herd.removed"});
         log.append("gamma", "laptop-sync-2", removed).unwrap();
-        let now = whose(&laptop, &log, &listed, "gamma").unwrap();
-        assert_eq!(now, Whose::Nobodys);
+        for publishers in [kept.clone(), fresh()] {
+            assert_eq!(whose(&publishers), Whose::Nobodys);
+        }
+        // Compacted, it is as removed as before.
+        log.compact("gamma", 2).unwrap();
+        for publishers in [kept.clone(), fresh()] {
+            assert_eq!(whose(&publishers), Whose::Nobodys);
+        }
+    }
+
+    #[test]
+    fn a_publisher_known_from_a_log_since_begun_anew_is_read_from_its_start() {
+        let kept = LastPublishers::default();
+        let log = || InProcessLog::new(crate::herd_state::fold);
+        let (old, new) = (log(), log());
+        publishes(&old, "desktop-adopt-1");
+        publishes(&old, "desktop-sync-2");
+        assert_eq!(kept.device(&old, "gamma").unwrap().unwrap(), "desktop");
+        let resume = json!({"kind": "request", "verb": "resume"});
+        new.append("gamma", "phone-1", resume).unwrap();
+        assert_eq!(kept.device(&new, "gamma").unwrap(), None);
     }
 
     #[test]

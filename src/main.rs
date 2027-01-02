@@ -11,6 +11,8 @@ mod broker;
 mod config;
 mod context;
 mod continuation;
+#[cfg(test)]
+mod conversion_tests;
 mod credentials;
 mod dirs;
 mod divider;
@@ -114,7 +116,7 @@ mod watch;
 mod worker_sandbox;
 mod worktree;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -7081,6 +7083,8 @@ fn run_host() -> Result<i32> {
             );
         }
     }
+    // `config.toml` says what is shared now, and may list a herd of such a name.
+    share::begun::Begun::new(&paths.state, &url).clear()?;
     let label = serve::host_label(Some(config_dir)).unwrap_or_default();
     let place = joined::Place::from_env()?;
     // Only requests to followed herds' members are addressed by it.
@@ -7191,9 +7195,14 @@ struct Conversion<'a> {
     /// The herds the authority lists that are neither defined here nor the
     /// named device's to remove, which are asked about only once.
     others: (String, BTreeSet<String>),
-    /// The herds whose removal this began to publish. Whether it landed may be
-    /// unknown, so it is finished even if a herd is made under the name.
+    /// The herds whose removal this, or a host before it, began to publish, as
+    /// far as read from `begun` or seen in their logs.
     removing: BTreeSet<String>,
+    begun: share::begun::Begun,
+    /// How far each herd's log was read for who publishes it.
+    publishers: host_loop::requests::LastPublishers,
+    /// Prints a line of what it did.
+    say: Box<dyn Fn(&str) + Send + 'a>,
 }
 
 /// Converts `config.toml`'s `[authority] url`, trying again until that works,
@@ -7202,14 +7211,7 @@ struct Conversion<'a> {
 fn convert_until_done(paths: &Paths, url: &str, stop: &AtomicBool) -> Result<()> {
     let hosting = share::Hosting::new(config_of(paths), url.into(), BTreeSet::new());
     let hosting = Arc::new(hosting);
-    let mut conversion = Conversion {
-        paths,
-        url,
-        hosting: hosting.clone(),
-        warned: None,
-        others: Default::default(),
-        removing: BTreeSet::new(),
-    };
+    let mut conversion = Conversion::new(paths, url, hosting.clone());
     // Until the next try is due, or something else is to be done first.
     let wait = |over: &AtomicBool| {
         let start = Instant::now();
@@ -7239,7 +7241,6 @@ fn convert_until_done(paths: &Paths, url: &str, stop: &AtomicBool) -> Result<()>
             named.join(", "),
             pairing.device
         );
-        hosting.publish_only(herds);
         let sharing = share::Sharing {
             hosted: Some(hosting.clone()),
             ..sharing_of(paths, &pairing)
@@ -7274,7 +7275,21 @@ fn config_of(paths: &Paths) -> PathBuf {
     paths.config_dir().join("config.toml")
 }
 
-impl Conversion<'_> {
+impl<'a> Conversion<'a> {
+    fn new(paths: &'a Paths, url: &'a str, hosting: Arc<share::Hosting>) -> Self {
+        Conversion {
+            paths,
+            url,
+            hosting,
+            warned: None,
+            others: Default::default(),
+            removing: BTreeSet::new(),
+            begun: share::begun::Begun::new(&paths.state, url),
+            publishers: Default::default(),
+            say: Box::new(|line| println!("{line}")),
+        }
+    }
+
     /// Tries once, through this machine's pairing as it is now, and warns of a
     /// cause not warned of last.
     fn attempt(&mut self) -> Tried {
@@ -7311,12 +7326,13 @@ impl Conversion<'_> {
     /// whole, the herds here it publishes already (D508 item 14), and prints
     /// what it wrote. Before that, publishes the removal of each it still
     /// holds that is gone here, as nothing here names those afterwards.
-    /// Changes nothing when the authority can't say which those are.
+    /// Changes nothing when the authority can't say which those are, of one
+    /// herd or of all; those it can tell are published meanwhile.
     fn convert(&mut self) -> Tried {
         if let Some(tried) = self.rewritten() {
             return tried;
         }
-        let (config, url) = (config_of(self.paths), self.url);
+        let url = self.url;
         let pairing = match serve::joined(self.paths.config_dir()) {
             Ok(pairing) if pairing.url == url => pairing,
             Ok(pairing) => {
@@ -7325,79 +7341,132 @@ impl Conversion<'_> {
             }
             Err(e) => return Tried::Not(e, None),
         };
-        let on_authority = match self.published_here(&pairing) {
+        self.convert_through(&pairing, &pairing.log)
+    }
+
+    /// [`Conversion::convert`], once `pairing`, whose log is `log`, was read.
+    fn convert_through(&mut self, pairing: &serve::Joined, log: &dyn herd_log::HerdLog) -> Tried {
+        let (config, url) = (config_of(self.paths), self.url);
+        let on_authority = match self.published_here(&pairing.device, log) {
             Ok(told) => told,
             Err(e) => return Tried::Not(e, None),
         };
         let OnAuthority {
             published,
-            private,
+            mut private,
             removed,
+            untold,
+            unnamed,
         } = on_authority;
+        // One found published before stays so while its log can't be read.
+        let before = self.hosting.published().into_iter();
+        let before = before.filter(|herd| untold.contains_key(herd));
+        let now: BTreeSet<String> = before.chain(published.iter().cloned()).collect();
+        self.hosting.publish_only(now.clone());
         let not = |why| {
-            let herds = published.iter().cloned().collect();
+            let herds = now.clone();
             let pairing = pairing.clone();
             Tried::Not(why, Some(Box::new(Published { pairing, herds })))
         };
-        if let Err(e) = self.publish_removals(&pairing, &removed) {
+        if let Err(e) = self.publish_removals(pairing, log, &removed) {
             return not(e);
         }
+        if let Some(why) = untold.into_values().next() {
+            return not(why);
+        }
         // Telling the authority may take long, and a listed herd outlives its file.
-        let gone = self.paths.definitions.names().map(|defined| {
-            let mut published = published.iter();
-            published.find(|herd| !defined.contains(herd)).cloned()
-        });
-        match gone {
-            Ok(None) => {}
-            Ok(Some(herd)) => return not(anyhow!("{herd} is gone here since it was looked up")),
+        let defined = match self.paths.definitions.names() {
+            Ok(defined) => defined,
             Err(e) => return not(e),
+        };
+        if let Some(herd) = published.iter().find(|herd| !defined.contains(herd)) {
+            return not(anyhow!("{herd} is gone here since it was looked up"));
+        }
+        private.retain(|herd, _| defined.contains(herd));
+        for herd in defined.iter().filter(|herd| !published.contains(herd)) {
+            if self.removing.contains(herd) {
+                private.entry(herd.clone()).or_default();
+            } else if !private.contains_key(herd) {
+                return not(anyhow!(
+                    "{herd} was made here since the herds were looked up"
+                ));
+            }
         }
         if let Err(e) = config::convert_hosted_authority(&config, url, &published) {
             return self.rewritten().unwrap_or_else(|| not(e));
         }
         let shared = published.iter().map(|herd| format!("{herd} = true"));
         let shared: Vec<String> = shared.collect();
-        println!(
+        (self.say)(&format!(
             "{} now shares herds one by one; wrote authority = \"{url}\", follow = [] and [shared] {}",
             config.display(),
             match shared.is_empty() {
                 true => "with no herd".to_string(),
                 false => shared.join(", "),
             }
-        );
+        ));
         for (herd, publisher) in private {
-            println!("{}", left_private(&herd, publisher.as_deref()));
+            (self.say)(&left_private(&herd, publisher.as_deref()));
+        }
+        for herd in unnamed {
+            (self.say)(&format!(
+                "{herd} is left on {url} as it is: it isn't defined here, and its log no longer \
+                 says who published it"
+            ));
         }
         Tried::Converted
     }
 
     /// Sorts the herds defined here, and those the authority lists.
-    fn published_here(&mut self, pairing: &serve::Joined) -> Result<OnAuthority> {
-        let device = Writer::Device(pairing.device.clone());
-        let listed = herd_log::HerdLog::herds(&pairing.log)
+    fn published_here(&mut self, label: &str, log: &dyn herd_log::HerdLog) -> Result<OnAuthority> {
+        let device = Writer::Device(label.into());
+        let listed = (log.herds())
             .map_err(|e| anyhow!(e))
             .context("ask which herds it publishes")?;
         use host_loop::requests;
+        self.removing.extend(self.begun.herds()?);
+        let publishers = self.publishers.clone();
         let whose = |herd: &str| {
-            requests::whose(&device, &pairing.log, &listed, herd)
+            requests::whose(&device, log, &publishers, &listed, herd)
                 .map_err(|e| anyhow!(e))
                 .with_context(|| format!("ask who publishes {herd}"))
         };
         let half_removed = |herd: &str| {
-            requests::half_removed(&device, &pairing.log, herd)
+            if !listed.iter().any(|name| name == herd) {
+                return Ok(false);
+            }
+            requests::half_removed(&device, log, &publishers, herd)
                 .map_err(|e| anyhow!(e))
                 .with_context(|| format!("ask what is left of {herd}"))
+        };
+        // Each herd's own answer, so that one that can't be read holds up no other.
+        let whose = |herd: &str| {
+            let whose = whose(herd)?;
+            let half_removed = whose == requests::Whose::Nobodys && half_removed(herd)?;
+            Ok::<_, anyhow::Error>((whose, half_removed))
         };
         let defined = self.paths.definitions.names()?;
         let mut told = OnAuthority::default();
         let grants = self.grants()?;
         for herd in &defined {
-            let publisher = match whose(herd)? {
+            let (whose, half_removed) = match whose(herd) {
+                Ok(told) => told,
+                Err(e) => {
+                    told.untold.insert(herd.clone(), e);
+                    continue;
+                }
+            };
+            let publisher = match whose {
+                requests::Whose::Own if self.removing.contains(herd) => {
+                    told.removed.push(herd.clone());
+                    None
+                }
                 requests::Whose::Own => {
-                    match self.removing.contains(herd) {
-                        true => told.removed.push(herd.clone()),
-                        false => told.published.push(herd.clone()),
-                    }
+                    told.published.push(herd.clone());
+                    continue;
+                }
+                requests::Whose::CantTell => {
+                    (told.untold).insert(herd.clone(), requests::cant_tell(herd));
                     continue;
                 }
                 requests::Whose::Another(publisher) => {
@@ -7406,7 +7475,9 @@ impl Conversion<'_> {
                 }
                 // A host before this kept the names of private herds too.
                 requests::Whose::Nobodys => {
-                    if self.removing.contains(herd) && half_removed(herd)? {
+                    if half_removed {
+                        // Its log says it was begun, whatever host did.
+                        self.removing.insert(herd.clone());
                         told.removed.push(herd.clone());
                     }
                     self.hosting.forget(herd);
@@ -7416,17 +7487,18 @@ impl Conversion<'_> {
             };
             told.private.insert(herd.clone(), publisher);
         }
-        if self.others.0 != pairing.device {
-            self.others = (pairing.device.clone(), BTreeSet::new());
+        if self.others.0 != label {
+            self.others = (label.into(), BTreeSet::new());
         }
         for herd in listed.iter().filter(|herd| !defined.contains(herd)) {
             if self.others.1.contains(herd) {
                 continue;
             }
-            match whose(herd)? {
-                requests::Whose::Own => told.removed.push(herd.clone()),
-                requests::Whose::Nobodys if half_removed(herd)? => told.removed.push(herd.clone()),
-                _ => drop(self.others.1.insert(herd.clone())),
+            match whose(herd) {
+                Ok((requests::Whose::Own, _) | (_, true)) => told.removed.push(herd.clone()),
+                Ok((requests::Whose::CantTell, _)) => told.unnamed.push(herd.clone()),
+                Ok(_) => drop(self.others.1.insert(herd.clone())),
+                Err(e) => drop(told.untold.insert(herd.clone(), e)),
             }
         }
         Ok(told)
@@ -7445,8 +7517,14 @@ impl Conversion<'_> {
     }
 
     /// Publishes that each of `herds`, published through `pairing` before, is
-    /// gone here. One defined again before its removal was begun is left as it is.
-    fn publish_removals(&mut self, pairing: &serve::Joined, herds: &[String]) -> Result<()> {
+    /// gone here. Fails for one defined again before its removal was begun,
+    /// which is then left as it is.
+    fn publish_removals(
+        &mut self,
+        pairing: &serve::Joined,
+        log: &dyn herd_log::HerdLog,
+        herds: &[String],
+    ) -> Result<()> {
         if herds.is_empty() {
             return Ok(());
         }
@@ -7456,33 +7534,45 @@ impl Conversion<'_> {
             hosted: Some(Arc::new(removing)),
             ..sharing_of(self.paths, pairing)
         };
-        let authority = EmbeddedAuthority::from_env()?;
+        let authority = EmbeddedAuthority::new(&self.paths.state, Some(self.paths.config_dir()));
         let device = Writer::Device(pairing.device.clone());
-        let mirror =
-            host_loop::mirror::Mirror::new(&authority, &pairing.log, &self.paths.home, device)
-                .sharing(Some(sharing.clone()));
+        let mirror = host_loop::mirror::Mirror::new(&authority, log, &self.paths.home, device)
+            .knowing(self.publishers.clone())
+            .sharing(Some(sharing));
         mirror.hold()?;
         let defined = self.paths.definitions.names()?;
-        for herd in herds {
-            if defined.contains(herd) && !self.removing.contains(herd) {
-                continue;
-            }
-            let named = herds.join(", ");
-            // Before anything is sent: the first event removes it there, even if
-            // its answer or a later event is lost.
-            self.removing.insert(herd.clone());
+        let is_back = |herd: &&String| defined.contains(herd) && !self.removing.contains(*herd);
+        let (back, gone): (Vec<&String>, Vec<&String>) = herds.iter().partition(is_back);
+        let gone: Vec<String> = gone.into_iter().cloned().collect();
+        // What can fail on this machine alone comes first, as nothing is begun then.
+        let grants = self.grants()?;
+        for herd in &gone {
             self.hosting.forget(herd);
             // A herd made under its name is private, and holds none of its names.
-            self.grants()?.leave_out(herd)?;
+            grants.leave_out(herd)?;
+        }
+        // All of them before anything is sent: the first event removes a herd
+        // there even if its answer is lost, and one that fails ends this try.
+        self.begun.add(&gone)?;
+        self.removing.extend(gone.iter().cloned());
+        let named = gone.join(", ");
+        for herd in &gone {
             mirror.publish_removed(herd, 1).with_context(|| {
                 format!("publish the removal of herds gone here ({named}), at {herd}")
             })?;
-            println!(
-                "published {herd}'s removal to {}, as it is gone here",
+            let why = match defined.contains(herd) {
+                true => "as the herd published from here is gone; the one here now is another",
+                false => "as it is gone here",
+            };
+            (self.say)(&format!(
+                "published {herd}'s removal to {}, {why}",
                 self.url
-            );
+            ));
         }
-        Ok(())
+        match back.first() {
+            Some(herd) => bail!("{herd} is defined here again since it was looked up"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -7494,8 +7584,12 @@ struct OnAuthority {
     /// Defined here, and not.
     private: share::LeftPrivate,
     /// Published from here and not all removed since, but defined here no more,
-    /// or only by a herd made since its removal was begun.
+    /// or only by a herd made since its removal was begun, which is in `private` too.
     removed: Vec<String>,
+    /// Of which that can't be told just now, and why.
+    untold: BTreeMap<String, anyhow::Error>,
+    /// Not defined here, and published by someone their logs no longer name.
+    unnamed: Vec<String>,
 }
 
 /// Publishes this machine's herds that `sharing` shares through `pairing`, and

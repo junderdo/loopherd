@@ -1245,6 +1245,13 @@ authority counts only once it has held still for two seconds. Until then:
   lists, this machine published last and nobody removed since. Any other is
   private, whenever you made it and whatever its name, and its feed reserves
   no names on the authority.
+- A herd whose log the authority can't give, or whose log was compacted until it
+  no longer says who published the herd, holds back the rewrite but no other
+  herd: it is neither published anew nor made private, and the host says which
+  one and why. If the log never says again, write the new form yourself, as
+  above, with each herd to share as `<herd> = true` under `[shared]`. A herd
+  that isn't defined here and whose log no longer says it is left there, and the
+  host names it.
 - While the authority can't say which herds those are, feed goes on only in a
   herd whose grants this machine has a full record of, as a shared herd's does
   ("Feeding a shared herd" above). Any other stops, a private one too.
@@ -1254,9 +1261,13 @@ authority counts only once it has held still for two seconds. Until then:
 - If you delete a published herd's file by hand, the host publishes the removal
   at its next try. A file you put back under that name before that try counts as
   the same herd, edited, and stays published. Once the host has begun to
-  publish the removal, it finishes it, even after a failure, and a file you make
-  under that name is a new herd and private. Only a host restarted before any of
-  the removal reached the authority forgets that it had begun.
+  publish the removal, it finishes it, even after a failure or a restart, and a
+  file you make under that name is a new herd and private: its feed tells the
+  authority nothing and doesn't wait for it. Of several herds whose files are
+  gone, the removals begin together, before the first is sent. A try that fails
+  on this machine before that, as when `grants.json` can't be read, begins none.
+  The host keeps the removals it began in `removing.json` in the state dir's
+  `authority` folder, until `config.toml` has the new form.
 - `herd share` refuses.
 
 ### What the host does
