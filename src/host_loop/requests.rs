@@ -978,6 +978,7 @@ impl Requests {
         };
         let mut failed = vec![];
         let grants = Grants::new(&sharing.state, &sharing.url);
+        let place = sharing.place();
         for herd in &defined {
             let share = shares.get(herd);
             // While it isn't shared from here, another machine may publish it.
@@ -985,6 +986,12 @@ impl Requests {
                 && let Err(e) = grants.doubt(herd)
             {
                 failed.push(format!("{herd}: {e:#}"));
+            }
+            // A followed herd of that name is used instead, and the place kept
+            // for it is the members' runner's.
+            if share.is_none() && place.follows(herd) {
+                self.forget(herd);
+                continue;
             }
             if (share.is_none() || share != self.shared.get(herd))
                 && let Err(e) = self.unshared(herd, share)
@@ -996,7 +1003,6 @@ impl Requests {
             Ok(herds) => herds,
             Err(e) => return vec![format!("the logs: {e}")],
         };
-        let place = sharing.place();
         // A name a followed herd's member had here isn't given to one of a shared herd's.
         let desk = &desk.on(desk.authority.joined_at(&place), desk.paths);
         self.followed = Some(place);

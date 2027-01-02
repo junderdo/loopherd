@@ -37,10 +37,18 @@ enum Msg {
     Stop,
 }
 
+/// Every pane herdr had open, as it answered a view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPanes {
+    /// When herdr was asked.
+    pub asked: Instant,
+    pub panes: Vec<String>,
+}
+
 /// What a view tells the watcher behind its [`Watch`].
 enum Told {
-    /// The panes it shows, and, when it knows, every pane herdr has open.
-    Shows(Vec<String>, Option<Vec<String>>),
+    /// The panes it shows, and, once herdr has answered it, every pane herdr had open.
+    Shows(Vec<String>, Option<OpenPanes>),
     Gone,
 }
 
@@ -56,11 +64,12 @@ impl Watch {
         (self.tell)(Told::Shows(panes, None));
     }
 
-    /// As [`Watch::show`], with every pane herdr had `open` when last asked, so
-    /// one that closed since another view of a [`SharedWatch`] last looked
-    /// isn't subscribed to for it.
-    pub fn show_open(&self, panes: Vec<String>, open: Vec<String>) {
-        (self.tell)(Told::Shows(panes, Some(open)));
+    /// As [`Watch::show`], with every pane herdr had `open` when it last
+    /// answered, if it has, so one that closed since another view of a
+    /// [`SharedWatch`] last looked isn't subscribed to for it. The view that
+    /// asked herdr last is the one believed.
+    pub fn show_open(&self, panes: Vec<String>, open: Option<OpenPanes>) {
+        (self.tell)(Told::Shows(panes, open));
     }
 }
 
@@ -82,14 +91,18 @@ struct Views {
     next_id: u64,
     signals: BTreeMap<u64, Sender<Signal>>,
     shown: BTreeMap<u64, Vec<String>>,
-    /// Every pane herdr had open, as the view that asked it last said.
-    open: Option<Vec<String>>,
+    /// By the view that asked herdr last.
+    open: Option<OpenPanes>,
 }
 
 impl Views {
     fn panes(&self) -> Vec<String> {
         let shown: BTreeSet<&String> = self.shown.values().flatten().collect();
-        let open = |pane: &&String| self.open.as_ref().is_none_or(|open| open.contains(pane));
+        let open = |pane: &&String| {
+            self.open
+                .as_ref()
+                .is_none_or(|open| open.panes.contains(pane))
+        };
         shown.into_iter().filter(open).cloned().collect()
     }
 }
@@ -125,7 +138,12 @@ impl SharedWatch {
             let mut views = views.lock().unwrap_or_else(PoisonError::into_inner);
             match told {
                 Told::Shows(panes, open) => {
-                    views.open = open.or(views.open.take());
+                    let older = |known: &OpenPanes| {
+                        open.as_ref().is_none_or(|open| open.asked < known.asked)
+                    };
+                    if !views.open.as_ref().is_some_and(older) {
+                        views.open = open;
+                    }
                     views.shown.insert(id, panes);
                 }
                 Told::Gone => {
@@ -533,16 +551,54 @@ mod tests {
         }
     }
 
+    fn all(panes: &[&str]) -> Vec<String> {
+        panes.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn open_at(asked: Instant, panes: &[&str]) -> Option<OpenPanes> {
+        let panes = all(panes);
+        Some(OpenPanes { asked, panes })
+    }
+
+    #[test]
+    fn a_view_herdr_hasnt_answered_or_answered_earlier_leaves_the_others_panes_subscribed() {
+        let t0 = Instant::now();
+        for (case, stale) in [("unanswered", None), ("earlier", open_at(t0, &["w1:pa"]))] {
+            let fake = FakeSubscriber::default();
+            let shared = SharedWatch::new(fake.clone());
+            let (one, two) = (shared.view(), shared.view());
+            let later = open_at(t0 + Duration::from_secs(1), &["w1:pa", "w1:pb"]);
+            two.show_open(all(&["w1:pb"]), later.clone());
+            until("the answered view's pane", || {
+                fake.open() == [lifecycle(), status(&["w1:pb"])]
+            });
+            let attempts = fake.attempts();
+
+            for _ in 0..3 {
+                one.show_open(vec![], stale.clone());
+                two.show_open(all(&["w1:pb"]), later.clone());
+            }
+
+            // Tells when the watcher has handled the above.
+            two.show_open(all(&["w1:pa", "w1:pb"]), later);
+            until("the last panes", || {
+                fake.open() == [lifecycle(), status(&["w1:pa", "w1:pb"])]
+            });
+            assert_eq!(fake.attempts(), attempts + 1, "{case}");
+        }
+    }
+
     #[test]
     fn two_views_share_one_subscription_to_the_panes_either_shows() {
         let fake = FakeSubscriber::default();
         let shared = SharedWatch::new(fake.clone());
         let (one, two) = (shared.view(), shared.view());
         let subscribed = |panes: &[&str]| fake.open() == [lifecycle(), status(panes)];
-        let all = |panes: &[&str]| panes.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let t0 = Instant::now();
 
-        one.show_open(all(&["w1:pa", "w1:pb"]), all(&["w1:pa", "w1:pb", "w1:pc"]));
-        two.show_open(all(&["w1:pc"]), all(&["w1:pa", "w1:pb", "w1:pc"]));
+        let every = open_at(t0, &["w1:pa", "w1:pb", "w1:pc"]);
+        one.show_open(all(&["w1:pa", "w1:pb"]), every.clone());
+        two.show_open(all(&["w1:pc"]), every);
         until("both views' panes", || {
             subscribed(&["w1:pa", "w1:pb", "w1:pc"])
         });
@@ -556,7 +612,8 @@ mod tests {
         }
 
         // `two` saw w1:pb close, which `one` still shows.
-        two.show_open(all(&["w1:pc"]), all(&["w1:pa", "w1:pc"]));
+        let later = open_at(t0 + Duration::from_secs(1), &["w1:pa", "w1:pc"]);
+        two.show_open(all(&["w1:pc"]), later);
         until("no closed pane", || subscribed(&["w1:pa", "w1:pc"]));
         drop(one);
         until("the other's pane alone", || subscribed(&["w1:pc"]));

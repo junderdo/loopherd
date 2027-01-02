@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::bail;
 use serde_json::{Value, json};
 
-use super::requests::{People, Writer};
+use super::requests::{People, Requests, Writer};
 use super::{HostLoop, Job, MembersHost, run_jobs};
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd::Paths;
@@ -96,6 +96,21 @@ impl Laptop {
         panic!("{member} has no mailbox file");
     }
 
+    fn places(&self) -> std::path::PathBuf {
+        self.root.path().join("authority/host/here")
+    }
+
+    fn sharing(&self) -> Sharing {
+        Sharing {
+            config_dir: self.root.path().into(),
+            state: self.root.path().into(),
+            url: URL.into(),
+            key: KEY,
+            device: "laptop".into(),
+            hosted: None,
+        }
+    }
+
     /// Runs both jobs as `loopherd host` does until `holds`, and some passes more.
     fn host_until(&self, what: &str, holds: impl Fn() -> bool) {
         let dir = self.root.path();
@@ -105,7 +120,7 @@ impl Laptop {
             home: dir,
         };
         let paths = Paths::under(dir);
-        let places = dir.join("authority/host/here");
+        let places = self.places();
         let watch = SharedWatch::new(self.subscriber.clone());
         let publish = |stop: &Arc<AtomicBool>| {
             let host = HostLoop {
@@ -121,14 +136,7 @@ impl Laptop {
                 watch: watch.view(),
                 places: Some(places.clone()),
                 request_poll: POLL,
-                sharing: Some(Sharing {
-                    config_dir: dir.into(),
-                    state: dir.into(),
-                    url: URL.into(),
-                    key: KEY,
-                    device: "laptop".into(),
-                    hosted: None,
-                }),
+                sharing: Some(self.sharing()),
             };
             host.run(stop.clone());
             Ok(())
@@ -292,6 +300,45 @@ fn one_host_sends_each_kind_of_members_writes_where_they_go_and_runs_each_reques
     };
     assert!(!has("alpha", &["my-1", "mine", "z-1", "zeta"]));
     assert!(!has("zeta", &["my-1", "mine", "pr-7", "alpha"]));
+}
+
+#[test]
+fn the_place_kept_for_a_followed_herd_outlives_the_publisher_beside_a_herd_file_of_its_name() {
+    let laptop = Laptop::new();
+    laptop.host_until("the followed herd's member sent", || {
+        laptop.count("alpha", "member_set", "pr-7") == 1
+    });
+    let dir = laptop.root.path();
+    let herds = EmbeddedAuthority::at(dir);
+    let herds = herds.herds();
+    herds
+        .create("alpha", "repo = \"/r\"\n", &[], &|| Ok(()))
+        .unwrap();
+    let asked = laptop.ask("alpha", "pr-7", "hi", Some("laptop"));
+    laptop.host_until("the request answered", || {
+        !laptop.answers("alpha", asked).is_empty()
+    });
+    let kept = || std::fs::read_to_string(laptop.places().join("alpha.json")).ok();
+    let before = kept();
+    assert!(before.is_some());
+
+    // Alone, as the members' runner would write a lost place again.
+    let mut publisher = Requests::new(Writer::Device("laptop".into()), Some(laptop.places()))
+        .sharing(Some(laptop.sharing()));
+    let paths = Paths::under(dir);
+    let desk = crate::test_fakes::desk(
+        EmbeddedAuthority::at(dir),
+        &paths,
+        &laptop.herdr,
+        People::Remote,
+    );
+    assert_eq!(publisher.pass(&*laptop.log, &desk), Vec::<String>::new());
+
+    assert_eq!(kept(), before);
+    laptop.host_until("nothing more", || true);
+    assert_eq!(laptop.answers("alpha", asked), [0]);
+    let told = [("pr-7".to_string(), "hi".to_string())];
+    assert_eq!(laptop.herdr.prompts(), told);
 }
 
 #[test]

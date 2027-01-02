@@ -21,7 +21,7 @@ use crate::host_loop::shepherd_work::ShepherdWork;
 use crate::ledger::{AgentRecord, Ledger};
 use crate::matching::{follow_continued, mismatched_session};
 use crate::share::{self, Left, Sharing};
-use crate::tui::watcher::{Signal, Watch};
+use crate::tui::watcher::{OpenPanes, Signal, Watch};
 use crate::watch::loop_checks::Loop;
 
 /// Runs passes until `stop` is set: every `poll`, and at once when herdr
@@ -86,7 +86,8 @@ pub(super) struct PushedAgents {
     in_pass: bool,
     /// The herds herdr's latest answer was applied to.
     applied: BTreeSet<String>,
-    open: Vec<String>,
+    /// `None` until herdr has answered.
+    open: Option<OpenPanes>,
     /// Each member's ledger session when herdr last answered.
     sessions: BTreeMap<String, Option<String>>,
     /// Each herd's panes when they were last found.
@@ -101,7 +102,7 @@ impl Default for PushedAgents {
             unread: true,
             in_pass: false,
             applied: BTreeSet::new(),
-            open: vec![],
+            open: None,
             sessions: BTreeMap::new(),
             shown: BTreeMap::new(),
             wait: AGENTS_WAIT,
@@ -111,8 +112,8 @@ impl Default for PushedAgents {
 }
 
 impl PushedAgents {
-    /// Every pane herdr had open when it last answered.
-    pub(super) fn open(&self) -> Vec<String> {
+    /// Every pane herdr had open when it last answered, if it has.
+    pub(super) fn open(&self) -> Option<OpenPanes> {
         self.open.clone()
     }
 
@@ -134,6 +135,7 @@ impl PushedAgents {
         if !self.unread || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return None;
         }
+        let asked = Instant::now();
         let answer = herdr.agents_within(self.wait);
         let hung = matches!(answer, Ok(None));
         self.retry_at = hung.then(|| Instant::now() + HUNG_BACKOFF);
@@ -146,7 +148,8 @@ impl PushedAgents {
         self.unread = false;
         self.in_pass = true;
         self.applied.clear();
-        self.open = agents.iter().map(|a| a.pane_id.clone()).collect();
+        let panes = agents.iter().map(|a| a.pane_id.clone()).collect();
+        self.open = Some(OpenPanes { asked, panes });
         Some(agents)
     }
 
@@ -182,7 +185,7 @@ impl PushedAgents {
             .shown
             .values()
             .flatten()
-            .filter(|pane| self.open.contains(pane))
+            .filter(|pane| (self.open.as_ref()).is_some_and(|open| open.panes.contains(pane)))
             .collect();
         shown.into_iter().cloned().collect()
     }
@@ -2035,6 +2038,7 @@ mod tests {
         answer.send(()).unwrap();
         for _ in 0..3 {
             pushed.changed();
+            assert!(pushed.open().is_none(), "nothing known of herdr's panes");
             assert!(
                 pushed.read(&herdr, &ledger).is_none(),
                 "asked within the backoff"
