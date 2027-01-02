@@ -1213,8 +1213,6 @@ mod tests {
         served.log.compact("alpha", head).unwrap();
     }
 
-    /// What `inbox` claims of `herds` until `enough` of the lines so far, or
-    /// for 20 seconds, whatever fails meanwhile.
     #[test]
     fn a_followed_herds_message_is_claimed_as_the_shepherd_its_file_names() {
         let served = Served::on_a_cloud();
@@ -1232,6 +1230,8 @@ mod tests {
             let mut lines = served.answering(|| claimed(&inbox, "shepherd-ann", &herds, true));
             // Less what came before in the thread, if they weren't claimed at once.
             lines.retain(|line| line.starts_with("phone message"));
+            // Each herd is followed on its own, so either's message may be claimed first.
+            lines.sort();
             let expected = [line("alpha", alpha, "one"), line("beta", beta, "two")];
             match followed {
                 false => assert_eq!(lines, Vec::<String>::new()),
@@ -1269,6 +1269,8 @@ mod tests {
         assert!(!claims_file(&left, "shepherd").exists());
     }
 
+    /// What `inbox` claims of `herds` until `enough` of the lines so far, or
+    /// for 20 seconds, whatever fails meanwhile.
     fn claimed_until(
         inbox: &Inbox,
         herds: &[&str],
