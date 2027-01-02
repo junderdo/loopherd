@@ -199,6 +199,7 @@ pub fn checks(
                     setup,
                     herd,
                     retire_from.as_deref(),
+                    procs,
                     tokens,
                 ));
             }
@@ -1967,21 +1968,27 @@ pub trait ExpiringTokens {
 }
 
 /// A warning for each gh token of a lead on the herdr at `here` that expires while
-/// no broker runs to renew it, as the lead's sandbox stops its own gh doing (D512).
+/// no broker runs to renew it, as the lead's sandbox stops its own gh doing (D512),
+/// and those of [`unled_token_checks`].
 fn expiring_token_checks(
     setup: &Setup,
     only: Option<&str>,
     here: Option<&Path>,
+    procs: &dyn Procs,
     tokens: &dyn ExpiringTokens,
 ) -> Vec<Check> {
     let ledger = setup.authority.ledger();
     // An unreadable ledger fails in state_checks.
     let entries = ledger.entries().unwrap_or_default();
-    let unserved = entries.values().filter(|r| {
-        !r.retired
-            && r.is_lead()
-            && only.is_none_or(|herd| r.herd.as_deref() == Some(herd))
-            && r.hosted_elsewhere(ledger.host()).is_none()
+    let members: Vec<&AgentRecord> = (entries.values())
+        .filter(|r| {
+            !r.retired
+                && only.is_none_or(|herd| r.herd.as_deref() == Some(herd))
+                && r.hosted_elsewhere(ledger.host()).is_none()
+        })
+        .collect();
+    let unserved = members.iter().filter(|r| {
+        r.is_lead()
             && here.is_none_or(|here| !elsewhere(Some(here), r))
             && !crate::broker::running(&setup.paths, &r.name)
     });
@@ -2012,7 +2019,62 @@ fn expiring_token_checks(
             ));
         }
     }
+    let active = || (*active).clone();
+    checks.extend(unled_token_checks(
+        &setup.paths,
+        &members,
+        procs,
+        tokens,
+        &active,
+    ));
     checks
+}
+
+/// A warning for each herd with a sandboxed worker and no lead among `members`,
+/// this machine's unretired ones, whose own gh account's token expires: the
+/// worker's sandbox stops its gh renewing it, and no broker does. An open lead's
+/// broker does, or its own check says it is down.
+fn unled_token_checks(
+    paths: &Paths,
+    members: &[&AgentRecord],
+    procs: &dyn Procs,
+    tokens: &dyn ExpiringTokens,
+    active: &dyn Fn() -> Option<String>,
+) -> Vec<Check> {
+    let (leads, workers): (Vec<&AgentRecord>, Vec<&AgentRecord>) =
+        members.iter().partition(|r| r.may_be_lead());
+    let led: BTreeSet<&str> = leads.iter().filter_map(|r| r.herd.as_deref()).collect();
+    let unled: BTreeSet<&str> = (workers.iter())
+        .filter(|r| crate::worker_sandbox::runs_sandboxed(paths, procs, r))
+        .filter_map(|r| r.herd.as_deref())
+        .filter(|herd| !led.contains(herd))
+        .collect();
+    let check = |herd: &str| {
+        let named = crate::gh_renewal::account(paths, herd)?;
+        // The herd's own comes first, spelled as gh does; the other isn't looked at (D512).
+        let account = crate::gh_renewal::accounts(named, active).swap_remove(0);
+        if !tokens.expires(account.as_deref()) {
+            return None;
+        }
+        let whose = account.unwrap_or("gh's active account".into());
+        let lead = match crate::herd::lead_sandbox(paths, herd) {
+            Ok(_) => format!("loopherd lead {herd}"),
+            Err(_) => format!("add a [lead] to its herd file and run loopherd lead {herd}"),
+        };
+        Some(warning(
+            &format!("herd {herd} gh token"),
+            format!(
+                "the gh token its sandboxed workers use, {whose}'s, expires, and no lead's \
+                 broker runs here to renew it, so their gh and git fetch fail with HTTP 401 \
+                 once it has"
+            ),
+            format!(
+                "gh auth login --no-expiring for a token that doesn't expire, or {lead}, whose \
+                 broker renews it"
+            ),
+        ))
+    };
+    unled.into_iter().filter_map(check).collect()
 }
 
 /// A warning for each credentials lead whose stored token GitHub refuses
@@ -8228,7 +8290,7 @@ mod tests {
         let _serving = crate::broker::stand_in(m.paths(), "lead-up");
         let setup = m.setup.as_ref().unwrap();
         let warned = |only: Option<&str>, tokens: Expiring| -> Vec<String> {
-            expiring_token_checks(setup, only, None, &tokens)
+            expiring_token_checks(setup, only, None, &m.procs, &tokens)
                 .iter()
                 .map(|c| format!("{}: {}; {}", c.name, c.detail, c.fix.as_deref().unwrap()))
                 .collect()
@@ -8270,14 +8332,155 @@ mod tests {
         assert!(warned(Some("own"), same()).is_empty());
     }
 
+    /// A worker of `herd` its ledger entry shows started with its sandbox.
+    fn sandboxed_worker(m: &Machine, name: &str, herd: &str) -> AgentRecord {
+        let settings = crate::sandbox::settings_file(m.paths(), name);
+        AgentRecord {
+            claude_args: vec!["--settings".into(), settings.display().to_string()],
+            ..member(name, herd, "w1:p1", None)
+        }
+    }
+
+    fn lead_of(herd: &str) -> AgentRecord {
+        AgentRecord {
+            role: Some(crate::ledger::Role::Lead),
+            ..member(&format!("lead-{herd}"), herd, "w1:p2", None)
+        }
+    }
+
+    const LEAD: &str = "[lead]\nprompt = \"go\"\n";
+
+    /// The gh token warnings of a machine whose herd `h`, of account acme, has
+    /// `tables` in its file and `members` in the ledger, where `tokens` expire.
+    fn worker_token_warnings(
+        m: &Machine,
+        tables: &str,
+        members: &[AgentRecord],
+        tokens: Expiring,
+    ) -> Vec<String> {
+        let repo = m.herd("h");
+        let text = format!("gh_account = \"acme\"\nrepo = {repo:?}\n{tables}");
+        m.herd_file("h", &text);
+        m.ledger(members);
+        expiring_token_checks(m.setup.as_ref().unwrap(), None, None, &m.procs, &tokens)
+            .iter()
+            .map(|c| format!("{}: {}; {}", c.name, c.detail, c.fix.as_deref().unwrap()))
+            .collect()
+    }
+
+    fn acmes() -> Expiring {
+        Expiring(&[Some("acme")], Some("other"))
+    }
+
+    fn unled_warning(whose: &str, lead_fix: &str) -> String {
+        format!(
+            "herd h gh token: the gh token its sandboxed workers use, {whose}'s, expires, and no \
+             lead's broker runs here to renew it, so their gh and git fetch fail with HTTP 401 \
+             once it has; gh auth login --no-expiring for a token that doesn't expire, or \
+             {lead_fix}, whose broker renews it"
+        )
+    }
+
+    #[test]
+    fn a_herd_with_sandboxed_workers_and_no_lead_here_is_warned_once_of_its_expiring_gh_token() {
+        let retired = AgentRecord {
+            retired: true,
+            ..lead_of("h")
+        };
+        let away = AgentRecord {
+            host: Some("desk".into()),
+            ..lead_of("h")
+        };
+        let run = "loopherd lead h";
+        let add = "add a [lead] to its herd file and run loopherd lead h";
+        for (case, tables, lead, fix) in [
+            ("no [lead]", "", None, add),
+            ("lead never started", LEAD, None, run),
+            ("retired lead", LEAD, Some(retired), run),
+            ("lead on another host", LEAD, Some(away), run),
+        ] {
+            let m = machine(&ALL);
+            let workers = ["w-1", "w-2"].map(|name| sandboxed_worker(&m, name, "h"));
+            let members: Vec<_> = workers.into_iter().chain(lead).collect();
+
+            let warned = worker_token_warnings(&m, tables, &members, acmes());
+
+            assert_eq!(warned, [unled_warning("acme", fix)], "{case}");
+        }
+    }
+
+    #[test]
+    fn only_the_gh_token_of_an_unled_herds_own_account_is_asked_about() {
+        let m = machine(&ALL);
+        let worker = [sandboxed_worker(&m, "w-1", "h")];
+        let warned = |tokens| worker_token_warnings(&m, LEAD, &worker, tokens);
+
+        assert!(warned(Expiring(&[], Some("other"))).is_empty(), "it lasts");
+        assert!(
+            warned(Expiring(&[Some("other"), None], Some("other"))).is_empty(),
+            "only gh's active account's expires"
+        );
+        // gh finds a token only by the login as it spells it.
+        assert_eq!(
+            warned(Expiring(&[Some("Acme")], Some("Acme"))),
+            [unled_warning("Acme", "loopherd lead h")]
+        );
+    }
+
+    #[test]
+    fn a_herd_none_of_whose_workers_here_needs_a_broker_to_renew_its_gh_token_isnt_warned() {
+        let credentials = format!("{LEAD}merge_guard = \"credentials\"\n");
+        let sandboxed = |m: &Machine| sandboxed_worker(m, "w-1", "h");
+        type Worker<'a> = &'a dyn Fn(&Machine) -> AgentRecord;
+        let cases: [(&str, &str, Worker); 5] = [
+            ("credentials guard", &credentials, &sandboxed),
+            ("unsandboxed", LEAD, &|_| member("w-1", "h", "w1:p1", None)),
+            ("on another host", LEAD, &|m| AgentRecord {
+                host: Some("desk".into()),
+                ..sandboxed(m)
+            }),
+            ("retired", LEAD, &|m| AgentRecord {
+                retired: true,
+                ..sandboxed(m)
+            }),
+            ("resumed without its settings", LEAD, &|m| AgentRecord {
+                process: Some(PANE_CLAUDE),
+                ..sandboxed(m)
+            }),
+        ];
+        for (case, tables, worker) in cases {
+            let mut m = machine(&ALL);
+            set_lead_line(&mut m, &["--resume".into(), "abc".into()]);
+            let worker = worker(&m);
+
+            let warned = worker_token_warnings(&m, tables, &[worker], acmes());
+
+            assert_eq!(warned, Vec::<String>::new(), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_open_lead_speaks_for_its_sandboxed_workers_gh_token() {
+        let m = machine(&ALL);
+        let members = [sandboxed_worker(&m, "w-1", "h"), lead_of("h")];
+        let warned = || worker_token_warnings(&m, LEAD, &members, acmes());
+
+        let down = warned();
+        assert_eq!(down.len(), 1, "{down:?}");
+        assert!(down[0].starts_with("gh token lead-h: "), "{down:?}");
+
+        let _serving = crate::broker::stand_in(m.paths(), "lead-h");
+        assert_eq!(warned(), Vec::<String>::new(), "its broker renews it");
+    }
+
     #[test]
     fn an_expiring_gh_token_is_warned_of_except_on_native_windows() {
         let mut m = machine(&ALL);
-        let repo = m.herd("h");
-        m.herd_file("h", &format!("repo = {repo:?}\n[lead]\nprompt = \"go\"\n"));
-        let mut lead = member("lead-h", "h", "w1:p1", None);
-        lead.role = Some(crate::ledger::Role::Lead);
-        m.ledger(&[lead]);
+        for herd in ["h", "unled"] {
+            let repo = m.herd(herd);
+            m.herd_file(herd, &format!("repo = {repo:?}\n{LEAD}"));
+        }
+        m.ledger(&[lead_of("h"), sandboxed_worker(&m, "w-1", "unled")]);
 
         for (native_windows, warned) in [(false, true), (true, false)] {
             m.install.native_windows = native_windows;
@@ -8285,8 +8488,11 @@ mod tests {
             let (procs, logins) = (&m.procs, &m.logins);
             let checks = checks(&m.install, &m.setup, None, &herdr(), procs, logins, &tokens);
 
-            let found = checks.unwrap().iter().any(|c| c.name == "gh token lead-h");
-            assert_eq!(found, warned, "native Windows: {native_windows}");
+            let checks = checks.unwrap();
+            for name in ["gh token lead-h", "herd unled gh token"] {
+                let found = checks.iter().any(|c| c.name == name);
+                assert_eq!(found, warned, "{name}, native Windows: {native_windows}");
+            }
         }
     }
 

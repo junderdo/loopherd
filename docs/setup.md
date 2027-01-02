@@ -119,8 +119,12 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
   hasn't been tried with a real expiring token yet. To not depend on it, log in
   with `gh auth login --no-expiring`, which asks GitHub for a token that
   doesn't expire. `loopherd doctor` warns when a lead's token expires and its
-  broker isn't running. A `merge_guard = "credentials"` lead uses its own fixed
-  token and needs none of this.
+  broker isn't running. It also warns, once per herd, when the herd has a
+  sandboxed worker but no open lead on this machine and its account's token
+  expires. That is only a warning: nothing renews the token until you follow its
+  fix. A worker that uses another account than the herd's isn't looked at. A
+  `merge_guard = "credentials"` herd uses its own fixed token and needs none of
+  this.
 - **What still gets past it.** Workers run unsandboxed, so a lead can have
   one act for it, and most of the state dir stays writable to it.
 - **The broker.** Its `tell`, `read`, `status`, `feed`, `add`, `prompt`,

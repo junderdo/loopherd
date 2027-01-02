@@ -818,6 +818,14 @@ fn live_line(procs: &dyn Procs, record: &AgentRecord) -> Option<Vec<String>> {
     crate::process::live(procs, record.process).and_then(|p| procs.cmdline(p.pid))
 }
 
+/// Whether worker `record` runs in the sandbox loopherd wrote it, whatever its
+/// herd's `[worker]` says by now.
+pub fn runs_sandboxed(paths: &Paths, procs: &dyn Procs, record: &AgentRecord) -> bool {
+    let live = live_line(procs, record);
+    let launched = live.as_deref().unwrap_or(&record.claude_args);
+    crate::sandbox::launched_with_settings(paths, &record.name, launched)
+}
+
 /// Why running worker `record` is without the sandbox its herd's `[worker]`
 /// turns on, with that herd and its mode; `None` when it has it or needn't.
 pub fn running_unsandboxed(
