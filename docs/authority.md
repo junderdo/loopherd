@@ -1249,10 +1249,10 @@ authority counts only once it has held still for two seconds. Until then:
   no longer says who published the herd, holds back the rewrite but no other
   herd: it is neither published anew nor made private, and the host names each
   and says why. One the log no longer names a publisher of stops being published
-  too, and isn't removed, as another machine may have taken it over. If the log never says again, write the new form yourself, as
-  above, with each herd to share as `<herd> = true` under `[shared]`. A herd
-  that isn't defined here and whose log no longer says it is left there, and the
-  host names it.
+  too, and isn't removed, as another machine may have taken it over. If the log
+  never says again, write the new form yourself, as above, with each herd to
+  share as `<herd> = true` under `[shared]`. A herd that isn't defined here and
+  whose log no longer says it is left there, and the host names it.
 - While the authority can't say which herds those are, feed goes on only in a
   herd whose grants this machine has a full record of, as a shared herd's does
   ("Feeding a shared herd" above). Any other stops, a private one too.
