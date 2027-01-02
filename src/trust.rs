@@ -588,13 +588,15 @@ fn started_since(entry: &Value, revoked_at: Option<u64>) -> bool {
 
 /// Whether `entry` was made by [`Trust::grant`] or is a late save of that,
 /// not the human's since `revoked_at`. While `dir` is gone, any entry is that
-/// but one [`started_since`]. With `dir` there again it must be shown: Claude
-/// notes its start, before the revoke, and a graceful shutdown as it exits.
-/// The human accepting the dialog over such an entry keeps the start but
-/// clears the shutdown.
+/// but one [`started_since`]. With `dir` there again it must be shown: a
+/// Claude exiting after its entry was removed saves one that isn't accepted,
+/// with its start, before the revoke, and a graceful shutdown. An accepted one
+/// may be the human's, whatever else it holds.
 fn is_ours(entry: &Value, dir: &str, revoked_at: Option<u64>) -> bool {
     let remade = revoked_at.is_some() && !gone(Path::new(dir));
-    let saved_at_exit = entry["lastStartTime"].is_number() && entry["lastGracefulShutdown"] == true;
+    let saved_at_exit = entry["hasTrustDialogAccepted"] == false
+        && entry["lastStartTime"].is_number()
+        && entry["lastGracefulShutdown"] == true;
     !started_since(entry, revoked_at) && (!remade || saved_at_exit)
 }
 
@@ -1331,6 +1333,22 @@ mod tests {
         projects
     }
 
+    /// The entry a Claude of `clone` saves as it exits once its own was
+    /// removed, which Claude Code 2.1.358 leaves unaccepted.
+    fn late_save(trust: &Trust, clone: &Path) {
+        entry_of_a_session_started(trust, clone, -60);
+        change_entry(trust, clone, |entry| {
+            entry["hasTrustDialogAccepted"] = Value::Bool(false);
+            entry["allowedTools"] = serde_json::json!([]);
+        });
+    }
+
+    fn change_entry(trust: &Trust, clone: &Path, change: impl FnOnce(&mut Value)) {
+        let mut file = read_config(&trust.config).unwrap();
+        change(&mut file["projects"][clone.to_str().unwrap()]);
+        write_json(&trust.config, &file).unwrap();
+    }
+
     #[test]
     fn an_entry_whose_session_started_after_the_revoke_is_the_humans_though_its_dir_is_gone() {
         for again in [Trust::forget_gone, |t: &Trust| {
@@ -1369,7 +1387,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let trust = lingering(root.path());
         let (clone, _) = revoked_gone_clone(root.path(), &trust);
-        entry_of_a_session_started(&trust, &clone, -60);
+        late_save(&trust, &clone);
 
         assert_eq!(trust.left_behind().unwrap().len(), 1);
         trust.forget_gone().unwrap();
@@ -1389,7 +1407,7 @@ mod tests {
             again(&trust).unwrap();
 
             for _ in 0..2 {
-                entry_of_a_session_started(&trust, &clone, -60);
+                late_save(&trust, &clone);
                 assert_eq!(trust.left_behind().unwrap().len(), 1);
                 again(&trust).unwrap();
                 assert_eq!(config(root.path())["projects"], serde_json::json!({}));
@@ -1401,22 +1419,43 @@ mod tests {
         }
     }
 
+    /// Each `again` leaves the entry `change` makes of a late save at a
+    /// revoked clone's remade path, and drops the record.
+    fn assert_left_alone_at_a_remade_path(change: fn(&mut Value)) {
+        for again in [Trust::forget_gone, |t: &Trust| {
+            t.revoke(&t.record.with_file_name("clone"))
+        }] {
+            let root = tempfile::tempdir().unwrap();
+            let trust = lingering(root.path());
+            let (clone, _) = revoked_gone_clone(root.path(), &trust);
+            std::fs::create_dir(&clone).unwrap();
+            late_save(&trust, &clone);
+            change_entry(&trust, &clone, change);
+            let theirs = config(root.path());
+
+            assert!(trust.left_behind().unwrap().is_empty());
+            again(&trust).unwrap();
+
+            assert_eq!(config(root.path()), theirs);
+            assert!(trust.recorded().unwrap().is_empty());
+        }
+    }
+
+    /// As a session resumed there, or the retired Claude's exit save merged
+    /// into the human's entry, may leave it.
     #[test]
-    fn a_late_save_the_human_has_since_trusted_at_the_remade_path_is_left_alone() {
-        let root = tempfile::tempdir().unwrap();
-        let trust = lingering(root.path());
-        let (clone, _) = revoked_gone_clone(root.path(), &trust);
-        std::fs::create_dir(&clone).unwrap();
-        entry_of_a_session_started(&trust, &clone, -60);
-        let mut file = config(root.path());
-        file["projects"][clone.to_str().unwrap()]["lastGracefulShutdown"] = Value::Bool(false);
-        write_json(&trust.config, &file).unwrap();
+    fn an_accepted_entry_at_a_remade_path_is_left_alone_though_it_looks_like_a_late_save() {
+        assert_left_alone_at_a_remade_path(|entry| {
+            entry["hasTrustDialogAccepted"] = Value::Bool(true);
+            entry["allowedTools"] = serde_json::json!(["Bash(ls)"]);
+        });
+    }
 
-        assert!(trust.left_behind().unwrap().is_empty());
-        trust.forget_gone().unwrap();
-
-        assert_eq!(config(root.path()), file);
-        assert!(trust.recorded().unwrap().is_empty());
+    #[test]
+    fn an_entry_at_a_remade_path_whose_session_still_runs_is_left_alone() {
+        assert_left_alone_at_a_remade_path(|entry| {
+            entry["lastGracefulShutdown"] = Value::Bool(false);
+        });
     }
 
     #[test]
@@ -1486,7 +1525,7 @@ mod tests {
             trust.forget_gone().unwrap_err();
             assert_eq!(trust.recorded().unwrap(), recorded);
 
-            entry_of_a_session_started(&trust, &clone, -60);
+            late_save(&trust, &clone);
             trust.forget_gone().unwrap();
             assert_eq!(config(root.path())["projects"], serde_json::json!({}));
         }

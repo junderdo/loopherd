@@ -1068,7 +1068,7 @@ fn hidden_check(name: &str, file: &Path) -> Check {
 }
 
 /// One warning per clone loopherd trusted that is gone, or remade since its
-/// retire, while Claude's trust in it remains; removes nothing, as the next feed does.
+/// retire, while Claude's entry for it remains; removes nothing, as the next feed does.
 fn trust_checks(paths: &Paths) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
     match trust.left_behind() {
@@ -1076,13 +1076,13 @@ fn trust_checks(paths: &Paths) -> Vec<Check> {
             .into_iter()
             .map(|grant| {
                 let (dir, file) = (grant.dir, grant.config.display());
-                let gone = match Path::new(&dir).exists() {
-                    true => "was retired and something made it again",
-                    false => "is gone",
+                let (gone, left) = match Path::new(&dir).exists() {
+                    true => ("was retired and something made it again", "entry for"),
+                    false => ("is gone", "trust in"),
                 };
                 warning(
                     "trusted clone",
-                    format!("{dir} {gone}, but Claude's trust in it remains in {file}"),
+                    format!("{dir} {gone}, but Claude's {left} it remains in {file}"),
                     format!("the next feed removes it; or remove projects[\"{dir}\"] from {file}"),
                 )
             })
@@ -4618,7 +4618,11 @@ mod tests {
         std::fs::remove_dir(&clone).unwrap();
         trust.revoke(&clone).unwrap();
         std::fs::create_dir(&clone).unwrap();
-        let entry = json!({"lastStartTime": 1000, "lastGracefulShutdown": true});
+        let entry = json!({
+            "hasTrustDialogAccepted": false,
+            "lastStartTime": 1000,
+            "lastGracefulShutdown": true,
+        });
         let saved = json!({"projects": { clone.to_str().unwrap(): entry }});
         std::fs::write(&m.paths().claude_json, saved.to_string()).unwrap();
 
