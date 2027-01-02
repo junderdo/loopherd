@@ -843,14 +843,15 @@ act as the machine ([D452](decisions/D452.md), [D499](decisions/D499.md)):
 
 - **`report`, `handoff` and the hooks** work without it: they write this
   machine's files, which `loopherd host` sends.
-- **A lead's member verbs, `feed` and `tell`** run in its broker, outside the
-  sandbox, and its `watch` runs outside too.
+- **A lead's member verbs, `feed`, `tell` and `herd get`** run in its broker,
+  outside the sandbox, and its `watch` runs outside too. `herd get` there
+  reads its own herd's keys alone.
 - **`reports`, `herds`, `status` and `stats`** on a joined machine show the
   herds as this machine last synced them, with a line on stderr saying when.
   `reports` there leaves what it shows unread. `loopherd host` syncs each
   second while it runs.
-- **Anything else that asks the authority**, such as `herd get` or `pause`,
-  fails and says the sandbox is why.
+- **Anything else that asks the authority**, such as `pause` or a worker's
+  `herd get`, fails and says the sandbox is why.
 
 A sandboxed member can't forge what `loopherd host` sends either: its commands
 and file tools can't write `$STATE/authority/` ([D500](decisions/D500.md)). A

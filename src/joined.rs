@@ -1135,6 +1135,71 @@ pub struct Freshness {
     pub failed: bool,
 }
 
+/// How long a joined `herd get` waits: it changes nothing, and leads run it routinely (D482).
+const HERD_GET_WAIT: Duration = Duration::from_secs(15);
+
+/// What the host of `herd` on the authority `pairing` reaches answers for `key`
+/// of its file, or which host isn't answering; never this machine's synced
+/// copy (D482). `warn` takes a line for the reader that stops nothing.
+pub fn herd_get(
+    pairing: &crate::serve::Joined,
+    herd: &str,
+    key: &str,
+    warn: &mut dyn FnMut(&str),
+) -> Result<Done> {
+    let log = Arc::new(pairing.log.clone());
+    let mut authority = JoinedAuthority::from_env(Ok(log), &pairing.key)?;
+    if let Some(warning) = authority.sync()? {
+        warn(&format!("loopherd: {warning}"));
+    }
+    if !authority.states().contains_key(herd) {
+        return Err(no_herd(pairing, herd));
+    }
+    let host = authority.herds().hosted_on(herd).map(str::to_string);
+    let id = requests::WriteIds::new(&pairing.device).next_id();
+    let get = Request::HerdGet { key: key.into() };
+    let follow = follows_on(pairing);
+    match authority.send(&follow, herd, &id, &get, None, HERD_GET_WAIT) {
+        Err(e) if e.is::<requests::Unanswered>() => {
+            let waited = HERD_GET_WAIT.as_secs();
+            let busy = "busy with a long request, such as a feed";
+            match host {
+                Some(device) => bail!(
+                    "herd {herd}'s host isn't answering: nothing from {device} in {waited}s; \
+                     start `loopherd host` there if it has stopped, or try again later if it is {busy}"
+                ),
+                // `serve` runs this herd's requests itself, and it took this one.
+                None => bail!(
+                    "herd {herd}'s host isn't answering: nothing from {} in {waited}s; \
+                     it may be {busy}, so try again later",
+                    pairing.url
+                ),
+            }
+        }
+        Err(e) => Err(e),
+        Ok(mut done) => {
+            if let Some(device) = host
+                && done == Done::not_connected(&device)
+            {
+                done.message.push_str(&format!(
+                    "\nherd {herd}'s host isn't answering; start `loopherd host` on {device}"
+                ));
+            }
+            Ok(done)
+        }
+    }
+}
+
+pub fn no_herd(pairing: &crate::serve::Joined, herd: &str) -> anyhow::Error {
+    anyhow::anyhow!("{} has no herd {herd}", pairing.url)
+}
+
+/// Follows a herd's log on the authority `pairing` reaches.
+pub fn follows_on(pairing: &crate::serve::Joined) -> impl Fn(&str, u64) -> Box<dyn Follow> + use<> {
+    let remote = pairing.log.clone();
+    move |herd, cursor| Box::new(remote.follow(herd, cursor)) as Box<dyn Follow>
+}
+
 /// What a reader is told of herds shown as last synced at `synced`, not as they are now.
 fn last_synced(hidden: &TokenHidden, synced: &str) -> String {
     format!("showing the herds as last synced {synced}: {hidden}")
