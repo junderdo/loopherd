@@ -18,6 +18,8 @@ use crate::herd_state::{self, MailboxCache, Observer};
 use crate::herdr::{Agent, AgentStatus, Herdr};
 use crate::host_loop::requests::{LastPublishers, Writer, may_not_have_landed, rate_limited_wait};
 use crate::host_loop::shepherd_work::ShepherdWork;
+use crate::ledger::{AgentRecord, Ledger};
+use crate::matching::{follow_continued, mismatched_session};
 use crate::share::{self, Left, Sharing};
 use crate::tui::watcher::{Signal, Watch};
 use crate::watch::loop_checks::Loop;
@@ -62,7 +64,7 @@ pub(super) fn pass_with_pushes(
     if (mirror.shepherds.as_ref()).is_some_and(ShepherdWork::wants_agents) {
         pushed.changed();
     }
-    let agents = pushed.read(herdr);
+    let agents = pushed.read(herdr, mirror.authority.ledger());
     let mut pass = mirror.pass(agents.as_deref());
     let watched = pushed.passed(std::mem::take(&mut pass.panes), pass.failed.is_empty());
     (pass, watched)
@@ -110,8 +112,9 @@ impl PushedAgents {
         self.unread = true;
     }
 
-    /// herdr's answer to a push some herd still lacks, or `None`.
-    pub(super) fn read(&mut self, herdr: &dyn Herdr) -> Option<Vec<Agent>> {
+    /// herdr's answer to a push some herd still lacks, or `None`. A session
+    /// Claude continued counts as the one it continued in, by `ledger`'s members.
+    pub(super) fn read(&mut self, herdr: &dyn Herdr, ledger: &dyn Ledger) -> Option<Vec<Agent>> {
         self.in_pass = false;
         if !self.unread || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return None;
@@ -119,7 +122,11 @@ impl PushedAgents {
         let answer = herdr.agents_within(self.wait);
         let hung = matches!(answer, Ok(None));
         self.retry_at = hung.then(|| Instant::now() + HUNG_BACKOFF);
-        let agents = answer.ok()??;
+        let mut agents = answer.ok()??;
+        // A ledger that can't be read fails the pass, so herdr is asked again.
+        if let Ok(entries) = ledger.entries() {
+            follow_continued(herdr, &mut agents, entries.values());
+        }
         self.unread = false;
         self.in_pass = true;
         self.applied.clear();
@@ -178,6 +185,7 @@ pub struct Mirror<'a> {
     sent: Cell<u64>,
     loops: Arc<Loops>,
     loop_lines: LoopLines,
+    pane_sessions: PaneSessions,
     /// Says what the herds' shepherds do with their messages; `None` says nothing.
     shepherds: Option<ShepherdWork<'a>>,
 }
@@ -229,6 +237,35 @@ impl LoopLines {
     }
 }
 
+/// Each member's `pane.state` as last sent, by herd and member, for an older
+/// authority, whose fold leaves out the session in it.
+#[derive(Default)]
+struct PaneSessions(RefCell<BTreeMap<(String, String), Value>>);
+
+impl PaneSessions {
+    fn sent(&self, herd: &str, body: &Value) {
+        if body["kind"] == "pane.state"
+            && let Some(member) = body["member"].as_str()
+        {
+            let key = (herd.to_string(), member.to_string());
+            self.0.borrow_mut().insert(key, body.clone());
+        }
+    }
+
+    /// Adds to `folded`, `herd`'s, the sessions sent that it leaves out, so
+    /// they aren't sent again on every push, and their end is sent once.
+    fn recall(&self, herd: &str, folded: &mut Value) {
+        for ((_, member), body) in self.0.borrow().iter().filter(|((h, _), _)| h == herd) {
+            let left_out = folded["panes"][member] == body["state"]
+                && folded["pane_sessions"][member].is_null()
+                && !body["session"].is_null();
+            if left_out {
+                folded["pane_sessions"][member] = body["session"].clone();
+            }
+        }
+    }
+}
+
 fn is_loop_line(body: &Value) -> bool {
     body["kind"] == herd_state::LOOP_STATE
 }
@@ -273,6 +310,7 @@ impl<'a> Mirror<'a> {
             sent: Cell::new(0),
             loops: Arc::default(),
             loop_lines: LoopLines::default(),
+            pane_sessions: PaneSessions::default(),
             shepherds: None,
         }
     }
@@ -522,7 +560,8 @@ impl<'a> Mirror<'a> {
         agents: Option<&[Agent]>,
         pace: Pace,
     ) -> Result<Option<Synced>> {
-        let (folded, head) = self.folded(herd)?;
+        let (mut folded, head) = self.folded(herd)?;
+        self.pane_sessions.recall(herd, &mut folded);
         // On the old form only a herd its log still holds is published, and one
         // made under a removed one's name is another.
         if let Some(hosting) = self.sharing.as_ref().and_then(|s| s.hosted.as_ref())
@@ -611,6 +650,7 @@ impl<'a> Mirror<'a> {
                 Err(e) if self.loop_lines.refuses(&body, &e) => return Ok(count - lines.len()),
                 appended => drop(appended.map_err(|e| anyhow!(e))?),
             }
+            self.pane_sessions.sent(herd, &body);
         }
         if !lines.is_empty() {
             let mut sent = self.loop_lines.sent.borrow_mut();
@@ -642,7 +682,8 @@ impl<'a> Mirror<'a> {
         herd: &str,
         agents: Option<&[Agent]>,
     ) -> Result<(Vec<String>, u64)> {
-        let (folded, head) = self.folded(herd)?;
+        let (mut folded, head) = self.folded(herd)?;
+        self.pane_sessions.recall(herd, &mut folded);
         let mut observed = observer.observe(herd, &mut self.mailboxes.borrow_mut())?;
         let here = self.authority.ledger().host();
         let mut panes = add_panes(&mut observed, &folded, agents, here);
@@ -676,9 +717,11 @@ fn as_host(mut body: Value) -> Value {
     body
 }
 
-/// Sets each member's pane state: herdr's for an unretired member hosted
-/// `here` when `agents` has its answer, else the one the log holds. A member
-/// hosted elsewhere keeps the handoff the log holds too, as no file here has it.
+/// Sets each member's pane state, with the session in the pane when it isn't
+/// the ledger's: herdr's for an unretired member hosted `here` when `agents`
+/// has its answer, continued sessions followed, else the one the log holds. A
+/// member hosted elsewhere keeps the handoff the log holds too, as no file
+/// here has it.
 pub(super) fn add_panes(
     observed: &mut Value,
     folded: &Value,
@@ -701,12 +744,21 @@ pub(super) fn add_panes(
         if live {
             panes.push(pane.to_string());
         }
-        let state = match (agents, live) {
-            (Some(agents), true) => Value::from(pane_state(agents, pane)),
-            _ => folded["panes"][&name].clone(),
+        let (state, session) = match (agents, live) {
+            (Some(agents), true) => (
+                Value::from(pane_state(agents, pane)),
+                Value::from(other_session(agents, &record)),
+            ),
+            _ => (
+                folded["panes"][&name].clone(),
+                folded["pane_sessions"][&name].clone(),
+            ),
         };
         if !state.is_null() {
             observed["panes"][&name] = state;
+        }
+        if !session.is_null() {
+            observed["pane_sessions"][&name] = session;
         }
         let handoff = &folded["handoffs"][&name];
         if !hosted_here && !handoff.is_null() {
@@ -793,6 +845,13 @@ fn pane_state(agents: &[Agent], pane: &str) -> &'static str {
     }
 }
 
+/// The session herdr shows in the pane of the member `record` holds, when it
+/// isn't the one recorded there (D392).
+fn other_session(agents: &[Agent], record: &Value) -> Option<String> {
+    let record: AgentRecord = serde_json::from_value(record.clone()).ok()?;
+    mismatched_session(&record, agents)?.session_id.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -801,7 +860,6 @@ mod tests {
     use crate::authority::EmbeddedAuthority;
     use crate::gate_runs::{GateRun, Outcome};
     use crate::herd_log::InProcessLog;
-    use crate::ledger::AgentRecord;
     use crate::report::{Body, Entry};
     use crate::share::Hosting;
     use std::sync::Arc;
@@ -1782,6 +1840,85 @@ mod tests {
         );
     }
 
+    /// The `state` and `session` of each `pane.state` passes of one mirror
+    /// append to `log`, one pass after a push showing `ann`, recorded in
+    /// session `own`, in each of `sessions`.
+    fn sessions_told(log: &InProcessLog, sessions: &[&str]) -> Vec<Value> {
+        use crate::herdr::fake::FakeHerdr;
+
+        let mut desk = Desk::new();
+        let mut ann = member("ann");
+        ann.session_id = Some("own".into());
+        desk.authority.ledger_mut().record(ann).unwrap();
+        let mirror = Mirror::new(&desk.authority, log, desk.dir.path(), Writer::Authority);
+        let mut pushed = PushedAgents::default();
+        for session in sessions {
+            let herdr = FakeHerdr::new(&[])
+                .with_raw_agent(Agent {
+                    name: Some("ann".into()),
+                    pane_id: "w1:p3".into(),
+                    tab_id: "w1:t1".into(),
+                    status: AgentStatus::Working,
+                    session_id: Some(session.to_string()),
+                    launch_pending: false,
+                    cwd: None,
+                    title: None,
+                    display_agent: None,
+                })
+                .with_continuation("continued", "own");
+            pushed.changed();
+            let (pass, _) = pass_with_pushes(&mirror, &herdr, &mut pushed);
+            assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        }
+        let bodies = events_in(log).into_iter().map(|(_, body)| body);
+        let panes = bodies.filter(|body| body["kind"] == "pane.state");
+        panes
+            .map(|b| json!([b["state"], b.get("session")]))
+            .collect()
+    }
+
+    #[test]
+    fn a_pane_on_another_session_is_told_with_it_until_it_is_back_on_the_members_own() {
+        let log = InProcessLog::new(herd_state::fold);
+
+        let told = sessions_told(&log, &["own", "other", "other"]);
+
+        assert_eq!(
+            told,
+            [json!(["working", null]), json!(["working", "other"])]
+        );
+        let state = log.snapshot("alpha").unwrap().state;
+        // A reader from before sessions were told reads this alone.
+        assert_eq!(state["panes"]["ann"], "working");
+        assert_eq!(state["pane_sessions"]["ann"], "other");
+    }
+
+    #[test]
+    fn a_pane_on_a_session_continued_in_the_members_own_is_told_without_it() {
+        let log = InProcessLog::new(herd_state::fold);
+        assert_eq!(
+            sessions_told(&log, &["continued"]),
+            [json!(["working", null])]
+        );
+    }
+
+    #[test]
+    fn an_older_authority_is_told_a_panes_other_session_and_its_end_once_each() {
+        let older = InProcessLog::new(|state, event| {
+            herd_state::fold(state, event);
+            if let Some(state) = state.as_object_mut() {
+                state.remove("pane_sessions");
+            }
+        });
+
+        let told = sessions_told(&older, &["other", "other", "other", "own", "own"]);
+
+        assert_eq!(
+            told,
+            [json!(["working", "other"]), json!(["working", null])]
+        );
+    }
+
     #[test]
     fn a_push_whose_herdr_read_fails_is_read_again_on_the_next_pass() {
         use crate::herdr::fake::{FakeHerdr, FakeSubscriber, Which};
@@ -1842,23 +1979,32 @@ mod tests {
         let (answer, gate) = std::sync::mpsc::channel();
         let mut herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), None, "w1:p3");
         herdr.agents_gate = Some(gate.into());
+        let ledger = crate::ledger::MemLedger::default();
         let mut pushed = PushedAgents {
             wait: Duration::from_millis(20),
             ..PushedAgents::default()
         };
 
-        assert!(pushed.read(&herdr).is_none());
+        assert!(pushed.read(&herdr, &ledger).is_none());
         answer.send(()).unwrap();
         for _ in 0..3 {
             pushed.changed();
-            assert!(pushed.read(&herdr).is_none(), "asked within the backoff");
+            assert!(
+                pushed.read(&herdr, &ledger).is_none(),
+                "asked within the backoff"
+            );
         }
 
         pushed.retry_at = Some(Instant::now());
-        let agents = pushed.read(&herdr).expect("asked again after the backoff");
+        let agents = pushed
+            .read(&herdr, &ledger)
+            .expect("asked again after the backoff");
         assert_eq!(agents[0].pane_id, "w1:p3");
         assert_eq!(pushed.retry_at, None, "an answer didn't end the backoff");
-        assert!(pushed.read(&herdr).is_none(), "the push was read already");
+        assert!(
+            pushed.read(&herdr, &ledger).is_none(),
+            "the push was read already"
+        );
     }
 
     #[test]

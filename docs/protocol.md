@@ -309,6 +309,7 @@ key present, then applies; a `kind` the fold doesn't know changes nothing.
   "gates": [{"member": "…", "head": "…", "outcome": "pass", "…": "…"}],
   "handoffs": {"<member>": {"written_at": "2026-12-17T10:00:00.000000000Z"}},
   "panes": {"<member>": "working"},
+  "pane_sessions": {"<member>": "<session id>"},
   "loop": {"out_of_work": {"newest_member": "2026-12-17T10:00:00Z", "refused": 0, "seq": 52}, "merged": {"<member>": {"prs": [], "seq": 50}}},
   "hosts": {"<host>": {"connected": false, "since": "2026-12-19T10:00:00Z"}},
   "waiting": {"<member>": {"step": "after_merge", "host": "<host>"}},
@@ -357,7 +358,7 @@ described under [Host states](#host-states).
 | `herd.defined` | `definition`, the herd file's text; `prompts`, each prompt file its lead and templates name, keyed by its `prompt_file` as written, holding its text | `herd` becomes `{definition, prompts}` |
 | `herd.removed` | | `herd` becomes `null` |
 | `ledger.member_set` | `member`, `record` | `ledger[member]` becomes `record`, and `member` leaves `reservations`; a retired one's `question` leaves `mailbox_cuts`; one that is retired, or whose `created` differs from the record before, leaves `loop.merged` |
-| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `mailbox_cuts`, `mailbox_sizes`, `marks`, `handoffs`, `panes`, `waiting` and `loop.merged` |
+| `ledger.member_removed` | `member` | `member` leaves `ledger`, `mailboxes`, `mailbox_cuts`, `mailbox_sizes`, `marks`, `handoffs`, `panes`, `pane_sessions`, `waiting` and `loop.merged` |
 | `mailbox.appended` | `member`; `index`, the entry's place from 0, counted from the mailbox's first entry ever; `entry`, one mailbox line | the entries of `mailboxes[member]` from `index` on are dropped, `entry` is added, and the mailboxes are [cut](#cut-mailboxes) to their limits |
 | `marks.set` | `member`, `mark`, `text` | `marks[member][mark]` becomes `text` |
 | `marks.removed` | `member`, `mark` | `mark` leaves `marks[member]`, and `member` leaves `marks` with its last |
@@ -367,7 +368,7 @@ described under [Host states](#host-states).
 | `gates.trimmed` | `count` | the first `count` runs leave `gates` |
 | `handoff.written` | `member`, `written_at` | `handoffs[member]` becomes `{written_at}` |
 | `handoff.set_aside` | `member` | `member` leaves `handoffs` |
-| `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone` | `panes[member]` becomes `state` |
+| `pane.state` | `member`, `state`: `working`, `idle`, `blocked` or `gone`; `session`, the session in the pane, only while it isn't the one the member's ledger record names ([D392](decisions/D392.md)) | `panes[member]` becomes `state`, and `pane_sessions[member]` becomes `session`, or `member` leaves `pane_sessions` without one |
 | `loop.state` | `line`: `out_of_work`, with `on`, a boolean, and when it is `true` `newest_member`, an RFC 3339 time or `null`, and `refused`, a count; or `merged`, with `member` and `prs`, a list of numbers | `out_of_work`: `loop.out_of_work` becomes `{newest_member, refused, seq}`, or `null` when `on` is `false`. `merged`: `loop.merged[member]` becomes `{prs, seq}` if `member` is in `ledger` and not retired. `seq` is the event's. Any other `line` changes nothing |
 | `host.state` | `host`, a host label; `connected`, a boolean; `since`, an RFC 3339 time; `out_of_date`, `true` or absent | `hosts[host]` becomes `{connected, since}`, with `out_of_date` when it is `true` |
 | `wait.set` | `member`; `step`, the step's name; `host` | `waiting[member]` becomes `{step, host}` |
@@ -692,7 +693,7 @@ stores and credentials, and appends a `request.done` answering it.
 | `mark_removed` | `member`; `mark` | removes `member`'s `mark` |
 | `handoff_written` | `member`; `written_at`, an RFC 3339 time | appends `handoff.written`; the handoff stays on its host |
 | `handoff_set_aside` | `member` | appends `handoff.set_aside` |
-| `pane_state` | `member`; `state`, as `pane.state` gives it | appends `pane.state` |
+| `pane_state` | `member`; `state` and, if any, `session`, as `pane.state` gives them | appends `pane.state` |
 
 `add`, `retire`, `release`, `restart`, `note` and `reap` are **member
 verbs** (D367), an owner's alone, which a member's host runs as its own CLI

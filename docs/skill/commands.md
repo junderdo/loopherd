@@ -80,6 +80,13 @@ refuses.
   first, each with `id`, `type`, `description` (null until Claude writes
   it) and `started`; `view` shows each as a dim `↳ <type>  <description>
   <age>` row under its member. A gone member lists none (D133).
+  `"session_mismatch": true`, left out otherwise, marks a member live in its
+  pane on a session other than the ledger's, as after another session took
+  over the ledger's; text shows `, session mismatch` after its status, and
+  `loopherd doctor` on its host names both sessions and the fix. Such a
+  member lists no subagents either, so its empty `subagents` means unknown,
+  not that none is running (D392). A joined machine shows both too, unless
+  the member's host or the authority runs an older loopherd.
 - `loopherd reports` prints unread reports, questions first, and marks them
   read; `loopherd reports --all` prints every report and stop and marks
   none read. Both take member names or `--herd <herd>`. `--all` also takes

@@ -1143,7 +1143,7 @@ fn last_synced(hidden: &TokenHidden, synced: &str) -> String {
 /// What the herds' folds hold, as a joined machine's stores read it.
 struct Folded {
     ledger: BTreeMap<String, AgentRecord>,
-    panes: BTreeMap<String, String>,
+    panes: BTreeMap<String, PaneShown>,
     paused: FoldPaused,
     definitions: FoldHerds,
     gates: FoldGates,
@@ -1190,7 +1190,12 @@ impl Folded {
             let runs = serde_json::from_value(state["gates"].clone()).unwrap_or_default();
             gates.insert(herd.clone(), runs);
             for (name, pane) in state["panes"].as_object().into_iter().flatten() {
-                panes.insert(name.clone(), pane.as_str().unwrap_or_default().to_string());
+                let text = |value: &Value| value.as_str().map(str::to_string);
+                let shown = PaneShown {
+                    state: text(pane).unwrap_or_default(),
+                    session: text(&state["pane_sessions"][name]),
+                };
+                panes.insert(name.clone(), shown);
             }
         }
         Ok(Folded {
@@ -1487,7 +1492,16 @@ impl Authority for JoinedAuthority {
 #[derive(Default)]
 struct FoldLedger {
     entries: BTreeMap<String, AgentRecord>,
-    panes: BTreeMap<String, String>,
+    panes: BTreeMap<String, PaneShown>,
+}
+
+/// A member's pane as its host last published it.
+#[derive(Clone)]
+struct PaneShown {
+    state: String,
+    /// The session in it, when that wasn't the one the ledger recorded; an
+    /// older host never says.
+    session: Option<String>,
 }
 
 impl Ledger for FoldLedger {
@@ -1829,7 +1843,7 @@ impl Locks for HostLocks {
 /// panes are on the herd's host.
 pub struct PaneStates<'a> {
     entries: BTreeMap<String, AgentRecord>,
-    panes: &'a BTreeMap<String, String>,
+    panes: &'a BTreeMap<String, PaneShown>,
 }
 
 impl<'a> PaneStates<'a> {
@@ -1857,7 +1871,8 @@ impl Herdr for PaneStates<'_> {
     /// Each member herdr had an agent for, or whose pane state never came.
     fn agents(&self) -> Result<Vec<Agent>> {
         let live = self.entries.values().filter_map(|record| {
-            let status = match self.panes.get(&record.name).map(String::as_str) {
+            let pane = self.panes.get(&record.name);
+            let status = match pane.map(|pane| pane.state.as_str()) {
                 Some("gone") => return None,
                 Some("working") => AgentStatus::Working,
                 Some("blocked") => AgentStatus::Blocked,
@@ -1869,7 +1884,9 @@ impl Herdr for PaneStates<'_> {
                 pane_id: record.pane_id.clone(),
                 tab_id: String::new(),
                 status,
-                session_id: record.session_id.clone(),
+                // Compared with the ledger's as it is now, which may have caught up since.
+                session_id: (pane.and_then(|pane| pane.session.clone()))
+                    .or_else(|| record.session_id.clone()),
                 launch_pending: false,
                 cwd: None,
                 title: None,
@@ -6145,6 +6162,100 @@ mod status_tests {
             .map(|(n, s, g)| (n.to_string(), s.to_string(), *g))
             .collect();
         assert_eq!(shown, want);
+    }
+
+    /// A joined machine's `status` of `lh-1`, as JSON and as text, once its
+    /// host published it in its pane on session `other`, with a subagent
+    /// running in each session, and then `later` came.
+    fn status_of_a_taken_over_member(later: &[Value]) -> (Value, String) {
+        use crate::authority::Authority;
+        use crate::host_loop::mirror::Mirror;
+        use crate::host_loop::requests::Writer;
+        use crate::report::{Body, Subagent};
+
+        let desk = TempDir::new().unwrap();
+        let mut host = EmbeddedAuthority::at(desk.path());
+        (host
+            .herds()
+            .create("alpha", "repo = \"/r\"\n", &[], &|| Ok(())))
+        .unwrap();
+        let member = serde_json::from_value(record("lh-1")).unwrap();
+        host.ledger_mut().record(member).unwrap();
+        for session in ["s-lh-1", "other"] {
+            let subagent: Subagent = serde_json::from_value(json!({
+                "id": format!("sub-{session}"), "type": "reviewer", "session": session,
+            }))
+            .unwrap();
+            let entry = Entry::new(SystemTime::now(), Body::SubagentStart(subagent));
+            host.mailboxes().append("lh-1", &entry).unwrap();
+        }
+        let agent = Agent {
+            name: Some("lh-1".into()),
+            pane_id: "w1:lh-1".into(),
+            tab_id: "w1:t1".into(),
+            status: AgentStatus::Working,
+            session_id: Some("other".into()),
+            launch_pending: false,
+            cwd: None,
+            title: None,
+            display_agent: None,
+        };
+        let log = Arc::new(InProcessLog::new(herd_state::fold));
+        let pass = Mirror::new(&host, &*log, desk.path(), Writer::Authority).pass(Some(&[agent]));
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        for (n, body) in later.iter().enumerate() {
+            log.append("alpha", &format!("later-{n}"), body.clone())
+                .unwrap();
+        }
+
+        let state = TempDir::new().unwrap();
+        let mut joined = JoinedAuthority::new(log, state.path(), &[1; 32]);
+        let mut shown = |format| {
+            let out = status(&mut joined, Options::default(), format).unwrap();
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            out.stdout
+        };
+        let json: Value = serde_json::from_str(&shown(Format::Json)).unwrap();
+        let member = json["herds"][0]["members"][0].clone();
+        (member, shown(Format::Text { color: false }))
+    }
+
+    #[test]
+    fn status_shows_a_member_mismatched_on_its_host_as_a_session_mismatch_with_no_subagents() {
+        let (member, text) = status_of_a_taken_over_member(&[]);
+
+        assert_eq!(member["session_mismatch"], true, "{member}");
+        assert_eq!(member["status"], "working");
+        assert_eq!(member["gone"], false);
+        assert_eq!(member["subagents"], json!([]));
+        assert!(text.contains("  lh-1  working, session mismatch"), "{text}");
+    }
+
+    /// Whether the taken-over member reads mismatched after `later`, and its subagents' ids.
+    fn mismatched_after(later: Value) -> (bool, Vec<String>) {
+        let (member, _) = status_of_a_taken_over_member(&[later]);
+        let subagents = member["subagents"].as_array().unwrap().iter();
+        assert_eq!(member["status"], "working", "{member}");
+        (
+            member["session_mismatch"] == true,
+            subagents
+                .map(|s| s["id"].as_str().unwrap().to_string())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn status_ends_a_session_mismatch_once_the_ledger_records_the_panes_session() {
+        let mut fixed = record("lh-1");
+        fixed["session_id"] = json!("other");
+        let set = json!({"kind": "ledger.member_set", "member": "lh-1", "record": fixed});
+        assert_eq!(mismatched_after(set), (false, vec!["sub-other".into()]));
+    }
+
+    #[test]
+    fn status_shows_no_session_mismatch_from_an_older_host_that_never_sends_the_session() {
+        let older = json!({"kind": "pane.state", "member": "lh-1", "state": "working"});
+        assert_eq!(mismatched_after(older), (false, vec!["sub-s-lh-1".into()]));
     }
 
     #[test]

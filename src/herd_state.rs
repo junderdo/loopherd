@@ -31,6 +31,7 @@ pub fn empty() -> Value {
         "gates": [],
         "handoffs": {},
         "panes": {},
+        "pane_sessions": {},
         "loop": {"out_of_work": null, "merged": {}},
         "hosts": {},
         "waiting": {},
@@ -159,7 +160,14 @@ pub fn fold(state: &mut Value, event: &Event) {
             }
         }
         "ledger.member_removed" => {
-            let others = ["ledger", "marks", "handoffs", "panes", "waiting"];
+            let others = [
+                "ledger",
+                "marks",
+                "handoffs",
+                "panes",
+                "pane_sessions",
+                "waiting",
+            ];
             for store in others.into_iter().chain(mailboxes::STORES) {
                 remove(&mut state[store], member);
             }
@@ -187,7 +195,13 @@ pub fn fold(state: &mut Value, event: &Event) {
         }
         "handoff.written" => state["handoffs"][member] = json!({"written_at": body["written_at"]}),
         "handoff.set_aside" => remove(&mut state["handoffs"], member),
-        "pane.state" => state["panes"][member] = body["state"].clone(),
+        "pane.state" => {
+            state["panes"][member] = body["state"].clone();
+            match &body["session"] {
+                Value::Null => remove(&mut state["pane_sessions"], member),
+                session => state["pane_sessions"][member] = session.clone(),
+            }
+        }
         LOOP_STATE => fold_loop(state, event),
         "host.state" => {
             let host = body["host"].as_str().unwrap_or_default();
@@ -483,8 +497,15 @@ pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
             })),
         }
         let pane = &observed["panes"][member];
-        if !pane.is_null() && folded["panes"][member] != *pane {
-            bodies.push(json!({"kind": "pane.state", "member": member, "state": pane}));
+        let session = &observed["pane_sessions"][member];
+        let changed =
+            folded["panes"][member] != *pane || folded["pane_sessions"][member] != *session;
+        if !pane.is_null() && changed {
+            let mut body = json!({"kind": "pane.state", "member": member, "state": pane});
+            if !session.is_null() {
+                body["session"] = session.clone();
+            }
+            bodies.push(body);
         }
     }
     bodies.extend(gate_runs(&folded["gates"], &observed["gates"]));
