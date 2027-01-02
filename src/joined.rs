@@ -5417,7 +5417,7 @@ mod watch_tests {
 
     #[test]
     fn only_a_shepherds_watch_that_names_no_herd_looks_for_new_ones() {
-        let beta_read = |watcher: &Watcher, herds: &[String]| {
+        let takes_up_beta = |watcher: &Watcher, herds: &[String], timeout: Duration| {
             let desktop = Desktop::new();
             desktop.append("alpha", defined(""));
             let state = TempDir::new().unwrap();
@@ -5427,16 +5427,24 @@ mod watch_tests {
                 let id = "authority:adopt-1";
                 sharing.append("beta", id, defined("")).unwrap();
             });
-            // Past its first look at what the authority lists.
-            let timeout = Some(IDLE_POLL + Duration::from_secs(1));
+            let timeout = Some(timeout);
             let ended = super::watch(&mut joined, follows, herds, timeout, watcher, None, None);
-            assert!(matches!(ended.unwrap(), Ended::TimedOut));
-            joined.states().contains_key("beta")
+            let read = joined.states().contains_key("beta");
+            match ended.unwrap() {
+                Ended::Rescoped(_) => assert!(read),
+                Ended::TimedOut => assert!(!read),
+                Ended::Woke(wake) => panic!("{:?}", wake.lines),
+            }
+            read
         };
+        // A watch that looks takes it up at its second look, after two polls.
+        let two_looks = IDLE_POLL * 2 + Duration::from_secs(1);
         thread::scope(|scope| {
-            let shepherds = scope.spawn(|| beta_read(&ON_THE_LAPTOP, &[]));
-            let naming = scope.spawn(|| beta_read(&ON_THE_LAPTOP, &["alpha".into()]));
-            let leads = scope.spawn(|| beta_read(&THE_LEAD, &[]));
+            let minute = Duration::from_secs(60);
+            let shepherds = scope.spawn(move || takes_up_beta(&ON_THE_LAPTOP, &[], minute));
+            let naming =
+                scope.spawn(move || takes_up_beta(&ON_THE_LAPTOP, &["alpha".into()], two_looks));
+            let leads = scope.spawn(move || takes_up_beta(&THE_LEAD, &[], two_looks));
             assert!(shepherds.join().unwrap());
             assert!(!naming.join().unwrap());
             assert!(!leads.join().unwrap());
