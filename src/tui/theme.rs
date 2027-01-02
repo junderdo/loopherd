@@ -372,6 +372,7 @@ impl Theme {
         }
         match member.status {
             AgentStatus::Working => (SPINNER[frame % SPINNER.len()], self.fg(self.colors.accent)),
+            _ if member.shows_blocked() => ("⚠", self.plain_fg(Color::Yellow)),
             _ if member.in_review => ("✓", self.fg(self.colors.soft)),
             AgentStatus::Idle => ("○", self.fg(self.colors.soft)),
             AgentStatus::Done => ("✓", self.fg(self.colors.soft)),

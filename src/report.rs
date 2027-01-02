@@ -61,6 +61,10 @@ pub struct Reporter<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub at: String,
+    /// On a question, that the version which wrote it also records a worker's
+    /// answer; older ones recorded only a lead's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answerable: bool,
     #[serde(flatten)]
     pub body: Body,
 }
@@ -69,6 +73,7 @@ impl Entry {
     pub fn new(at: SystemTime, body: Body) -> Entry {
         Entry {
             at: humantime::format_rfc3339_nanos(at).to_string(),
+            answerable: matches!(body, Body::Question { .. }),
             body,
         }
     }
@@ -409,6 +414,11 @@ pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)>;
     /// The small per-member marks kept beside the mailboxes.
     fn marks(&self) -> Box<dyn Marks + '_>;
+    /// Whether its marks of the whole store are its members' own: a copy of
+    /// another machine's mailboxes has none of them.
+    fn holds_marks(&self) -> bool {
+        true
+    }
     /// Moves the mailbox of each pair's first name to its second, as `step`
     /// says, with how far each reader has read it, so nothing read comes back
     /// as new and nothing unread is taken as read; refuses when the second

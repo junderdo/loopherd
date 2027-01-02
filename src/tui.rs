@@ -11,6 +11,7 @@ mod title;
 mod transcripts;
 pub(crate) mod watcher;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -379,6 +380,10 @@ pub struct App {
     selected: usize,
     /// The selected row's identity, to keep it selected as rows re-sort.
     selected_key: Option<Key>,
+    /// Rows the selected agent's details are scrolled down.
+    detail_scroll: usize,
+    /// How far the last draw could scroll them, and by how much a page is.
+    detail_room: Cell<(usize, usize)>,
     message: Option<String>,
     /// When the read in flight was requested.
     reading: Option<Instant>,
@@ -485,6 +490,8 @@ impl App {
             unwatched: Unwatched::default(),
             selected: 0,
             selected_key: None,
+            detail_scroll: 0,
+            detail_room: Cell::default(),
             message: None,
             reading: None,
             polled: None,
@@ -553,6 +560,7 @@ impl App {
                 self.reading = None;
                 self.polled = Some(now);
                 let (read, mail, outlines, gates) = *result?;
+                let blocker = self.selected_blocker();
                 self.since = self.since.observe(&read.view, now);
                 self.unwatched = self.unwatched.observe(&read.view, now);
                 let events: HashSet<_> = mail
@@ -574,6 +582,9 @@ impl App {
                 let opened = self.selected_key.is_none();
                 let first = opened.then(|| self.first_agent()).flatten();
                 self.select(kept.or(first).unwrap_or(self.selected));
+                if self.selected_blocker() != blocker {
+                    self.detail_scroll = 0;
+                }
             }
             Response::Focus(_, Ok(())) => {}
             Response::Focus(pane, Err(e)) => self.message = Some(format!("focus {pane}: {e:#}")),
@@ -644,6 +655,14 @@ impl App {
             KeyCode::Char('v') => return Some(Request::SwitchLayout),
             KeyCode::Down | KeyCode::Char('j') => self.select(self.selected + 1),
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1)),
+            KeyCode::PageDown | KeyCode::Char('J') => {
+                let (most, page) = self.detail_room.get();
+                self.detail_scroll = (self.detail_scroll + page).min(most);
+            }
+            KeyCode::PageUp | KeyCode::Char('K') => {
+                let (most, page) = self.detail_room.get();
+                self.detail_scroll = self.detail_scroll.min(most).saturating_sub(page);
+            }
             KeyCode::Enter => return self.focus(),
             _ => {}
         }
@@ -692,6 +711,7 @@ impl App {
         }
         let tables = panels.iter().map(|p| p.width).max().unwrap_or(0);
         let least = least(&panels);
+        self.detail_room.take();
         match self.detail(now) {
             Some(detail) if panels.iter().any(|p| p.table) && least <= room => {
                 let [list, side] =
@@ -746,7 +766,7 @@ impl App {
             questions,
             blocked,
             items,
-        } = waiting(&read.view, &self.mail);
+        } = waiting(&read.view);
         // Without herdr's agents every status is unknown, blocked included.
         let statuses_read = read.code == 0;
         if items.is_empty() && statuses_read {
@@ -838,6 +858,7 @@ impl App {
             height: body.height - u16::from(line_row),
             ..body
         };
+        let whole_detail = detail_bottom;
         // A detail whose first text line no scroll could show mustn't push the herd's title off.
         let detail_bottom =
             match detail_top.saturating_add(1) < selected_line.saturating_add(view.height) {
@@ -848,6 +869,12 @@ impl App {
             .max(detail_bottom)
             .saturating_sub(view.height)
             .min(selected_line);
+        let hidden = whole_detail.saturating_sub(scroll.saturating_add(view.height));
+        if hidden > 0 {
+            let page = usize::from(view.height).saturating_sub(1).max(1);
+            self.detail_room.set((hidden.into(), page));
+        }
+        let scroll = scroll + hidden.min(self.detail_scroll.min(u16::MAX.into()) as u16);
         let bottom = scroll.saturating_add(view.height);
         let shown: Vec<Stacked> = stack
             .into_iter()
@@ -920,7 +947,9 @@ impl App {
         targets.retain(|t| !matches!(t, Target::Member(m) if m.retired.is_some()));
         let idle_lead = |t: &Target| {
             matches!(t, Target::Member(m)
-                if m.lead && matches!(m.status, AgentStatus::Idle | AgentStatus::Done))
+                if m.lead
+                    && matches!(m.status, AgentStatus::Idle | AgentStatus::Done)
+                    && !m.blocked_on_question())
         };
         let mut open_herds = read.view.herds.iter().filter(|h| !h.members.is_empty());
         let paused = open_herds.all(|h| h.paused.is_some());
@@ -983,7 +1012,15 @@ impl App {
             width: inner.width.saturating_sub(2),
             ..inner
         };
-        Paragraph::new(detail::fit(lines, text.width, text.height)).render(text, out);
+        let mut rows = detail::wrapped(lines, text.width);
+        let hidden = rows.len().saturating_sub(text.height.into());
+        // A detail in the list is drawn whole, and the list scrolls it.
+        if hidden > 0 {
+            let page = usize::from(text.height).saturating_sub(1).max(1);
+            self.detail_room.set((hidden, page));
+            rows.drain(..self.detail_scroll.min(hidden));
+        }
+        Paragraph::new(detail::cut(rows, text.width, text.height)).render(text, out);
     }
 
     fn keys(&self) -> Line<'static> {
@@ -997,6 +1034,9 @@ impl App {
         key(&mut spans, "q", "quit");
         key(&mut spans, "↑↓/jk", "select");
         key(&mut spans, "enter", "focus");
+        if self.detail_room.get().0 > 0 {
+            key(&mut spans, "J/K", "scroll");
+        }
         key(&mut spans, "t", "theme");
         for (k, label, on) in [
             ("x", "strays:", self.options.strays),
@@ -1015,7 +1055,18 @@ impl App {
     fn select(&mut self, index: usize) {
         let keys = self.keys_in_order();
         self.selected = index.min(keys.len().saturating_sub(1));
-        self.selected_key = keys.into_iter().nth(self.selected);
+        let key = keys.into_iter().nth(self.selected);
+        if key != self.selected_key {
+            self.detail_scroll = 0;
+        }
+        self.selected_key = key;
+    }
+
+    fn selected_blocker(&self) -> detail::Blocker {
+        match self.targets().get(self.selected) {
+            Some(Target::Member(member)) => detail::blocker(member, &self.mail),
+            _ => detail::Blocker::default(),
+        }
     }
 
     fn keys_in_order(&self) -> Vec<Key> {
@@ -2405,7 +2456,11 @@ max = 3
         dir
     }
 
+    /// A question is marked as waiting in `name`'s pane, as `report` marks it.
     fn post(dir: &std::path::Path, name: &str, body: Body) {
+        if matches!(body, Body::Question { .. }) {
+            crate::awaiting::mark(&FileMailboxes::at(dir), &format!("w1:p{name}"), name).unwrap();
+        }
         FileMailboxes::at(dir)
             .append(name, &Entry::new(SystemTime::now(), body))
             .unwrap();
@@ -2659,11 +2714,20 @@ max = 3
         assert!(cell(&terminal, (2, 1)).modifier.contains(Modifier::DIM));
     }
 
+    /// The fixtures with `dog`, an ungrouped idle member.
+    fn with_live_dog() -> (FakeHerdr, MemLedger) {
+        let mut ledger = ledger();
+        ledger.0.insert("dog".into(), entry("dog", None));
+        let dog = agent(Some("dog"), "w1:pdog", AgentStatus::Idle);
+        (herdr().with_raw_agent(dog), ledger)
+    }
+
     #[test]
     fn the_banner_names_members_as_far_as_the_width_allows_then_an_ellipsis() {
-        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let (herdr, ledger) = with_live_dog();
+        let now = Instant::now();
         let mail = quiet_mail(&ledger);
-        for name in ["a", "c", "old"] {
+        for name in ["a", "c", "dog"] {
             post(mail.path(), name, question("?"));
         }
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
@@ -2673,19 +2737,20 @@ max = 3
         );
         assert_eq!(
             banner(&render_at(&app, now, 72, 14)),
-            "⚑ 3 questions · 1 blocked — a question, c question, old question …"
+            "⚑ 3 questions · 1 blocked — a question, c question, dog question …"
         );
         assert_eq!(
             banner(&render_at(&app, now, 80, 14)),
-            "⚑ 3 questions · 1 blocked — a question, c question, old question, b blocked"
+            "⚑ 3 questions · 1 blocked — a question, c question, dog question, b blocked"
         );
     }
 
     #[test]
     fn the_banner_reserves_the_ellipsis_by_its_width_not_its_bytes() {
-        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let (herdr, ledger) = with_live_dog();
+        let now = Instant::now();
         let mail = quiet_mail(&ledger);
-        for name in ["a", "c", "old"] {
+        for name in ["a", "c", "dog"] {
             post(mail.path(), name, question("?"));
         }
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
@@ -2704,7 +2769,12 @@ max = 3
         let mut ledger = ledger();
         let wide = entry("日本語日本語日本語", None);
         ledger.0.insert(wide.name.clone(), wide);
-        let (herdr, now) = (herdr(), Instant::now());
+        let live = agent(
+            Some("日本語日本語日本語"),
+            "w1:p日本語日本語日本語",
+            AgentStatus::Idle,
+        );
+        let (herdr, now) = (herdr().with_raw_agent(live), Instant::now());
         let mail = quiet_mail(&ledger);
         post(mail.path(), "日本語日本語日本語", question("?"));
         let app = app_with_mail(&herdr, &ledger, mail.path(), now);
@@ -2721,21 +2791,49 @@ max = 3
     }
 
     #[test]
-    fn a_question_answered_by_a_later_start_or_followed_by_a_done_is_not_waiting() {
-        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+    fn a_question_waits_in_the_banner_until_an_answer_or_a_start_whatever_else_is_reported() {
+        let (herdr, ledger) = with_live_dog();
+        let now = Instant::now();
         let mail = quiet_mail(&ledger);
         post(mail.path(), "a", question("restarted since"));
         post(mail.path(), "a", Body::Start { resumed: false });
         post(mail.path(), "c", question("finished anyway"));
         post(mail.path(), "c", done("PR opened"));
-        post(mail.path(), "old", question("still open"));
-        post(mail.path(), "old", Body::Note { text: "fyi".into() });
-        post(mail.path(), "old", stop());
-        let terminal = render(&app_with_mail(&herdr, &ledger, mail.path(), now), now);
+        post(mail.path(), "dog", question("still open"));
+        post(mail.path(), "dog", Body::Note { text: "fyi".into() });
+        post(mail.path(), "dog", stop());
+        post(mail.path(), "old", question("gone since"));
+        let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
         assert_eq!(
-            banner(&terminal),
-            "⚑ 1 question · 1 blocked — old question, b blocked"
+            banner(&render(&app, now)),
+            "⚑ 2 questions · 1 blocked — c question, dog question, b blocked"
         );
+
+        post(mail.path(), "c", Body::Answered {});
+        post(mail.path(), "dog", Body::Answered {});
+        refresh_with_mail(&mut app, &herdr, &ledger, mail.path(), now);
+        assert_eq!(
+            banner(&render(&app, now)),
+            "⚑ 0 questions · 1 blocked — b blocked"
+        );
+    }
+
+    #[test]
+    fn a_member_at_a_dialog_with_a_question_counts_once_and_shows_the_dialog_first() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "b", question("which base?"));
+        record_block(mail.path(), "b", "permission: Bash rm a");
+        let app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        let terminal = render_at(&app, now, 160, 24);
+        assert_eq!(banner(&terminal), "⚑ 0 questions · 1 blocked — b blocked");
+        let shown = pane_text(&terminal, "b");
+        assert_eq!(shown[1], "permission: Bash rm a", "{shown:#?}");
+        assert!(
+            shown[2].starts_with("question for you or the shepherd, waiting 0m since 20"),
+            "{shown:#?}"
+        );
+        assert_eq!(shown[3], "which base?", "{shown:#?}");
     }
 
     #[test]
@@ -3695,6 +3793,16 @@ max = 3
     }
 
     #[test]
+    fn a_paused_herd_whose_lead_is_blocked_on_a_question_shows_no_sheep() {
+        let (root, herdr, ledger) = led_herds(&[("prs", true)]);
+        let now = Instant::now();
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "prs-lead", question("merge it?"));
+        let app = app_in_with_mail(root.path(), &herdr, &ledger, mail.path(), now);
+        assert!(!shows_paused(&render_at(&app, now, 72, 36)));
+    }
+
+    #[test]
     fn a_paused_herd_whose_lead_is_working_shows_no_sheep() {
         let (root, herdr, ledger) = led_herds(&[("prs", true)]);
         herdr.set_status("prs-lead", AgentStatus::Working);
@@ -4537,7 +4645,14 @@ max = 3
         let mail = quiet_mail(&theirs);
         post(mail.path(), "pr-1", question("their question?"));
         let theirs = MemAuthority::new(theirs);
-        let read = serve_in(Request::Read(options), &herdr(), theirs, &dirs(mail.path()));
+        let live = agent(Some("pr-1"), "w1:ppr-1", AgentStatus::Idle);
+        let their_herdr = FakeHerdr::new(&[("w1", "main")]).with_raw_agent(live);
+        let read = serve_in(
+            Request::Read(options),
+            &their_herdr,
+            theirs,
+            &dirs(mail.path()),
+        );
         let Response::Read(_, Ok(read)) = read else {
             panic!("the followed herd can't be read");
         };
@@ -5993,7 +6108,7 @@ max = 3
         ];
         for (body, kind, color) in kinds {
             let mail = quiet_mail(&ledger);
-            post(mail.path(), "b", body);
+            post_at(mail.path(), "b", "2026-11-16T10:00:00Z", body);
             let app = app_with_mail(&herdr, &ledger, mail.path(), now);
             let terminal = render_at(&app, now, 120, 24);
             let (x, y) = pos(&terminal, &format!("{kind} 20"));
@@ -6429,6 +6544,164 @@ max = 3
             );
         }
         assert!(text.last().unwrap().ends_with('…'), "{shown:#?}");
+    }
+
+    /// prs with a lead and the idle worker w, and the view on w.
+    fn led_worker_world() -> (FakeHerdr, MemLedger) {
+        let mut ledger = MemLedger::default();
+        let mut lead = entry("lead-prs", Some("prs"));
+        lead.role = Some(crate::ledger::Role::Lead);
+        ledger.0.insert("lead-prs".into(), lead);
+        ledger.0.insert("w".into(), entry("w", Some("prs")));
+        let herdr = FakeHerdr::new(&[("w1", "main")])
+            .with_raw_agent(agent(
+                Some("lead-prs"),
+                "w1:plead-prs",
+                AgentStatus::Working,
+            ))
+            .with_raw_agent(agent(Some("w"), "w1:pw", AgentStatus::Idle));
+        (herdr, ledger)
+    }
+
+    fn led_worker(mail: impl Fn(&std::path::Path)) -> (App, Instant) {
+        let now = Instant::now();
+        let (herdr, ledger) = led_worker_world();
+        let dir = quiet_mail(&ledger);
+        mail(dir.path());
+        let mut app = app_with_mail(&herdr, &ledger, dir.path(), now);
+        app.press(KeyCode::Down, now);
+        (app, now)
+    }
+
+    #[test]
+    fn the_detail_of_a_member_blocked_on_questions_gives_the_oldest_whom_it_waits_for_and_its_age()
+    {
+        let asked = humantime::format_rfc3339(SystemTime::now() - Duration::from_secs(42 * 60 + 5));
+        let (mut app, now) = led_worker(|mail| {
+            post(mail, "w", question("answered since"));
+            post(mail, "w", Body::Answered {});
+            post_at(mail, "w", &asked.to_string(), question("main or next?"));
+            post(mail, "w", question("and which DB?"));
+        });
+        let asked = asked.to_string();
+        let asked = format!("{} {}", &asked[..10], &asked[11..16]);
+
+        let terminal = render_at(&app, now, 200, 24);
+        let shown = pane_text(&terminal, "w");
+        assert_eq!(
+            shown[..4],
+            [
+                "blocked, question waiting 42m".to_string(),
+                format!("question for lead-prs, waiting 42m since {asked}"),
+                "1 more question after it".into(),
+                "main or next?".into(),
+            ],
+            "{shown:#?}"
+        );
+        assert_eq!(at(&terminal, "question for").fg, ORANGE);
+
+        let narrow = pane_text(&render_at(&app, now, 40, 40), "w").join(" ");
+        let whole = format!(
+            "question for lead-prs, waiting 42m since {asked} 1 more question after it main or next?"
+        );
+        let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words(&narrow).contains(&whole), "{narrow}");
+
+        // The selected row's highlight covers the glyph's own colour.
+        app.press(KeyCode::Up, now);
+        let unselected = render_at(&app, now, 200, 24);
+        assert_eq!(at(&unselected, "⚠ w").fg, Color::Yellow);
+    }
+
+    #[test]
+    fn a_working_members_question_is_not_shown_as_what_blocks_it() {
+        let (herdr, ledger, now) = (herdr(), ledger(), Instant::now());
+        let mail = quiet_mail(&ledger);
+        post(mail.path(), "a", question("which base?"));
+        let mut app = app_with_mail(&herdr, &ledger, mail.path(), now);
+        app.press(KeyCode::Down, now);
+        let shown = pane_text(&render_at(&app, now, 120, 24), "a");
+        assert_eq!(shown[0], "working, question waiting 0m", "{shown:#?}");
+        assert!(
+            !shown.iter().any(|l| l.starts_with("question for")),
+            "{shown:#?}"
+        );
+    }
+
+    #[test]
+    fn a_question_longer_than_the_detail_scrolls_to_its_end_and_back_beside_or_under_the_list() {
+        let (mut app, now) = led_worker(|mail| {
+            let long: Vec<String> = (0..60).map(|n| format!("line {n}.")).collect();
+            post(mail, "w", question(&long.join("\n")));
+        });
+        for width in [120, 50] {
+            let shown = |app: &App| lines(&render_at(app, now, width, 20)).join("\n");
+            let first = shown(&app);
+            assert!(first.contains("question for lead-prs"), "{width}: {first}");
+            assert!(first.contains("J/K scroll"), "{width}: {first}");
+            let mut seen = first.clone();
+            for _ in 0..30 {
+                app.press(KeyCode::PageDown, now);
+                seen += &shown(&app);
+            }
+            for n in 0..60 {
+                assert!(seen.contains(&format!("line {n}.")), "{width}: no line {n}");
+            }
+            let last = shown(&app);
+            assert!(last.contains("pane w1:tw/w1:pw"), "{width}: {last}");
+            for _ in 0..30 {
+                app.press(KeyCode::Char('K'), now);
+                shown(&app);
+            }
+            assert_eq!(shown(&app), first, "{width}");
+        }
+
+        app.press(KeyCode::Char('J'), now);
+        app.press(KeyCode::Up, now);
+        app.press(KeyCode::Down, now);
+        let again = lines(&render_at(&app, now, 120, 20)).join("\n");
+        assert!(again.contains("question for lead-prs"), "{again}");
+    }
+
+    #[test]
+    fn a_new_question_opens_at_its_start_and_the_same_one_keeps_its_scroll() {
+        let long = |what: &str| {
+            let lines: Vec<String> = (0..60).map(|n| format!("{what} {n}.")).collect();
+            question(&lines.join("\n"))
+        };
+        let (herdr, ledger) = led_worker_world();
+        let (mail, now) = (quiet_mail(&ledger), Instant::now());
+        let mail = mail.path();
+        post(mail, "w", long("first"));
+        let mut app = app_with_mail(&herdr, &ledger, mail, now);
+        app.press(KeyCode::Down, now);
+        let shown = |app: &App| lines(&render_at(app, now, 120, 20)).join("\n");
+        assert!(shown(&app).contains("question for lead-prs"));
+        app.press(KeyCode::PageDown, now);
+        let scrolled = shown(&app);
+        assert!(!scrolled.contains("question for lead-prs"), "{scrolled}");
+
+        refresh_with_mail(&mut app, &herdr, &ledger, mail, now);
+        assert!(!shown(&app).contains("question for lead-prs"));
+
+        post(mail, "w", Body::Answered {});
+        refresh_with_mail(&mut app, &herdr, &ledger, mail, now);
+        shown(&app);
+        post(mail, "w", long("second"));
+        refresh_with_mail(&mut app, &herdr, &ledger, mail, now);
+
+        let second = shown(&app);
+        assert!(second.contains("question for lead-prs"), "{second}");
+        assert!(second.contains("second 0."), "{second}");
+
+        app.press(KeyCode::PageDown, now);
+        assert!(!shown(&app).contains("question for lead-prs"));
+        post(mail, "w", Body::Answered {});
+        post(mail, "w", long("third"));
+        refresh_with_mail(&mut app, &herdr, &ledger, mail, now);
+        let third = shown(&app);
+        assert!(third.contains("question for lead-prs"), "{third}");
+        assert!(third.contains("third 0."), "{third}");
     }
 
     #[test]

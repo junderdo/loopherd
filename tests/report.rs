@@ -6,7 +6,7 @@ mod fakes;
 use common::feed_stdin;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const SOCKET: &str = "/run/herdr/herdr.sock";
 
@@ -1027,6 +1027,47 @@ fn a_workers_question_is_recorded_while_pane_labels_are_on_and_herdr_cant_be_rea
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.starts_with("lh-2 question 20"), "{stdout}");
     assert!(stdout.ends_with(" which base?\n"), "{stdout}");
+}
+
+#[test]
+fn a_workers_question_waits_until_a_prompt_in_its_pane_answers_it() {
+    let state = tempfile::tempdir().unwrap();
+    write_ledger(state.path());
+    let waiting = || {
+        let out = run(state.path(), None, &["status", "--json"]);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let members = json["ungrouped"].as_array().unwrap();
+        let member = members.iter().find(|m| m["name"] == "lh-2").unwrap();
+        member["waiting"]["kind"].clone()
+    };
+    let prompt = |text: &str| {
+        let mut hook = loopherd(state.path(), Some("w1:p2"), &["prompt-hook"]);
+        let input = serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": text});
+        let hook = hook.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = hook.stderr(Stdio::piped()).spawn().unwrap();
+        feed_stdin(child.stdin.take().unwrap(), input.to_string().as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+
+    let out = run(
+        state.path(),
+        Some("w1:p2"),
+        &["report", "--kind", "question", "which base?"],
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(waiting(), "question");
+    run(
+        state.path(),
+        Some("w1:p2"),
+        &["report", "--kind", "done", "PR"],
+    );
+    prompt("<task-notification>\n<task-id>b1</task-id>\n</task-notification>");
+    assert_eq!(waiting(), "question");
+
+    prompt("main");
+
+    assert_eq!(waiting(), serde_json::Value::Null);
 }
 
 #[test]

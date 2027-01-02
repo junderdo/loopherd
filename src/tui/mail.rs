@@ -220,19 +220,6 @@ impl Mail {
         events.sort_by(|a, b| (&b.entry.at, &a.key, b.index).cmp(&(&a.entry.at, &b.key, a.index)));
         events
     }
-
-    /// Its latest question has no `start` or `done` after it.
-    fn asking(&self, name: &str) -> bool {
-        let entries = self.boxes.get(name).map_or(&[][..], Vec::as_slice);
-        for entry in entries.iter().rev() {
-            match entry.body {
-                Body::Question { .. } => return true,
-                Body::Done { .. } | Body::Start { .. } => return false,
-                _ => {}
-            }
-        }
-        false
-    }
 }
 
 /// How many of a blocked pane's last lines the detail shows when no reason
@@ -321,14 +308,17 @@ impl<'a> Names<'a> {
     }
 }
 
-pub fn waiting(view: &View, mail: &Mail) -> Waiting {
+/// A member with an unanswered question counts as one, by the same rule as its
+/// row, unless a dialog has to be answered first.
+pub fn waiting(view: &View) -> Waiting {
     let names = Names::of(view);
+    let at_dialog = |m: &&Member| m.status == AgentStatus::Blocked;
     let asking: Vec<_> = active(view)
-        .filter(|m| mail.asking(&m.key()))
+        .filter(|m| m.question().is_some() && !at_dialog(m))
         .map(|m| format!("{} question", names.shown(m)))
         .collect();
     let blocked: Vec<_> = active(view)
-        .filter(|m| m.status == AgentStatus::Blocked)
+        .filter(at_dialog)
         .map(|m| format!("{} blocked", names.shown(m)))
         .collect();
     Waiting {
