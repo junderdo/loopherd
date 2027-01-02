@@ -347,28 +347,36 @@ fn taken_lock(stdout: &[u8], owner: &str) -> Result<ServerLock> {
     })
 }
 
-/// The locks `git lfs locks` printed as text, a `<path>\t<owner>\tID:<id>`
-/// line each. Its `--json` form prints `[]` when it can't reach the server.
-fn listed_locks(stdout: &str) -> Result<Vec<ServerLock>> {
+/// The locks on `path` among those `git lfs locks` printed as text, a
+/// `<path>\t<owner>\tID:<id>` line each. Its `--json` form prints `[]` when it
+/// can't reach the server.
+///
+/// git-lfs pads a path with trailing spaces, so a path that differs from
+/// `path` only by those counts as `path`: a held lock never reads as free.
+fn listed_locks(stdout: &str, path: &str) -> Result<Vec<ServerLock>> {
     let mut locks = vec![];
     for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
-        let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
-        let [path, owner, id] = fields[..] else {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [listed, owner, id] = fields[..] else {
             bail!(
                 "can't read git lfs locks' line {:?}",
                 crate::private_names::quoted(line)
             );
         };
-        let id = id.strip_prefix("ID:").with_context(|| {
+        let id = id.trim().strip_prefix("ID:").with_context(|| {
             format!(
                 "can't read git lfs locks' line {:?}",
                 crate::private_names::quoted(line)
             )
         })?;
+        let padding = listed.strip_prefix(path);
+        if !padding.is_some_and(|rest| rest.bytes().all(|b| b == b' ')) {
+            continue;
+        }
         locks.push(ServerLock {
             id: id.to_string(),
             path: path.to_string(),
-            owner: owner.to_string(),
+            owner: owner.trim().to_string(),
             locked_at: String::new(),
         });
     }
@@ -438,8 +446,7 @@ impl LockServer for GitLfsAt {
 
     fn list(&self, path: &str) -> Result<Vec<ServerLock>> {
         let out = self.lfs_ok(&["locks", "--path", path])?;
-        let listed = listed_locks(&String::from_utf8_lossy(&out))?;
-        Ok(listed.into_iter().filter(|l| l.path == path).collect())
+        listed_locks(&String::from_utf8_lossy(&out), path)
     }
 
     fn installed(&self) -> Result<()> {
@@ -1804,7 +1811,7 @@ mod tests {
         let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
 
         let said = crate::private_names::answering(&answer, || {
-            let listed = |line| listed_locks(line).map(drop).unwrap_err();
+            let listed = |line| listed_locks(line, "a").map(drop).unwrap_err();
             let unrun = lfs.lfs(&["locks", "machine\0"]).map(drop).unwrap_err();
             [
                 listed("a\tmachine"),
@@ -2616,31 +2623,50 @@ mod tests {
         assert_eq!(server.calls(), Vec::<String>::new());
     }
 
+    /// The ids and owners of the locks on `path` that `out` lists.
+    fn locks_on(out: &str, path: &str) -> Vec<(String, String)> {
+        let listed = listed_locks(out, path).unwrap();
+        assert!(listed.iter().all(|l| l.path == path), "{listed:?}");
+        listed.into_iter().map(|l| (l.id, l.owner)).collect()
+    }
+
+    fn lock(id: &str, owner: &str) -> (String, String) {
+        (id.to_string(), owner.to_string())
+    }
+
     #[test]
     fn git_lfs_locks_text_lines_read_as_path_owner_and_id() {
-        let out = "a.bin\tsnuedev\tID:67673948\n\
-                   art/my hero.psd  \tKey SHA256:x (o/r)\tID:12\n\n";
+        let out = "a.bin          \tsnuedev            \tID:67673948\n\
+                   art/my hero.psd\tKey SHA256:x (o/r)\tID:12\n\n";
 
-        let listed = listed_locks(out).unwrap();
-
+        assert_eq!(locks_on(out, "a.bin"), [lock("67673948", "snuedev")]);
         assert_eq!(
-            listed,
-            [
-                ServerLock {
-                    id: "67673948".into(),
-                    path: "a.bin".into(),
-                    owner: "snuedev".into(),
-                    locked_at: String::new(),
-                },
-                ServerLock {
-                    id: "12".into(),
-                    path: "art/my hero.psd".into(),
-                    owner: "Key SHA256:x (o/r)".into(),
-                    locked_at: String::new(),
-                },
-            ]
+            locks_on(out, "art/my hero.psd"),
+            [lock("12", "Key SHA256:x (o/r)")]
         );
-        assert!(listed_locks("a.bin snuedev 12\n").is_err());
+        assert_eq!(locks_on(out, "a"), []);
+        assert!(listed_locks("a.bin snuedev 12\n", "a.bin").is_err());
+    }
+
+    #[test]
+    fn a_lock_on_a_path_starting_with_a_space_is_listed_on_that_path_alone() {
+        let out = " a.bin\tme\tID:7\n";
+
+        assert_eq!(locks_on(out, " a.bin"), [lock("7", "me")]);
+        assert_eq!(locks_on(out, "a.bin"), []);
+    }
+
+    #[test]
+    fn a_lock_on_a_path_ending_with_a_space_is_listed_padded_or_not() {
+        assert_eq!(locks_on("a.bin \tme\tID:7\n", "a.bin "), [lock("7", "me")]);
+
+        let padded = "a.bin   \tme\tID:7\nlong.bin\tme\tID:8\n";
+        assert_eq!(locks_on(padded, "a.bin "), [lock("7", "me")]);
+    }
+
+    #[test]
+    fn a_listing_with_a_tab_in_a_path_is_refused() {
+        assert!(listed_locks("a\tb.bin\tme\tID:7\n", "a\tb.bin").is_err());
     }
 
     #[test]

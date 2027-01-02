@@ -108,10 +108,26 @@ isn't added.
 
 The text form prints one line per lock, `<path>\t<owner>\tID:<id>`, with
 the path and owner space-padded to the longest in the listing
-([command_locks.go]). Split on tabs and **trim each field**: beside a longer
-path, `a.bin` comes out as `a.bin` plus spaces. `--verify` also puts two
-characters before the path, `O` and a space for your own locks and two spaces
-for others', so strip those two first.
+([command_locks.go]). To read a line:
+
+- **Take the owner and id from the last two tabs**, and trim both. The path is
+  printed raw and may hold a tab itself, so a line can have more than three
+  fields. Never skip a line for that: its lock is still held.
+- **Match on the id, not the path**, whenever you know the id, as for a lock
+  you took.
+- **With only a path to go on, don't trim the listed one.** Spaces at its start
+  are part of it. Spaces at its end may be padding: beside a longer path,
+  `a.bin` comes out as `a.bin` plus spaces. So count a listed path that is
+  yours plus any number of spaces as yours.
+- **Paths that can't be told apart from padding** are those that differ only in
+  the spaces at their end, such as `a.bin` and `a.bin` plus one space. Only a
+  listing of a single lock has no padding, so its path is exact.
+- `--verify` also puts two characters before the path, `O` and a space for your
+  own locks and two spaces for others'. Strip exactly those two first; any
+  space after them belongs to the path.
+
+loopherd's own parser refuses a line with a tab in its path instead of reading
+it, so such a listing is an error and never "not locked".
 
 ## Other behavior the ledger card will meet
 
@@ -131,7 +147,8 @@ for others', so strip those two first.
   someone else may have locked the path since. Don't match the message:
   GitLab's source has the same `Lock not found`, also a `404`, but passes it
   through translation ([unlock_file_service.rb]), and its German, French and
-  Japanese catalogs do translate it.
+  Japanese catalogs do translate it ([locale/de/gitlab.po][de.po],
+  [locale/fr/gitlab.po][fr.po], [locale/ja/gitlab.po][ja.po]).
 
 ## `--force`
 
@@ -203,5 +220,8 @@ path twice, record `lock --json` and `locks --json`, and have a Developer try
 [lfs_file_lock.rb]: https://gitlab.com/gitlab-org/gitlab/-/blob/775dfd6a722389af6d92a50a12670b55a09833be/app/models/lfs_file_lock.rb
 [lfs_file_lock_entity.rb]: https://gitlab.com/gitlab-org/gitlab/-/blob/775dfd6a722389af6d92a50a12670b55a09833be/app/serializers/lfs_file_lock_entity.rb
 [maintainer.yml]: https://gitlab.com/gitlab-org/gitlab/-/blob/775dfd6a722389af6d92a50a12670b55a09833be/config/authz/roles/maintainer.yml
+[de.po]: https://gitlab.com/gitlab-org/gitlab/-/blob/775dfd6a722389af6d92a50a12670b55a09833be/locale/de/gitlab.po#L56082
+[fr.po]: https://gitlab.com/gitlab-org/gitlab/-/blob/775dfd6a722389af6d92a50a12670b55a09833be/locale/fr/gitlab.po#L56082
+[ja.po]: https://gitlab.com/gitlab-org/gitlab/-/blob/775dfd6a722389af6d92a50a12670b55a09833be/locale/ja/gitlab.po#L55634
 [command_locks.go]: https://github.com/git-lfs/git-lfs/blob/v3.8.1/commands/command_locks.go
 [credentials-hidden]: https://code.claude.com/docs/en/sandbox-reference#credentials-hidden-by-default
