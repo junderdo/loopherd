@@ -1540,8 +1540,13 @@ fn a_certificate_other_than_the_pinned_one_is_refused_before_the_token_is_sent()
     assert_eq!(heard.join().unwrap(), Vec::<u8>::new());
 }
 
-/// A fake authority that takes each connection's handshake and request, then never answers.
-fn stalling_authority(dir: &Path) -> (Address, Certificate) {
+type ServedTls = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+
+/// A fake authority that hands each connection in turn to `serve`.
+fn authority_serving(
+    dir: &Path,
+    mut serve: impl FnMut(ServedTls) + Send + 'static,
+) -> (Address, Certificate) {
     let identity = Identity::load_or_create(dir).unwrap();
     let tls = identity.server_config().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1549,11 +1554,25 @@ fn stalling_authority(dir: &Path) -> (Address, Certificate) {
     std::thread::spawn(move || {
         for tcp in listener.incoming() {
             let conn = rustls::ServerConnection::new(tls.clone()).unwrap();
-            let mut stream = rustls::StreamOwned::new(conn, tcp.unwrap());
-            let _ = stream.read_to_end(&mut Vec::new());
+            serve(rustls::StreamOwned::new(conn, tcp.unwrap()));
         }
     });
     (addr.into(), Certificate::Pinned(identity.fingerprint))
+}
+
+/// A fake authority that takes each connection's handshake and request, then never answers.
+fn stalling_authority(dir: &Path) -> (Address, Certificate) {
+    authority_serving(dir, |mut stream| {
+        let _ = stream.read_to_end(&mut Vec::new());
+    })
+}
+
+/// A fake authority that upgrades each connection and reads its frames, but never sends one.
+fn authority_stalling_once_upgraded(dir: &Path) -> (Address, Certificate) {
+    authority_serving(dir, |stream| {
+        let mut socket = tungstenite::accept(stream).unwrap();
+        while socket.read().is_ok() {}
+    })
 }
 
 const SHORT_ANSWER: Duration = Duration::from_millis(500);
@@ -1583,6 +1602,59 @@ fn listing_the_herds_of_an_authority_that_stalls_says_it_is_unreachable_once() {
         remote.herds().unwrap_err().to_string(),
         "the authority is unreachable: it didn't answer within 500ms"
     );
+}
+
+/// Asserts `failed` is the transport error of an authority that gave no answer within `bound`.
+fn assert_no_answer_within<T: std::fmt::Debug>(failed: Result<T, LogError>, bound: &str) {
+    let failed = failed.unwrap_err();
+    assert!(matches!(failed, LogError::Transport(_)), "{failed:?}");
+    assert_eq!(
+        failed.to_string(),
+        format!("the authority is unreachable: it didn't answer within {bound}")
+    );
+}
+
+#[test]
+fn a_websocket_upgrade_that_is_never_answered_says_the_authority_is_unreachable() {
+    let dir = TempDir::new().unwrap();
+    let (address, certificate) = stalling_authority(dir.path());
+    let address = address.waiting_at_most(SHORT_ANSWER);
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+    assert_no_answer_within(remote.open("alpha", None).map(drop), "500ms");
+}
+
+#[test]
+fn a_write_that_is_never_acked_says_the_authority_is_unreachable() {
+    let dir = TempDir::new().unwrap();
+    let (address, certificate) = authority_stalling_once_upgraded(dir.path());
+    let address = address.waiting_at_most(SHORT_ANSWER);
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+    assert_no_answer_within(remote.append("alpha", "w-1", json!(1)), "500ms");
+}
+
+#[test]
+fn a_write_the_authority_never_reads_says_it_is_unreachable() {
+    let dir = TempDir::new().unwrap();
+    let mut unread = Vec::new();
+    let (address, certificate) = authority_serving(dir.path(), move |stream| {
+        unread.push(tungstenite::accept(stream).unwrap());
+    });
+    let address = address.waiting_at_most(SHORT_ANSWER);
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+    // More than the two sockets' buffers hold.
+    let body = json!("x".repeat(32 << 20));
+    assert_no_answer_within(remote.append("alpha", "w-1", body), "500ms");
+}
+
+#[test]
+fn a_follow_whose_ping_goes_unanswered_says_the_authority_is_unreachable() {
+    for follow in [RemoteLog::follow, RemoteLog::follow_as_host] {
+        let dir = TempDir::new().unwrap();
+        let (address, certificate) = authority_stalling_once_upgraded(dir.path());
+        let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+        let mut follower = follow(&remote, "alpha", 0).pinging_after(SHORT_PING_AFTER);
+        assert_no_answer_within(follower.read_frame(), "300ms");
+    }
 }
 
 #[test]
