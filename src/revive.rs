@@ -11,8 +11,8 @@ use crate::broker::{self, LockHeld, RestartBroker, RestartRunning, StartBroker};
 use crate::herd::Paths;
 use crate::herdr::events::PaneNotFound;
 use crate::herdr::{
-    Agent, AgentBlocked, AgentNotReady, AgentStatus, Herdr, Pane, StartOutcome, Workspace,
-    wait_for_session, wait_for_shell_prompt,
+    Agent, AgentBlocked, AgentNotReady, AgentStatus, Herdr, NoSession, Pane, StartOutcome,
+    Workspace, session_limit, wait_for_session, wait_for_shell_prompt,
 };
 use crate::ledger::{AgentRecord, Ledger};
 use crate::lock::Lock;
@@ -144,6 +144,7 @@ pub fn revive(
     }
     let joined = (ledger.joined()).then(|| ledger.host().unwrap_or_default().to_string());
     let probed = std::cell::RefCell::new(BTreeMap::new());
+    let mut unseen = vec![];
     for mut record in entries.into_values() {
         let repo = record.repo.clone();
         let probe = || {
@@ -182,6 +183,7 @@ pub fn revive(
             joined.as_deref(),
             &mut warnings,
         );
+        let mut awaited = None;
         if let Outcome::Started {
             pane_id,
             tab_id,
@@ -191,6 +193,7 @@ pub fn revive(
             unsandboxed,
             sockets_unblocked,
             lead_args,
+            session_wait,
             ..
         } = &outcome
         {
@@ -234,8 +237,17 @@ pub fn revive(
                 Ok(())
             });
             match restarted {
-                Ok(revived) => {
-                    if revived.socket.is_none() {
+                Ok(saved) => {
+                    if let Some((agent, limit)) = session_wait {
+                        awaited = Some(Unseen {
+                            name: record.name.clone(),
+                            pane_id: pane_id.clone(),
+                            recorded: saved.session_id.clone(),
+                            agent: agent.clone(),
+                            limit: *limit,
+                        });
+                    }
+                    if saved.socket.is_none() {
                         warnings.push(
                             "herdr didn't say which socket it serves and none is recorded; \
                              set HERDR_SOCKET_PATH and revive it again, or its stops and reports can't be matched to it"
@@ -388,9 +400,75 @@ pub fn revive(
         revived.failed |= matches!(outcome, Outcome::Failed { .. } | Outcome::Refused(_))
             || outcome.rearm().is_some_and(Rearm::failed)
             || launch.as_ref().is_some_and(refused);
+        unseen.extend(awaited.map(|member| (revived.lines.len(), member)));
         revived.lines.push(line);
     }
+    wait_for_sessions(herdr, ledger, live, unseen, &mut revived);
     Ok(revived)
+}
+
+/// A resumed member herdr called ready without its session.
+struct Unseen {
+    name: String,
+    pane_id: String,
+    /// The session its ledger entry was left with.
+    recorded: Option<String>,
+    agent: Box<Agent>,
+    limit: Duration,
+}
+
+/// Waits for herdr to know the resumed members' sessions, which another revive
+/// tells them alive by. It runs once every pane is recorded, so a revive
+/// stopped here leaves the ledger right, and the waits overlap, so members
+/// whose sessions never show cost one wait, not one each. Each comes with where
+/// its line is in `revived`, which its warning goes before.
+fn wait_for_sessions(
+    herdr: &dyn Herdr,
+    ledger: &mut dyn Ledger,
+    live: &dyn Fn(&str) -> String,
+    unseen: Vec<(usize, Unseen)>,
+    revived: &mut Revived,
+) {
+    let began = Instant::now();
+    let mut warnings = vec![];
+    for (line, member) in unseen {
+        let name = &member.name;
+        let (agent, no_session) = wait_for_session(herdr, name, *member.agent, began, member.limit);
+        let warning = match no_session {
+            Some(why @ NoSession::NotShown { .. }) => Some(format!(
+                "{why}; until herdr shows it, another revive can't tell it's alive"
+            )),
+            Some(why @ NoSession::Unread(_)) => Some(format!(
+                "{why}; loopherd revive --dry-run --name {name} says whether it's alive"
+            )),
+            None => {
+                let shown = agent.session_id.map(|s| live(&s));
+                let recorded = match shown == member.recorded {
+                    true => Ok(()),
+                    false => ledger
+                        .update(name, &mut |current| {
+                            // A restart or a hook since then knows better.
+                            if current.pane_id == member.pane_id
+                                && current.session_id == member.recorded
+                            {
+                                current.session_id = shown.clone();
+                            }
+                            Ok(())
+                        })
+                        .map(|_| ()),
+                };
+                recorded.err().map(|e| {
+                    revived.failed = true;
+                    format!("the session herdr shows for it isn't recorded: {e:#}")
+                })
+            }
+        };
+        warnings.extend(warning.map(|w| (line, format!("warning {name}: {w}"))));
+    }
+    // From the last, so the lines before it stay where they were.
+    for (line, warning) in warnings.into_iter().rev() {
+        revived.lines.insert(line, warning);
+    }
 }
 
 /// Where a lead's restart stood when revive reached it. A free claim holds
@@ -1222,6 +1300,8 @@ enum Outcome {
         /// What a lead was launched with after `--resume`; `None` for a worker,
         /// which keeps its recorded args.
         lead_args: Option<Vec<String>>,
+        /// The ready agent herdr gave no session for yet, and how long to wait for one.
+        session_wait: Option<(Box<Agent>, Duration)>,
     },
     Failed {
         step: &'static str,
@@ -1791,21 +1871,19 @@ fn revive_one(
     });
     match started {
         Ok((StartOutcome::Ready(agent), deadline)) => {
-            let (agent, no_session) = wait_for_session(herdr, &record.name, agent, deadline);
-            warnings.extend(no_session.map(|why| {
-                format!("{why}; until herdr shows it, another revive can't tell it's alive")
-            }));
+            let limit = session_limit(deadline);
             Outcome::Started {
                 pane_id,
                 tab_id,
                 workspace_id: workspace.id,
                 workspace_label: workspace.label,
-                session_id: agent.session_id,
+                session_id: agent.session_id.clone(),
                 blocked: false,
                 rearm: Rearm::NotSent,
                 unsandboxed,
                 sockets_unblocked,
                 lead_args,
+                session_wait: agent.session_id.is_none().then(|| (Box::new(agent), limit)),
             }
         }
         Ok((StartOutcome::Blocked, _)) => Outcome::Started {
@@ -1819,6 +1897,7 @@ fn revive_one(
             unsandboxed,
             sockets_unblocked,
             lead_args,
+            session_wait: None,
         },
         Err(error) => {
             let error = match new_tab.then(|| herdr.close_tab(&tab_id)) {
@@ -3095,6 +3174,146 @@ mod tests {
             )
         );
         assert_eq!(ledger.0["a"].session_id.as_deref(), Some("sess-a"));
+    }
+
+    #[test]
+    fn a_session_read_that_fails_then_works_gives_the_resumed_members_session() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        herdr.session_after_gets = 1;
+        herdr.failed_gets_after_start = 1;
+        let mut ledger = ledger([record("a", cwd.path())]);
+
+        let (out, code) = run(&herdr, &mut ledger, &request());
+
+        assert_eq!((out.as_str(), code), ("resumed a w1:p1", 0));
+        assert_eq!(
+            herdr.agent("a").unwrap().session_id.as_deref(),
+            Some("sess-a")
+        );
+    }
+
+    #[test]
+    fn a_resumed_members_session_is_read_even_when_the_start_used_up_its_timeout() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        herdr.ready_without_session = true;
+        let mut ledger = ledger([record("a", cwd.path())]);
+        let req = ReviveRequest {
+            start_timeout: Duration::ZERO,
+            ..request()
+        };
+        let (out, code) = run(&herdr, &mut ledger, &req);
+        assert_eq!((out.as_str(), code), ("resumed a w1:p1", 0));
+    }
+
+    #[test]
+    fn a_session_herdr_shows_late_is_recorded_as_the_live_one() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        herdr.ready_without_session = true;
+        let old = AgentRecord {
+            session_id: Some("old".into()),
+            ..record("a", cwd.path())
+        };
+        let mut ledger = ledger([old]);
+        // The session continues in another once the resume has started.
+        let reads = std::cell::Cell::new(0);
+        let live = |session: &str| {
+            reads.set(reads.get() + 1);
+            match reads.get() {
+                // The entry as read, then as saved after the start.
+                1 | 2 => session.to_string(),
+                _ => "new".into(),
+            }
+        };
+        let (out, _) = revive(&herdr, &herdr_server(), &mut ledger, &request(), &live)
+            .unwrap()
+            .report();
+        assert_eq!(out, "resumed a w1:p1");
+        assert_eq!(ledger.0["a"].session_id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_resumed_member_whose_session_cant_be_read_is_a_warning_naming_the_failed_read() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        herdr.session_after_gets = 1;
+        herdr.agent_get_fails_after_start = true;
+        let mut ledger = ledger([record("a", cwd.path())]);
+        let req = ReviveRequest {
+            start_timeout: Duration::from_secs(1),
+            ..request()
+        };
+
+        let (out, code) = run(&herdr, &mut ledger, &req);
+
+        assert_eq!(
+            (out.as_str(), code),
+            (
+                "warning a: could not read its session from herdr: herdr agent get a failed; \
+                 loopherd revive --dry-run --name a says whether it's alive\n\
+                 resumed a w1:p1",
+                0
+            )
+        );
+        assert_eq!(ledger.0["a"].session_id.as_deref(), Some("sess-a"));
+    }
+
+    #[test]
+    fn members_whose_sessions_herdr_never_shows_are_waited_for_together() {
+        let cwd = tempfile::tempdir().unwrap();
+        let reads = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let mut herdr = herdr();
+        herdr.session_after_gets = u32::MAX;
+        herdr.on_agent_get = Some(Box::new({
+            let reads = reads.clone();
+            move |name| *reads.lock().unwrap().entry(name.to_string()).or_insert(0) += 1
+        }));
+        let mut ledger = ledger(["a", "b", "c"].map(|name| record(name, cwd.path())));
+
+        let (out, code) = run(&herdr, &mut ledger, &request());
+
+        let never = "herdr reported no session within 10s; \
+                     until herdr shows it, another revive can't tell it's alive";
+        assert_eq!(
+            (out, code),
+            (
+                format!(
+                    "warning a: {never}\nresumed a w1:p1\n\
+                     warning b: {never}\nresumed b w1:p2\n\
+                     warning c: {never}\nresumed c w1:p3"
+                ),
+                0
+            )
+        );
+        // The first wait spends the 10s they share, leaving the others one read each.
+        let reads = reads.lock().unwrap();
+        assert!(reads["a"] > 1, "{reads:?}");
+        assert_eq!((reads["b"], reads["c"]), (1, 1));
+    }
+
+    #[test]
+    fn a_revive_stopped_while_it_waits_for_a_session_has_recorded_the_members_pane() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut herdr = herdr();
+        herdr.session_after_gets = 1;
+        herdr.on_agent_get = Some(Box::new(|_| panic!("Ctrl-C")));
+        let old = AgentRecord {
+            pane_id: "w1:p9".into(),
+            ..record("a", cwd.path())
+        };
+        let mut ledger = ledger([old]);
+
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&herdr, &mut ledger, &request())
+        }));
+        assert!(stopped.is_err());
+        herdr.on_agent_get = None;
+        let (out, code) = run(&herdr, &mut ledger, &request());
+
+        assert_eq!((out.as_str(), code), ("alive a w1:p1", 0));
+        assert_eq!(ledger.0["a"].pane_id, "w1:p1");
     }
 
     #[test]
