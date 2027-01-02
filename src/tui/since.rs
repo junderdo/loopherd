@@ -122,9 +122,9 @@ pub enum Staleness {
 
 pub fn staleness(member: &Member, time: Duration) -> Staleness {
     match (member.gone, member.status) {
+        (false, _) if member.shows_blocked() && time >= BLOCKED_OVERDUE => Staleness::Overdue,
         (false, AgentStatus::Working) if time >= WORKING_OVERDUE => Staleness::Overdue,
         (false, AgentStatus::Working) if time >= WORKING_STALE => Staleness::Stale,
-        (false, AgentStatus::Blocked) if time >= BLOCKED_OVERDUE => Staleness::Overdue,
         _ => Staleness::Fresh,
     }
 }
@@ -356,6 +356,7 @@ mod tests {
             waiting: Some(crate::herd_view::Waiting {
                 kind: crate::report::Kind::Gate,
                 minutes,
+                question: None,
             }),
             ..member("l", AgentStatus::Working, false)
         };

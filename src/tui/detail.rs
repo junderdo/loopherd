@@ -8,7 +8,8 @@ use super::gates::Gates;
 use super::mail::{Mail, Why};
 use super::theme::Theme;
 use crate::herd_view::{Member, Shepherd, Stray};
-use crate::report::{Body, Stop};
+use crate::herdr::AgentStatus;
+use crate::report::{Body, Kind, Stop};
 
 /// `time` is how long it has held its status, blank when unseen.
 pub fn member(
@@ -36,6 +37,26 @@ pub fn member(
             lines.extend(tail.iter().map(|l| Line::styled(l.clone(), theme.label())));
         }
         None => {}
+    }
+    let question = member
+        .question()
+        .filter(|_| member.status != AgentStatus::Working);
+    if let Some((question, waiting)) = question.zip(member.waiting.as_ref()) {
+        lines.push(Line::styled(
+            format!(
+                "question for {}, waiting {}m since {}",
+                question.waits_for, waiting.minutes, question.asked
+            ),
+            theme.report(Kind::Question),
+        ));
+        if question.more > 0 {
+            let s = if question.more == 1 { "" } else { "s" };
+            lines.push(Line::raw(format!(
+                "{} more question{s} after it",
+                question.more
+            )));
+        }
+        lines.extend(question.text.lines().map(linked));
     }
     lines.push(Line::raw(match &member.template {
         Some(template) => format!("{template} · {role}"),
@@ -72,6 +93,8 @@ pub fn member(
     lines.extend(gates.detail(member));
     if let Some(entry) = report
         && let Some((kind, text)) = entry.report()
+        // Shown above already.
+        && !question.is_some_and(|q| q.asked == entry.when() && q.text == text)
     {
         let heading = format!("{} {}", kind.as_str(), entry.when());
         lines.push(Line::default());
@@ -165,12 +188,22 @@ fn without_closing_punctuation(url: &str) -> &str {
 /// `lines` word-wrapped to `width` columns and cut to `height`, the last
 /// kept line ending in `…` when any were cut.
 pub fn fit(lines: Vec<Line<'static>>, width: u16, height: u16) -> Vec<Line<'static>> {
+    cut(wrapped(lines, width), width, height)
+}
+
+/// `lines` word-wrapped to `width` columns.
+pub fn wrapped(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
     let width = (width as usize).max(1);
-    let mut rows: Vec<Line<'static>> = lines
+    lines
         .into_iter()
         .map(tabs_as_spaces)
         .flat_map(|l| wrap(l, width))
-        .collect();
+        .collect()
+}
+
+/// `rows` cut to `height`, the last kept one ending in `…` when any were cut.
+pub fn cut(mut rows: Vec<Line<'static>>, width: u16, height: u16) -> Vec<Line<'static>> {
+    let width = (width as usize).max(1);
     let height = height as usize;
     if rows.len() > height {
         rows.truncate(height);
@@ -253,7 +286,6 @@ fn columns(s: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::herdr::AgentStatus;
 
     #[test]
     fn an_attended_worker_running_unsandboxed_is_marked_unsandboxed_as_status_marks_it() {

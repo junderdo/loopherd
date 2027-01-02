@@ -5007,6 +5007,9 @@ fn run_report(
         text,
         SystemTime::now(),
     )?;
+    if let Err(e) = awaiting::filed(ledger, authority.mailboxes(), &name, kind) {
+        eprintln!("loopherd report: warning: {}: {e:#}", broker::UNMARKED);
+    }
     let config = Paths::of(authority).map(|p| p.config_dir().join("config.toml"));
     let labels = config.is_ok_and(|config| notify::labels_panes(&config));
     if kind != Kind::Question || !labels {
@@ -6044,7 +6047,7 @@ fn run_prompt_hook(authority: Result<EmbeddedAuthority>) -> Result<i32> {
         &input,
         SystemTime::now(),
     ) {
-        eprintln!("loopherd prompt-hook: warning: answer the lead's wait: {e:#}");
+        eprintln!("loopherd prompt-hook: warning: answer the member's wait: {e:#}");
     }
     if let Err(e) = pane_label::prompted(&CliHerdr, authority.mailboxes(), &pane, &input) {
         eprintln!("loopherd prompt-hook: warning: clear the pane's label: {e:#}");

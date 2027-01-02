@@ -409,6 +409,11 @@ pub trait Mailboxes: std::fmt::Debug + Send + Sync {
     fn unread_wakes(&self, names: &[String]) -> Result<(Vec<Mailbox>, Pending)>;
     /// The small per-member marks kept beside the mailboxes.
     fn marks(&self) -> Box<dyn Marks + '_>;
+    /// Whether its marks of the whole store are its members' own: a copy of
+    /// another machine's mailboxes has none of them.
+    fn holds_marks(&self) -> bool {
+        true
+    }
     /// Moves the mailbox of each pair's first name to its second, as `step`
     /// says, with how far each reader has read it, so nothing read comes back
     /// as new and nothing unread is taken as read; refuses when the second
