@@ -81,6 +81,45 @@ same. There is no unencrypted mode.
 To have it started again when it exits, run it under a supervisor such as
 systemd: [Restart `serve` when it dies](#restart-serve-when-it-dies).
 
+### Share the host's herds
+
+`serve` shows other machines only the herds you share. Every other herd on the
+host is private: it is in none of `serve`'s answers and not on the phone page,
+and no paired machine can publish a herd under its name
+([D508](decisions/D508.md), [D527](decisions/D527.md)). With `serve` running,
+share each herd you want to reach from elsewhere:
+
+```bash
+loopherd herd share alpha
+```
+
+It prints what goes up, asks, lists the herd in `[shared]` in `config.toml`, and
+returns once `serve` has published it. The host needs no pairing for this. The
+options, what goes up and what stays here are those of
+[Share a herd](#share-a-herd). `init` makes a private herd and prints this
+command.
+
+The first `serve` writes to `config.toml` which herds it shares: `[shared]` lists
+them, and `shared_on = "serve"` says the list is this `serve`'s own. It lists
+each herd here that its own log already holds, as `true`, so a host set up
+before herds were shared one by one goes on serving what it served. It prints
+what it wrote, and how to share each herd it left private. Keep the `shared_on`
+line: without it, the next start lists those herds again. If `serve` can't write
+`config.toml` it warns and keeps trying, and until then serves only what it
+served before. If it starts while `config.toml` can't be read, every machine that
+asks is told to try again, until the file is repaired.
+
+A list of shared herds counts for the authority it was written for, and no other:
+
+- **You joined an authority before, and now run `serve`.** `serve` shares none of
+  the herds `[shared]` listed for that authority. It takes them off `[shared]`,
+  names them, and prints the `herd share` command for each private herd. A herd
+  that an earlier `serve` here published stays shared on it.
+- **You go back to that authority.** It keeps what went up before, but nothing is
+  shared there until you run `loopherd herd share <herd>` for each herd again.
+- **You run `serve` again after joining elsewhere.** It starts with nothing
+  shared, as above.
+
 ## 4. Pair: `pair` on the host
 
 ```bash
@@ -1174,7 +1213,7 @@ answer.
   remove`** publishes the removal, then takes it off the list. Both need the
   authority, and change nothing without it. If either is interrupted, run it
   again to finish.
-- **`init`** makes a private herd, and says so on a joined machine.
+- **`init`** makes a private herd, and says so on a joined or serving machine.
 
 ### A host set up before herds were shared one by one
 
@@ -1352,7 +1391,8 @@ then run `loopherd release <member>`. If `release` says the reservation's
 date is still to come, a machine's clock is wrong: check them first
 ([D483](decisions/D483.md)).
 
-It logs each name it takes, so a `serve` started meanwhile grants that name
+A private herd's feed checks nothing there, as no other machine starts its
+members. For a shared one, feed logs each name it takes, so a `serve` started meanwhile grants that name
 to no other machine. A `serve` that runs but doesn't answer still stops the
 feed, and so does an authority that a joined machine can't reach, for a herd
 it follows. A herd it shares goes on (see "Feeding a shared herd" above). `doctor` on the host warns while `[authority] listen` is
