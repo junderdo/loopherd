@@ -134,7 +134,7 @@ async function api(method, path, body, signal) {
 }
 
 // The authority gives these only for a write its log doesn't hold.
-const LACKS_WRITE = ["unknown_herd", "host_not_connected", "host_out_of_date"];
+const LACKS_WRITE = ["unknown_herd", "host_not_connected"];
 
 // Whether a write that failed with `error` may be in the log all the same; `triedBefore`, an earlier try of it got no reply.
 function mayHaveLanded(error, triedBefore) {
@@ -433,13 +433,18 @@ function shepherdsOf(herds) {
   return Array.from(shepherds.values()).sort((a, b) => b.mine - a.mine || order(a.title, b.title));
 }
 
+// How a resend of `draft` goes: as it first went to one of `names` that may hold it, since each herd's log knows only its own write IDs.
+function triedIn(names, draft) {
+  return draft?.tried?.find(({ herd }) => names.includes(herd));
+}
+
 function aboutPicker(id, herds, key) {
   const names = herds.map((herd) => herd.name);
   const picker = el("select", { ariaLabel: "About" },
     el("option", { value: "", textContent: "about: no herd in particular" }),
     names.map((name) => el("option", { value: name, textContent: `about: ${name}` })));
   // A message that may have landed is sent again as it was, whatever was picked or missing since.
-  const picked = drafts[key]?.herd ? drafts[key].about : saved(ABOUT)[id];
+  const picked = drafts[key]?.tried?.length ? triedIn(names, drafts[key])?.about : saved(ABOUT)[id];
   picker.value = names.includes(picked) ? picked : "";
   picker.onchange = () => {
     save(ABOUT, { ...saved(ABOUT), [id]: picker.value });
@@ -588,24 +593,20 @@ function shepherdView({ id, title, herds }) {
   const picker = aboutPicker(id, herds, key);
   // The box being typed in outlives updates, so what its section holds is looked up as it is sent.
   const submit = async (text, write_id) => {
-    const about = picker.value;
     const names = (shepherdsOf(latest).find((s) => s.id === id)?.herds ?? []).map((herd) => herd.name);
     if (!names.length) return toast(`not sent: ${title} has no herd here any more`, true);
+    const draft = drafts[key];
+    const again = triedIn(names, draft);
+    // A pick by hand makes a new message, so a picker that differs from `again` was only rebuilt while its herd was missing.
+    const about = again ? again.about : picker.value;
     if (about && !names.includes(about)) return toast(`not sent: ${about} is no longer ${title}'s, so pick what it is about again`, true);
     const request = { verb: "shepherd_tell", text, ...(about && { about }) };
-    // Each herd's log knows only its own write IDs, so a resend goes to the herd first tried, whose log may already hold the message.
-    const draft = drafts[key];
-    const to = about || (names.includes(draft.herd) ? draft.herd : names[0]);
-    const triedBefore = draft.herd === to;
-    reviseDraft(key, () => Object.assign(draft, { herd: to, about }));
+    const to = again?.herd ?? (about || names[0]);
+    if (!again) reviseDraft(key, () => (draft.tried = [...(draft.tried ?? []), { herd: to, about }]));
     const onNotStored = () => {
-      if (drafts[key] !== draft) return;
-      reviseDraft(key, () => {
-        delete draft.herd;
-        delete draft.about;
-      });
+      if (drafts[key] === draft) reviseDraft(key, () => (draft.tried = draft.tried.filter(({ herd }) => herd !== to)));
     };
-    return send(to, request, `message ${title}`, write_id, { triedBefore, onNotStored });
+    return send(to, request, `message ${title}`, write_id, { triedBefore: !!again, onNotStored });
   };
   const form = textForm(key, `Message for ${title}`, "Send", submit, picker);
   form.querySelector("textarea").maxLength = MAX_MESSAGE;

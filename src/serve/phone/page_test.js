@@ -565,6 +565,46 @@ test("a message whose replies were lost is sent again about what it was, though 
   }
 });
 
+test("a message about a herd whose replies were lost is sent again about it, whether its box was rebuilt or kept since", async () => {
+  const both = [herd("api"), herd("web")];
+  for (const focused of [false, true]) {
+    const stored = new Map();
+    const network = posting();
+    const page = load(stored, network);
+    page.render(both);
+    const picker = page.box().form.querySelector("select");
+    picker.value = "web";
+    picker.onchange();
+    type(page, "merge it");
+    const first = await sendsOnce(page, network);
+    assert.deepEqual([first.herd, first.about], ["web", "web"]);
+
+    stored.delete("loopherd-about");
+    page.render([both[0]]);
+    if (focused) page.document.activeElement = page.box();
+    page.render(both);
+    assert.deepEqual(await sendsOnce(page, network), first, `focused: ${focused}`);
+    page.document.activeElement = null;
+    page.render(both);
+    assert.equal(page.box().form.querySelector("select").value, "web");
+  }
+});
+
+test("a message another herd was tried with meanwhile goes back to the herd first tried once its section has that again", async () => {
+  for (const meanwhile of [undefined, refusedWith(409, "host_not_connected")]) {
+    const network = posting();
+    const page = load(new Map(), network);
+    page.render([herd("web")]);
+    type(page, "pause everything");
+    const first = await sendsOnce(page, network);
+    network.answers.api = meanwhile;
+    page.render([herd("api")]);
+    assert.equal((await sendsOnce(page, network)).herd, "api");
+    page.render([herd("api"), herd("web")]);
+    assert.deepEqual(await sendsOnce(page, network), first);
+  }
+});
+
 test("a message its herd refused goes to the section's first herd next, unless a lost reply may have stored it", async () => {
   const away = refusedWith(409, "host_not_connected");
   const limited = refusedWith(429, "rate_limited");

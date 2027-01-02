@@ -1221,13 +1221,13 @@ request without a paired device's token is `unauthorized` first.
   stay. A message for a shepherd is kept the same way, until it
   is sent or cleared, whichever herds the state shows; while none of them is
   that shepherd's, a paired page shows the text with a button that discards it,
-  off while the text is being sent. Such a message also keeps the herd it was
-  sent to and what it was about, and a resend repeats both while that herd is
-  still the shepherd's, since a write ID is known only to one herd's log. Both
-  are dropped once the text or the pick is changed by hand, or the authority's
-  refusal shows that the herd's log lacks the message: `unknown_herd`,
-  `host_not_connected` or `host_out_of_date`, or any other `4xx` when no earlier
-  try went unanswered.
+  off while the text is being sent. Such a message also keeps each herd that
+  may hold it, with what it was about there, since a write ID is known only to
+  one herd's log. A resend repeats the first of them that is still the
+  shepherd's, whatever the picker shows. All are dropped once the text or the
+  pick is changed by hand, and one is once the authority's refusal shows that
+  its log lacks the message: `unknown_herd` or `host_not_connected`, or any
+  other `4xx` when no earlier try there went unanswered.
 - **`GET /v1/phone/state`** answers `{"version": …, "now": …, "herds": [herd, …]}`,
   `now` being the host's clock and `herds` one entry per herd with a log,
   built from its snapshot:
