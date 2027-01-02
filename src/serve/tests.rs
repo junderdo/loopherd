@@ -1605,16 +1605,36 @@ fn listing_the_herds_of_an_authority_that_stalls_says_it_is_unreachable_once() {
     );
 }
 
-/// An address whose host resolves to `first`, then to `later` at every lookup after that, and the lookups made.
-fn moving(first: SocketAddr, later: SocketAddr) -> (Address, Arc<AtomicUsize>) {
+/// An address whose host resolves to each of `answers` in turn, then to the last one for good, and the lookups made.
+fn resolving(answers: &[&[SocketAddr]]) -> (Address, Arc<AtomicUsize>) {
     let lookups = Arc::new(AtomicUsize::new(0));
     let counted = lookups.clone();
-    let lookup = move || match counted.fetch_add(1, Ordering::SeqCst) {
-        0 => Ok(vec![first]),
-        _ => Ok(vec![later]),
+    let answers: Vec<Vec<SocketAddr>> = answers.iter().map(|answer| answer.to_vec()).collect();
+    let lookup = move || {
+        let made = counted.fetch_add(1, Ordering::SeqCst);
+        Ok(answers[made.min(answers.len() - 1)].clone())
     };
     let address = Address::looked_up_by("authority.test:7443", Arc::new(lookup)).unwrap();
     (address, lookups)
+}
+
+/// Another machine, which takes connections on the authority's port but has its own certificate.
+fn stranger(dir: &Path) -> SocketAddr {
+    stalling_authority(dir).0.sockets()[0]
+}
+
+/// An authority holding event 1 of alpha.
+fn serving_one_event(dir: &Path) -> Running {
+    let (log, running) = served_log(dir);
+    log.append("alpha", "w1", json!(1)).unwrap();
+    running
+}
+
+fn assert_event_1(followed: Result<Followed, LogError>) {
+    assert!(
+        matches!(&followed, Ok(Followed::Event(event)) if event.seq == 1),
+        "{followed:?}"
+    );
 }
 
 /// Nothing can listen on port 0, and 127.0.0.2 refuses it even under WSL2's mirrored networking.
@@ -1624,7 +1644,7 @@ const REFUSING: &str = "127.0.0.2:0";
 fn an_authority_whose_host_moved_is_looked_up_again_and_reached_from_then_on() {
     let dir = TempDir::new().unwrap();
     let running = serve_with_token(dir.path(), Arc::new(InProcessLog::new(bodies)), TOKEN);
-    let (address, lookups) = moving(REFUSING.parse().unwrap(), running.addrs()[0]);
+    let (address, lookups) = resolving(&[&[REFUSING.parse().unwrap()], &[running.addrs()[0]]]);
     let certificate = Certificate::Pinned(running.fingerprint());
     let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
     let mut follower = remote.follow("alpha", 0);
@@ -1640,24 +1660,103 @@ fn an_authority_whose_host_moved_is_looked_up_again_and_reached_from_then_on() {
 #[test]
 fn a_follower_looks_its_moved_authority_up_again() {
     let dir = TempDir::new().unwrap();
-    let log = Arc::new(InProcessLog::new(bodies));
-    log.append("alpha", "w1", json!(1)).unwrap();
-    let running = serve_with_token(dir.path(), log, TOKEN);
-    let (address, _) = moving(REFUSING.parse().unwrap(), running.addrs()[0]);
+    let running = serving_one_event(dir.path());
+    let (address, _) = resolving(&[&[REFUSING.parse().unwrap()], &[running.addrs()[0]]]);
     let certificate = Certificate::Pinned(running.fingerprint());
     let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
 
-    let followed = remote.follow("alpha", 0).next();
-    assert!(
-        matches!(&followed, Ok(Followed::Event(event)) if event.seq == 1),
-        "{followed:?}"
-    );
+    assert_event_1(remote.follow("alpha", 0).next());
+}
+
+/// A passing outage, such as a VPN's, while the lookup names another machine.
+#[test]
+#[cfg(unix)]
+fn a_follower_returns_to_its_authority_after_a_lookup_named_a_stranger() {
+    use std::os::fd::AsRawFd;
+    let (dir, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let running = serving_one_event(dir.path());
+    let down = bound_but_closed();
+    let kept = down.local_addr().unwrap();
+    let (address, lookups) = resolving(&[&[kept], &[stranger(other.path())]]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+    let mut follower = remote.follow("alpha", 0);
+    assert!(matches!(follower.next(), Err(LogError::Transport(_))));
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+
+    assert_eq!(unsafe { libc::listen(down.as_raw_fd(), 16) }, 0);
+    relaying_to(down, running.addrs()[0]);
+
+    assert_event_1(follower.next());
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+}
+
+/// A socket holding a port of 127.0.0.1 that refuses connections until it is listened on.
+#[cfg(unix)]
+fn bound_but_closed() -> TcpListener {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0);
+    let socket = unsafe { TcpListener::from_raw_fd(fd) };
+    let mut at: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    at.sin_family = libc::AF_INET as libc::sa_family_t;
+    at.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+    let size = std::mem::size_of_val(&at) as libc::socklen_t;
+    let bound = unsafe { libc::bind(fd, (&raw const at).cast(), size) };
+    assert_eq!(bound, 0);
+    socket
+}
+
+/// Hands every connection `listener` takes on to `to`.
+#[cfg(unix)]
+fn relaying_to(listener: TcpListener, to: SocketAddr) {
+    std::thread::spawn(move || {
+        for near in listener.incoming() {
+            let (near, far) = (near.unwrap(), TcpStream::connect(to).unwrap());
+            relay(near.try_clone().unwrap(), far.try_clone().unwrap());
+            relay(far, near);
+        }
+    });
+}
+
+#[test]
+fn a_lookup_that_names_a_stranger_changes_nothing_kept_and_the_next_one_still_counts() {
+    let (dir, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let running = serving_one_event(dir.path());
+    let kept = REFUSING.parse().unwrap();
+    let (address, lookups) =
+        resolving(&[&[kept], &[stranger(other.path())], &[running.addrs()[0]]]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address.clone(), certificate, TOKEN).unwrap();
+    let mut followers = [remote.follow("alpha", 0), remote.follow("alpha", 0)];
+
+    assert!(matches!(remote.herds(), Err(LogError::Transport(_))));
+    assert_eq!(address.sockets(), [kept]);
+
+    for follower in &mut followers {
+        assert_event_1(follower.next());
+    }
+    assert_eq!(address.sockets(), running.addrs());
+    assert_eq!(lookups.load(Ordering::SeqCst), 3, "the followers share it");
+}
+
+#[test]
+fn only_the_address_that_proved_to_be_the_authority_is_kept() {
+    let (dir, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let running = serving_one_event(dir.path());
+    let found = [stranger(other.path()), running.addrs()[0]];
+    let (address, _) = resolving(&[&[REFUSING.parse().unwrap()], &found]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address.clone(), certificate, TOKEN).unwrap();
+
+    assert_event_1(remote.follow("alpha", 0).next());
+    assert_eq!(address.sockets(), running.addrs());
 }
 
 #[test]
 fn a_follower_looks_an_unreachable_authority_up_once_a_round() {
     let refusing = REFUSING.parse().unwrap();
-    let (address, lookups) = moving(refusing, refusing);
+    let (address, lookups) = resolving(&[&[refusing]]);
     let remote = RemoteLog::new(address, Certificate::Pinned([0; 32]), TOKEN).unwrap();
     let mut follower = remote.follow("alpha", 0);
 

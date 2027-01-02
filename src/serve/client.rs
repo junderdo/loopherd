@@ -68,7 +68,8 @@ type Lookup = Arc<dyn Fn() -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
 /// Where an authority listens, and the name its certificate is checked against.
 #[derive(Clone)]
 pub struct Address {
-    /// Every address the host last resolved to, in the order to try them. Clones share it.
+    /// Every address the host resolved to, in the order to try them, or the one a
+    /// later lookup found and the authority proved its own. Clones share it.
     sockets: Arc<Mutex<Vec<SocketAddr>>>,
     /// Looks the host up again; `None` for an address that came from no name.
     lookup: Option<Lookup>,
@@ -137,31 +138,23 @@ impl Address {
         }
     }
 
-    /// Connects to the first address that answers. When none does, looks the
-    /// host up again, once a `round`, and tries the addresses that are new.
-    fn connect(&self, round: &Round) -> std::io::Result<TcpStream> {
-        let tried = self.sockets();
-        let failed = match connect_to_any(&tried) {
-            Ok(tcp) => return Ok(tcp),
-            Err(e) => e,
-        };
+    /// The addresses a new lookup of the host finds beside `tried`; none when this `round` already made its one.
+    fn found_beside(&self, tried: &[SocketAddr], round: &Round) -> Vec<SocketAddr> {
         let Some(lookup) = &self.lookup else {
-            return Err(failed);
+            return Vec::new();
         };
         if round.looked_up.replace(true) {
-            return Err(failed);
+            return Vec::new();
         }
-        let Ok(found) = lookup() else {
-            return Err(failed);
-        };
-        let new: Vec<_> = (found.iter().copied())
-            .filter(|socket| !tried.contains(socket))
-            .collect();
-        if new.is_empty() {
-            return Err(failed);
-        }
-        *self.sockets.lock().unwrap_or_else(PoisonError::into_inner) = found;
-        connect_to_any(&new)
+        let mut found = lookup().unwrap_or_default();
+        found.retain(|socket| !tried.contains(socket));
+        found
+    }
+
+    /// Keeps only `socket`, which proved to be the authority. An address that
+    /// merely accepts connections would hide every later lookup.
+    fn keep(&self, socket: SocketAddr) {
+        *self.sockets.lock().unwrap_or_else(PoisonError::into_inner) = vec![socket];
     }
 
     pub(super) fn waiting_at_most(self, io_timeout: Duration) -> Self {
@@ -173,6 +166,15 @@ impl Address {
 #[derive(Default)]
 struct Round {
     looked_up: Cell<bool>,
+}
+
+impl Round {
+    /// A round that makes no lookup.
+    fn without_lookup() -> Self {
+        Round {
+            looked_up: Cell::new(true),
+        }
+    }
 }
 
 impl From<SocketAddr> for Address {
@@ -590,7 +592,8 @@ impl Pairing {
     /// through this machine's roots. A refusal never names the fingerprint
     /// the server presented, so it can't be pasted back as a pin.
     pub fn connect(address: Address, pin: Option<[u8; 32]>) -> Result<Self> {
-        let mut stream = tls_stream(&address, &client_config(None)?, &Round::default())?;
+        // Any certificate passes this config, so it can't prove a newly found address.
+        let mut stream = tls_stream(&address, &client_config(None)?, &Round::without_lookup())?;
         shake_hands(&mut stream)?;
         let Some([leaf, intermediates @ ..]) = stream.conn.peer_certificates() else {
             anyhow::bail!("the authority showed no certificate");
@@ -710,12 +713,48 @@ fn trusted_roots() -> Option<Arc<WebPkiServerVerifier>> {
         .ok()
 }
 
+/// Connects to the first kept address that answers. When none does, looks the
+/// host up again, once a `round`, and keeps the first new address whose
+/// handshake shows the certificate `tls` asks for; until one does, the kept ones stay.
 fn tls_stream(
     address: &Address,
     tls: &Arc<ClientConfig>,
     round: &Round,
 ) -> Result<Stream, LogError> {
-    let tcp = address.connect(round).map_err(transport)?;
+    let kept = address.sockets();
+    let mut failed = match connect_to_any(&kept) {
+        Ok(tcp) => return tls_over(tcp, address, tls),
+        Err(e) => transport(e),
+    };
+    for socket in address.found_beside(&kept, round) {
+        match proven_stream(socket, address, tls) {
+            Ok(stream) => {
+                address.keep(socket);
+                return Ok(stream);
+            }
+            Err(e) => failed = e,
+        }
+    }
+    Err(failed)
+}
+
+/// A stream to `socket` whose handshake is done, so its certificate passed `tls`.
+fn proven_stream(
+    socket: SocketAddr,
+    address: &Address,
+    tls: &Arc<ClientConfig>,
+) -> Result<Stream, LogError> {
+    let tcp = connect_to_any(&[socket]).map_err(transport)?;
+    let mut stream = tls_over(tcp, address, tls)?;
+    shake_hands(&mut stream).map_err(|e| e.downcast().unwrap_or_else(transport))?;
+    Ok(stream)
+}
+
+fn tls_over(
+    tcp: TcpStream,
+    address: &Address,
+    tls: &Arc<ClientConfig>,
+) -> Result<Stream, LogError> {
     tcp.set_read_timeout(Some(address.io_timeout))
         .map_err(transport)?;
     tcp.set_write_timeout(Some(address.io_timeout))
