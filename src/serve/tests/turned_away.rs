@@ -420,6 +420,30 @@ fn a_write_turned_away_on_its_socket_applies_nothing_and_lands_under_its_id_once
 }
 
 #[test]
+fn a_batch_turned_away_says_so_of_each_event_and_the_next_waits_before_it_connects() {
+    for refusing in both() {
+        let cloud = Cloud::start();
+        let remote = cloud.client();
+        cloud.refuse(Refusing {
+            when: When::OnMessage,
+            ..refusing.clone()
+        });
+        let writes = ["w-1", "w-2"].map(|id| crate::herd_log::Write {
+            id: id.into(),
+            body: json!({"kind": "x"}),
+        });
+        let mut batches = remote.batches("alpha");
+
+        let turned_away = vec![Err(refusing.error()); 2];
+        assert_eq!(batches.append(&writes), turned_away);
+        let connections = cloud.connections();
+        assert_eq!(batches.append(&writes), turned_away);
+
+        assert_eq!(cloud.connections(), connections);
+    }
+}
+
+#[test]
 fn every_client_of_a_pairing_turned_away_waits_before_any_connects_again() {
     for refusing in both() {
         let cloud = Cloud::start();

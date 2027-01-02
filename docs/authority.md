@@ -1137,6 +1137,18 @@ loopherd herd share alpha
 It prints what goes up, asks, and returns once all of it is published. The
 herd's lead and members keep running throughout.
 
+**How long it takes:** Loopherd Cloud takes 20 events a second of each herd,
+and `herd share` sends it 19, so a herd of 1,000 events takes about a minute
+and one of 4,000 about four. Each mailbox entry is one event, and so is each
+member. Your own `serve` takes them as fast as they arrive. On a terminal one
+line counts the events sent out of how many; elsewhere a line says so at the
+start, and then one a minute at most.
+
+**Meanwhile** `loopherd host` goes on publishing the other shared herds and
+answering requests sent to them. The herd being shared counts as connected from
+its first event on, and its requests are answered too; its page fills as the
+events land. What changes in it during the share goes up at the end.
+
 - `--dry-run` prints the exact events, one JSON object a line, and sends
   nothing.
 - `--yes` skips the question. Without a terminal it refuses unless given it.
@@ -1182,10 +1194,9 @@ A machine may share herds and run members of herds it follows at once
 the herd's own.
 
 If it stops partway it says whether anything went up. If nothing did, the
-herd is private again. Otherwise `loopherd host` goes on sending the rest,
-and running the command again waits for it. While the authority has the
-command wait out a rate limit, `loopherd host` goes on publishing the other
-shared herds.
+herd is private again. Otherwise `loopherd host` goes on sending the rest, 20
+events each time it looks, and running the command again finishes it sooner.
+It waits out a rate limit by itself ([D565](decisions/D565.md)).
 
 `config.toml` lists what this machine shares, each herd with when you shared
 it:
@@ -1198,11 +1209,11 @@ alpha = "2026-12-27T10:00:00Z"
 ```
 
 `true` in place of the time also sends what had ended before the share.
-`loopherd host` reads the table again before each event it sends and each
-request it runs, and publishes nothing while `config.toml` can't be read. A
-herd you take off the list by hand stays on the authority as it was last
-published: nothing updates or removes it, and requests sent to it get no
-answer.
+`loopherd host` reads the table again before each batch of up to 20 events it
+sends and each request it runs, and publishes nothing while `config.toml`
+can't be read. A herd you take off the list by hand stays on the authority as
+it was last published: nothing updates or removes it, and requests sent to it
+get no answer.
 
 - **Feeding a shared herd** goes on while the authority or `loopherd host` is
   down, from your shell or its lead ([D510](decisions/D510.md)). No other

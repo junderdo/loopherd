@@ -1,6 +1,7 @@
 //! `loopherd herd share <herd>`: publish one herd of this machine's to the
 //! authority it joined, while the herd runs (D508 items 6, 7, 12 and 15).
 
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -14,6 +15,7 @@ use crate::config::Share;
 use crate::herd_log::HerdLog;
 use crate::herdr::Agent;
 use crate::host_loop::mirror::Mirror;
+use crate::host_loop::pace::{Clock, Pace};
 use crate::host_loop::requests;
 use crate::joined::Place;
 use crate::serve::{RemotePeople, Role};
@@ -39,6 +41,7 @@ pub struct Ground<'a> {
     pub people: &'a dyn Fn() -> Result<RemotePeople>,
     /// herdr's agents, when it answers.
     pub agents: Option<&'a [Agent]>,
+    pub clock: &'a dyn Clock,
 }
 
 impl<'a> Ground<'a> {
@@ -60,6 +63,8 @@ pub struct How {
     pub dry_run: bool,
     /// Whether there is a terminal to ask on.
     pub terminal: bool,
+    /// Whether what is printed goes to a terminal, whose last line can be written again.
+    pub live: bool,
 }
 
 /// Shares `herd`: refuses, changing nothing, when it can't be shared; says
@@ -132,21 +137,36 @@ pub fn share(
         agree(herd, how, input, out)?;
     }
 
-    mirror.hold()?;
-    // Read again, as it may have been listed or taken off while this asked.
-    let relisted = sharing.now()?.get(herd).copied();
-    let share = match relisted {
-        Some(share) => share,
-        None => list(ground, herd)?,
+    let _sending = (sharing.sending(herd))
+        .with_context(|| format!("another loopherd is sending {herd} to {url}; try again later"))?;
+    let (share, relisted) = {
+        let _held = sharing.publishing()?;
+        // Read again, as it may have been listed or taken off while this asked.
+        match sharing.now()?.get(herd).copied() {
+            Some(share) => (share, true),
+            None => (list(ground, herd)?, false),
+        }
     };
-    if let Err(e) = mirror.publish(herd, share, ground.agents, TRIES) {
-        // While it gave way the host may have sent some of it.
-        if mirror.sent() > 0 || mirror.gave_way() || relisted.is_some() {
+    let pace = match listing.self_hosted {
+        true => Pace::until_refused(ground.clock.now()),
+        false => Pace::of_cloud(ground.clock.now()),
+    };
+    let (published, may_have_sent) = {
+        let progress = Progress::new(how.live, ground.clock, out);
+        let tell = |landed, of| progress.tell(landed, of);
+        let mirror = mirror.paced(pace, ground.clock).reporting(&tell);
+        let published = mirror.publish(herd, share, ground.agents, TRIES);
+        progress.end();
+        (published, mirror.may_have_sent())
+    };
+    if let Err(e) = published {
+        if may_have_sent || relisted {
             return Err(e.context(format!(
                 "{herd} is listed in [shared], but not all of it went up; `loopherd host` goes \
-                 on sending the rest, and running this again waits for it"
+                 on sending the rest, and running this again finishes it"
             )));
         }
+        let _held = sharing.publishing()?;
         crate::config::remove_share(&ground.config(), herd).with_context(|| {
             format!("take {herd} off [shared] again, as `loopherd host` would publish it")
         })?;
@@ -160,6 +180,56 @@ pub fn share(
         "shared {herd} on {url}; `loopherd host` keeps it up to date there"
     )?;
     Ok(())
+}
+
+/// Says how many events went up, of how many: on a terminal in one line that
+/// is written over, elsewhere in a line at the start and one a minute at most.
+struct Progress<'a> {
+    live: bool,
+    clock: &'a dyn Clock,
+    out: RefCell<&'a mut dyn Write>,
+    /// When a line was last written.
+    said: Cell<Option<Instant>>,
+}
+
+impl<'a> Progress<'a> {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    fn new(live: bool, clock: &'a dyn Clock, out: &'a mut dyn Write) -> Progress<'a> {
+        Progress {
+            live,
+            clock,
+            out: RefCell::new(out),
+            said: Cell::new(None),
+        }
+    }
+
+    /// A failed write is left at that, as the events go up all the same.
+    fn tell(&self, landed: usize, of: usize) {
+        if of == 0 {
+            return;
+        }
+        let now = self.clock.now();
+        let line = match of {
+            1 => format!("sent {landed} of 1 event"),
+            of => format!("sent {landed} of {of} events"),
+        };
+        let mut out = self.out.borrow_mut();
+        let due = (self.said.get()).is_none_or(|said| now - said >= Progress::EVERY);
+        let _ = match self.live {
+            true => write!(out, "\r{line}").and_then(|()| out.flush()),
+            false if due => writeln!(out, "{line}"),
+            false => return,
+        };
+        self.said.set(Some(now));
+    }
+
+    /// Ends the line that is written over.
+    fn end(&self) {
+        if self.live && self.said.get().is_some() {
+            let _ = writeln!(self.out.borrow_mut());
+        }
+    }
 }
 
 /// Fails unless the human agrees to share `herd`, or did with `--yes`.
@@ -328,6 +398,7 @@ pub struct Moving<'a> {
     ground: &'a Ground<'a>,
     herd: &'a str,
     mirror: Mirror<'a>,
+    _sending: crate::lock::Lock,
 }
 
 impl<'a> Moving<'a> {
@@ -335,18 +406,23 @@ impl<'a> Moving<'a> {
     pub fn begin(ground: &'a Ground, herd: &'a str) -> Result<Moving<'a>> {
         let url = &ground.sharing.url;
         ground.sharing.now()?;
-        let mirror = ground.mirror();
+        let pace = Pace::until_refused(ground.clock.now());
+        let mirror = ground.mirror().paced(pace, ground.clock);
         mirror.folded(herd).with_context(|| {
             format!(
                 "nothing was changed: {herd} is shared on {url}, which has to be told; try again \
                  once it can be reached"
             )
         })?;
+        let sending = ground.sharing.sending(herd).with_context(|| {
+            format!("nothing was changed: another loopherd is sending {herd} to {url}")
+        })?;
         mirror.hold()?;
         Ok(Moving {
             ground,
             herd,
             mirror,
+            _sending: sending,
         })
     }
 
@@ -595,6 +671,7 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering::SeqCst;
 
     use serde_json::json;
 
@@ -604,7 +681,7 @@ mod tests {
     use crate::report::{Body, Entry};
     use crate::serve::Person;
     use crate::share::HostFile;
-    use crate::test_fakes::RefusingLog;
+    use crate::test_fakes::{FarLog, RefusingLog};
 
     const URL: &str = "https://cloud.example:443";
     const CONFIG: &str = "authority = \"https://cloud.example:443\"\nhost = \"laptop\"\n";
@@ -757,6 +834,7 @@ mod tests {
                 places: &self.dir.path().join("places"),
                 people: &people,
                 agents: None,
+                clock: &crate::host_loop::pace::SystemClock,
             })
         }
 
@@ -786,6 +864,7 @@ mod tests {
         yes: true,
         dry_run: false,
         terminal: false,
+        live: false,
     };
 
     #[test]
@@ -1205,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn a_share_that_fails_once_it_let_the_host_publish_leaves_the_herd_listed() {
+    fn a_share_refused_for_good_after_a_rate_limit_leaves_the_herd_private() {
         let desk = Desk::refused([
             LogError::RateLimited {
                 write_id: String::new(),
@@ -1217,12 +1296,8 @@ mod tests {
             },
         ]);
 
-        let (shared, _) = desk.share(YES, "");
-
-        let why = format!("{:#}", shared.unwrap_err());
-        assert!(why.contains("not all of it went up"), "{why}");
-        let shares = crate::config::shares(&desk.config()).unwrap();
-        assert!(shares.contains_key("alpha"));
+        // The host leaves the herd to the command, so it sent none of it meanwhile.
+        desk.assert_refused(YES, &["alpha stays private", "20 herds"]);
     }
 
     /// The log of an authority that can't be reached.
@@ -1304,8 +1379,9 @@ mod tests {
         assert!(state["handoffs"]["lh-1"].is_null(), "{state}");
     }
 
-    /// A log that takes a write only while [`Sharing::publishing`] is held.
-    struct Guarded<'a>(&'a RefusingLog, PathBuf);
+    /// A log that takes a write only while [`Sharing::sending`] is held for
+    /// its herd, and keeps for each whether [`Sharing::publishing`] was too.
+    struct Guarded<'a>(&'a RefusingLog, PathBuf, Mutex<Vec<bool>>);
 
     impl HerdLog for Guarded<'_> {
         fn append(
@@ -1314,9 +1390,13 @@ mod tests {
             write_id: &str,
             body: Value,
         ) -> Result<crate::herd_log::Appended, LogError> {
-            let lock = self.1.join("authority").join("publish.lock");
-            let free = crate::lock::Lock::try_take(crate::lock::open(&lock).unwrap());
-            assert!(free.unwrap().is_none(), "{write_id} sent without the lock");
+            let held = |lock: &str| {
+                let lock = crate::lock::open(&self.1.join("authority").join(lock)).unwrap();
+                crate::lock::Lock::try_take(lock).unwrap().is_none()
+            };
+            let lock = format!("sending/{herd}.lock");
+            assert!(held(&lock), "{write_id} sent without the lock");
+            self.2.lock().unwrap().push(held("publish.lock"));
             self.0.append(herd, write_id, body)
         }
         fn read_after(
@@ -1341,13 +1421,15 @@ mod tests {
     fn a_share_a_hosts_pass_and_a_removal_each_write_only_while_no_other_can() {
         let desk = Desk::new();
         std::fs::create_dir_all(desk.dir.path().join("authority")).unwrap();
-        let log = Guarded(&desk.log, desk.dir.path().into());
+        let log = Guarded(&desk.log, desk.dir.path().into(), Mutex::default());
         desk.with(|ground| {
             let ground = Ground {
                 log: &log,
                 ..*ground
             };
             share(&ground, "alpha", YES, &mut &b""[..], &mut vec![]).unwrap();
+            let kept_from_the_host = std::mem::take(&mut *log.2.lock().unwrap());
+            assert_eq!(kept_from_the_host, [false], "the host can't go on");
 
             desk.record(json!({}));
             let pass = ground.mirror().pass(None);
@@ -1426,6 +1508,7 @@ mod tests {
             ("device", json!("laptop-2")),
             ("records_grants", json!(false)),
             ("hosts_members", json!(false)),
+            ("leaves_sending", json!(false)),
         ] {
             let mut told = told.clone();
             told[key] = before;
@@ -1453,5 +1536,182 @@ mod tests {
         let why = format!("{:#}", desk.sharing().now().unwrap_err());
         assert!(why.contains("paired as laptop-2 now, not laptop"), "{why}");
         desk.assert_refused(YES, &["paired as laptop-2 now"]);
+    }
+
+    /// A desk whose herd has eight members with `entries` mailbox entries each, of about 400 bytes.
+    fn busy_desk(entries: usize) -> Desk {
+        let desk = Desk::new();
+        for member in 0..8 {
+            let name = format!("lh-{member}");
+            desk.record(json!({"name": name}));
+            for n in 0..entries {
+                let text = format!("{n} {}", "x".repeat(300));
+                let entry = Entry::new(SystemTime::now(), Body::Done { text });
+                desk.authority.mailboxes().append(&name, &entry).unwrap();
+            }
+        }
+        desk
+    }
+
+    /// Shares `alpha` on `far`, by its clock; returns how that ended and what it printed.
+    fn share_far(desk: &Desk, far: &FarLog, how: How) -> (Result<()>, String) {
+        let mut out = vec![];
+        let shared = desk.with(|ground| {
+            let ground = Ground {
+                log: far,
+                clock: far,
+                ..*ground
+            };
+            share(&ground, "alpha", how, &mut &b""[..], &mut out)
+        });
+        (shared, String::from_utf8(out).unwrap())
+    }
+
+    /// Asserts that `far` holds what a dry run prints for `desk`, each event once and in that order.
+    fn assert_whole_and_in_order(desk: &Desk, far: &FarLog, why: &str) {
+        let dry_run = How {
+            dry_run: true,
+            ..How::default()
+        };
+        let printed = Desk::share(desk, dry_run, "").1;
+        let whole: Vec<Value> = printed
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let sent = far.inner.inner.read_after("alpha", 0).unwrap();
+        let sent: Vec<Value> = sent.into_iter().map(|event| event.body).collect();
+        let differs = whole.iter().zip(&sent).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "{why}: the first out of place");
+        assert_eq!(sent.len(), whole.len(), "{why}");
+    }
+
+    #[test]
+    fn a_busy_herd_goes_up_about_as_fast_as_a_far_cloud_takes_it() {
+        let desk = busy_desk(500);
+        // Also one written to so much just before that it takes nothing at once.
+        for burst in [100.0, 0.0] {
+            let far = FarLog::new(burst);
+            desk.with(|ground| {
+                crate::config::remove_share(&ground.config(), "alpha").unwrap();
+            });
+            share_far(&desk, &far, YES).0.unwrap();
+
+            let sent = far.inner.inner.snapshot("alpha").unwrap().cursor;
+            assert!(sent > 4000, "{sent}");
+            let allowed = (sent as f64 - burst) / FarLog::PER_SECOND;
+            let took = far.elapsed().as_secs_f64();
+            assert!(
+                took <= 1.5 * allowed,
+                "{took} s, where {allowed} s would do"
+            );
+            assert_eq!(far.refused.load(SeqCst), 0);
+            assert_whole_and_in_order(&desk, &far, "burst");
+        }
+    }
+
+    #[test]
+    fn events_land_once_and_in_order_though_some_are_refused_as_too_fast_with_others_behind_them() {
+        let desk = busy_desk(30);
+        let far = FarLog::new(0.0);
+        *far.drained_after.lock().unwrap() = vec![30, 31, 75, 120, 121, 200];
+
+        share_far(&desk, &far, YES).0.unwrap();
+
+        assert!(far.drained_after.lock().unwrap().is_empty());
+        assert!(far.refused.load(SeqCst) > 6, "{:?}", far.refused);
+        assert_whole_and_in_order(&desk, &far, "drained");
+
+        // No write ID it used is in the way of what the host sends from then on.
+        desk.with(|ground| {
+            let ground = Ground {
+                log: &far,
+                ..*ground
+            };
+            let host = ground.mirror();
+            for n in 0..3 {
+                let text = format!("later {n}");
+                let entry = Entry::new(SystemTime::now(), Body::Done { text });
+                desk.authority.mailboxes().append("lh-7", &entry).unwrap();
+                assert_eq!(host.pass(None).failed, Vec::<String>::new(), "{n}");
+            }
+        });
+    }
+
+    #[test]
+    fn events_land_once_and_in_order_though_the_connection_is_cut_with_some_on_their_way() {
+        let desk = busy_desk(10);
+        for cut_after in [0, 1, 7, 20, 21, 63] {
+            let far = FarLog::new(100.0);
+            *far.cut_after.lock().unwrap() = Some(cut_after);
+            desk.with(|ground| {
+                crate::config::remove_share(&ground.config(), "alpha").unwrap();
+            });
+
+            share_far(&desk, &far, YES).0.unwrap();
+
+            assert_eq!(*far.cut_after.lock().unwrap(), None);
+            assert_whole_and_in_order(&desk, &far, &format!("cut after {cut_after}"));
+        }
+    }
+
+    #[test]
+    fn a_share_refused_with_events_on_their_way_says_so_and_run_again_sends_each_once_in_order() {
+        let desk = busy_desk(10);
+        let far = FarLog::new(100.0);
+        // As a full history refuses every event from one on.
+        *far.inner.full_after.lock().unwrap() = Some(50);
+
+        let (cut_short, _) = share_far(&desk, &far, YES);
+
+        let said = format!("{:#}", cut_short.unwrap_err());
+        for what in ["not all of it went up", "running this again finishes it"] {
+            assert!(said.contains(what), "{said}");
+        }
+        assert_eq!(far.inner.inner.snapshot("alpha").unwrap().cursor, 50);
+        *far.inner.full_after.lock().unwrap() = None;
+        share_far(&desk, &far, How::default()).0.unwrap();
+        assert_whole_and_in_order(&desk, &far, "run again");
+    }
+
+    #[test]
+    fn an_event_of_a_size_an_authority_may_refuse_has_none_on_its_way_behind_it() {
+        let desk = Desk::new();
+        for text in ["a", &"b".repeat(60_000), "c", "d"] {
+            desk.record(json!({}));
+            let body = Body::Done { text: text.into() };
+            let entry = Entry::new(SystemTime::now(), body);
+            desk.authority.mailboxes().append("lh-1", &entry).unwrap();
+        }
+        let far = FarLog::new(100.0);
+
+        share_far(&desk, &far, YES).0.unwrap();
+
+        // The herd alone, the member with "a", the large one, and the rest.
+        assert_eq!(*far.batches.lock().unwrap(), [1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn a_share_says_how_far_it_has_got_over_and_over_on_a_terminal_and_once_a_minute_elsewhere() {
+        let desk = busy_desk(500);
+        let far = FarLog::new(0.0);
+        let (shared, said) = share_far(&desk, &far, YES);
+        shared.unwrap();
+        let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("sent ")).collect();
+        let total = far.inner.inner.snapshot("alpha").unwrap().cursor;
+        assert_eq!(lines[0], format!("sent 0 of {total} events"));
+        let minutes = far.elapsed().as_secs() as usize / 60;
+        assert!(minutes > 2 && lines.len() <= 1 + minutes, "{lines:?}");
+        assert!(lines.len() > 2, "{lines:?}");
+
+        let desk = busy_desk(10);
+        let far = FarLog::new(0.0);
+        let live = How { live: true, ..YES };
+        let (shared, said) = share_far(&desk, &far, live);
+        shared.unwrap();
+        let total = far.inner.inner.snapshot("alpha").unwrap().cursor;
+        let steps = said.matches("\rsent ").count();
+        assert!(steps > far.batches.lock().unwrap().len(), "{steps}");
+        let end = format!("\rsent {total} of {total} events\nshared alpha on ");
+        assert!(said.contains(&end), "{said}");
     }
 }

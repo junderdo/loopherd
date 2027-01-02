@@ -17,8 +17,8 @@ use super::trust::{PeopleRefused, PersonView, Role, Trust, token_sha256};
 use super::{Config, Identity, JournaledLog, RemoteLog, Running, join, start};
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd_log::{
-    Appended, Event, Fold, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot, bodies,
-    herd_log_conformance,
+    Appended, Batches, Event, Fold, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot,
+    bodies, herd_log_conformance,
 };
 use crate::host_loop::requests::Writer;
 use crate::keeper::{Keeper, Roster};
@@ -161,6 +161,10 @@ impl HerdLog for Placement {
         let appended = write_on(&mut socket, herd, write_id, body)?;
         self.keep(herd, socket);
         Ok(appended)
+    }
+
+    fn batches<'a>(&'a self, herd: &'a str) -> Box<dyn Batches + 'a> {
+        self.remote.batches(herd)
     }
 
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
@@ -1574,6 +1578,94 @@ fn authority_stalling_once_upgraded(dir: &Path) -> (Address, Certificate) {
         let mut socket = tungstenite::accept(stream).unwrap();
         while socket.read().is_ok() {}
     })
+}
+
+/// A fake authority that reads frames in the groups `reads` gives for each
+/// connection in turn, and sends each group's answers only once it has all of it.
+fn authority_answering_batches(
+    dir: &Path,
+    connections: Vec<Vec<(usize, Vec<Value>)>>,
+) -> RemoteLog {
+    let mut connections = connections.into_iter();
+    let (address, certificate) = authority_serving(dir, move |stream| {
+        let mut socket = tungstenite::accept(stream).unwrap();
+        for (reads, answers) in connections.next().expect("no more connections") {
+            for _ in 0..reads {
+                socket.read().unwrap();
+            }
+            for answer in answers {
+                socket.send(text_message(&answer)).unwrap();
+            }
+        }
+    });
+    RemoteLog::new(address, certificate, TOKEN).unwrap()
+}
+
+fn numbered_writes(numbers: std::ops::RangeInclusive<u64>) -> Vec<crate::herd_log::Write> {
+    let write = |n| crate::herd_log::Write {
+        id: format!("w-{n}"),
+        body: json!(n),
+    };
+    numbers.map(write).collect()
+}
+
+fn ack(seq: u64) -> Value {
+    json!({"type": "ack", "write_id": format!("w-{seq}"), "seq": seq, "duplicate": false})
+}
+
+#[test]
+fn a_batch_is_sent_before_any_of_it_is_answered_and_the_next_over_the_same_connection() {
+    let dir = TempDir::new().unwrap();
+    let in_turn = vec![ack(1), ack(2), ack(3)];
+    let remote = authority_answering_batches(
+        dir.path(),
+        vec![vec![(3, in_turn), (2, vec![ack(5), ack(4)])]],
+    );
+    let mut batches = remote.batches("alpha");
+    for numbers in [1..=3, 4..=5] {
+        let answers = batches.append(&numbered_writes(numbers.clone()));
+        let new: Vec<_> = numbers.map(|seq| Ok(Appended::New(seq))).collect();
+        assert_eq!(answers, new);
+    }
+}
+
+#[test]
+fn each_event_of_a_batch_cut_short_has_its_own_answer_and_the_next_opens_another_connection() {
+    let dir = TempDir::new().unwrap();
+    let limited = json!({
+        "type": "error", "code": "rate_limited", "write_id": "w-2", "retry_after_ms": 50,
+    });
+    let suspended = json!({"type": "error", "code": "account_suspended", "message": "m"});
+    let remote = authority_answering_batches(
+        dir.path(),
+        vec![
+            vec![(4, vec![ack(1), limited])],
+            vec![(2, vec![ack(3), suspended])],
+        ],
+    );
+    let mut batches = remote.batches("alpha");
+
+    let answers = batches.append(&numbered_writes(1..=4));
+
+    assert_eq!(answers.len(), 4);
+    assert_eq!(answers[0], Ok(Appended::New(1)));
+    let limited = LogError::RateLimited {
+        write_id: "w-2".into(),
+        retry_after_ms: 50,
+    };
+    assert_eq!(answers[1], Err(limited));
+    for unanswered in &answers[2..] {
+        assert!(
+            matches!(unanswered, Err(LogError::Transport(_))),
+            "{unanswered:?}"
+        );
+    }
+    let answers = batches.append(&numbered_writes(3..=4));
+    assert_eq!(answers[0], Ok(Appended::New(3)));
+    let suspended = LogError::AccountSuspended {
+        message: "m".into(),
+    };
+    assert_eq!(answers[1], Err(suspended));
 }
 
 const SHORT_ANSWER: Duration = Duration::from_millis(500);

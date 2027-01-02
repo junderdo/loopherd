@@ -562,3 +562,42 @@ fn a_herd_taken_off_the_list_is_let_go_of_while_another_goes_on_being_published(
             .contains(&"publishing zeta".into())
     );
 }
+
+#[test]
+fn a_herd_a_command_is_sending_is_hosted_meanwhile_and_the_others_are_published_and_answered() {
+    let laptop = Laptop::new();
+    let config = laptop.root.path().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}mine = true\n")).unwrap();
+    // As `herd share` has it once the first event landed.
+    let sending = laptop.sharing().sending("mine").unwrap();
+    let defined = json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+    laptop
+        .log
+        .append("mine", "laptop-adopt-1", defined)
+        .unwrap();
+    laptop.host_until("both hosted, and the other published", || {
+        let follows = laptop.follows.lock().unwrap();
+        let hosted = |herd: &str| follows.now.contains(&format!("publishing {herd}"));
+        hosted("mine") && hosted("zeta") && laptop.count("zeta", "ledger.member_set", "z-1") == 1
+    });
+
+    let asked = [
+        ("zeta", laptop.ask("zeta", "z-1", "one", None)),
+        ("mine", laptop.ask("mine", "my-1", "two", None)),
+    ];
+    laptop.host_until("requests to both answered", || {
+        let answered = |(herd, seq): &(&str, u64)| !laptop.answers(herd, *seq).is_empty();
+        asked.iter().all(answered)
+    });
+    for (herd, seq) in asked {
+        assert_eq!(laptop.answers(herd, seq), [0], "{herd}");
+    }
+    let sent = laptop.count("mine", "ledger.member_set", "my-1");
+    assert_eq!(sent, 0, "the host sent what the command is to send");
+
+    drop(sending);
+    laptop.host_until("the rest sent once the command is done", || {
+        laptop.count("mine", "ledger.member_set", "my-1") == 1
+    });
+}
