@@ -8,8 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::context::SHEPHERD;
 use crate::herdr::{
-    Agent, AgentStatus, Herdr, NewTab, StartOutcome, WaitOutcome, Workspace, wait_for_session,
-    wait_for_shell_prompt,
+    Agent, AgentStatus, Herdr, NewTab, StartOutcome, WaitOutcome, Workspace, session_limit,
+    wait_for_session, wait_for_shell_prompt,
 };
 use crate::ledger::{AgentRecord, Attended, Ledger, Process, Role};
 use crate::prompt::{Unsubmitted, ensure_submitted};
@@ -724,8 +724,9 @@ fn start_until_ready(herdr: &dyn Herdr, req: &SpawnRequest, tab: &NewTab) -> Res
 }
 
 fn with_session(herdr: &dyn Herdr, name: &str, agent: Agent, deadline: Instant) -> Readiness {
-    let (agent, no_session) = wait_for_session(herdr, name, agent, deadline);
-    Readiness::Ready(Box::new(agent), no_session)
+    let limit = session_limit(deadline);
+    let (agent, no_session) = wait_for_session(herdr, name, agent, Instant::now(), limit);
+    Readiness::Ready(Box::new(agent), no_session.map(|why| why.to_string()))
 }
 
 fn close_after_failure(herdr: &dyn Herdr, tab: &NewTab, err: anyhow::Error) -> anyhow::Error {
@@ -1703,12 +1704,44 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_session_read_keeps_the_ready_agent_with_a_warning() {
+    fn a_session_read_that_fails_then_works_gives_the_session() {
+        let mut herdr = herdr();
+        herdr.session_after_gets = 1;
+        herdr.failed_gets_after_start = 1;
+        let mut ledger = MemLedger::default();
+        let spawned = run(&herdr, &mut ledger, &request("a")).unwrap();
+        assert_eq!(
+            spawned.report("a"),
+            ("tab w1:t1\npane w1:p1\nsession session-a".into(), 0)
+        );
+        assert_eq!(ledger.0["a"].session_id.as_deref(), Some("session-a"));
+    }
+
+    #[test]
+    fn a_session_is_read_even_when_the_start_used_up_its_timeout() {
+        let mut herdr = herdr();
+        herdr.ready_without_session = true;
+        let mut ledger = MemLedger::default();
+        let req = SpawnRequest {
+            ready_timeout: Duration::ZERO,
+            ..request("a")
+        };
+        let spawned = run(&herdr, &mut ledger, &req).unwrap();
+        assert_eq!(spawned.session_id.as_deref(), Some("session-a"));
+        assert_eq!(spawned.no_session, None);
+    }
+
+    #[test]
+    fn session_reads_that_all_fail_keep_the_ready_agent_with_a_warning() {
         let mut herdr = herdr();
         herdr.session_after_gets = 1;
         herdr.agent_get_fails_after_start = true;
         let mut ledger = MemLedger::default();
-        let spawned = run(&herdr, &mut ledger, &request("a")).unwrap();
+        let req = SpawnRequest {
+            ready_timeout: Duration::from_secs(1),
+            ..request("a")
+        };
+        let spawned = run(&herdr, &mut ledger, &req).unwrap();
         assert_eq!(
             spawned.report("a"),
             (

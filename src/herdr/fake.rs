@@ -165,6 +165,8 @@ struct State {
     sessionless_gets: u32,
     /// `agent` fails, as when herdr stops answering after a start.
     agent_unreadable: bool,
+    /// `agent` calls left that fail.
+    failed_gets: u32,
     mutations: u32,
     calls: u32,
     /// Panes restored with an agent herdr hasn't resumed yet.
@@ -183,6 +185,13 @@ struct Resume {
 }
 
 impl State {
+    /// Whether this `agent` call fails, counting it.
+    fn agent_get_fails(&mut self) -> bool {
+        let fails = self.agent_unreadable || self.failed_gets > 0;
+        self.failed_gets = self.failed_gets.saturating_sub(1);
+        fails
+    }
+
     /// Fails as herdr does reading a pane it hasn't started, counting the read.
     fn read_runtime(&mut self, pane_id: &str) -> Result<()> {
         let Some(resume) = self.resume_pending.iter_mut().find(|r| r.pane == pane_id) else {
@@ -339,8 +348,12 @@ pub struct FakeHerdr {
     /// After `start_claude`, this many `agent` calls answer without the
     /// session, as herdr does before it has read it; a ready start's reply too.
     pub session_after_gets: u32,
+    /// A ready start's reply lacks the session, which the next `agent` call gives.
+    pub ready_without_session: bool,
     /// After `start_claude`, every `agent` call fails.
     pub agent_get_fails_after_start: bool,
+    /// After `start_claude`, this many `agent` calls fail before herdr answers again.
+    pub failed_gets_after_start: u32,
     /// A tab from `create_tab` reaches its shell prompt after this many
     /// `at_shell_prompt` polls; `None` is never.
     pub new_tab_prompt_after: Option<u32>,
@@ -366,6 +379,8 @@ pub struct FakeHerdr {
     pub agents_gate: Option<Mutex<Receiver<()>>>,
     /// Runs inside every `agents()` call, before it answers.
     pub on_agents: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Runs inside every `agent` call with its target, before it answers.
+    pub on_agent_get: Option<OnPrompt>,
     /// Runs inside every `start_claude` call, before it starts anything.
     pub on_start: Option<Box<dyn Fn() + Send + Sync>>,
     /// Runs inside every `prompt` call with its text, before it sends anything.
@@ -418,7 +433,9 @@ impl FakeHerdr {
             fail_shell_pid_of: None,
             close_after_shell_pid_reads: None,
             session_after_gets: 0,
+            ready_without_session: false,
             agent_get_fails_after_start: false,
+            failed_gets_after_start: 0,
             new_tab_prompt_after: Some(0),
             resume_settles_after: Some(0),
             unreachable: false,
@@ -427,6 +444,7 @@ impl FakeHerdr {
             malformed_agents: false,
             agents_gate: None,
             on_agents: None,
+            on_agent_get: None,
             on_start: None,
             on_prompt: None,
             socket: Some(FAKE_SOCKET.into()),
@@ -956,7 +974,10 @@ impl Herdr for FakeHerdr {
 
     fn agent(&self, name: &str) -> Result<Agent> {
         self.called();
-        if self.fail_agent_get || self.state.lock().unwrap().agent_unreadable {
+        if let Some(on_agent_get) = &self.on_agent_get {
+            on_agent_get(name);
+        }
+        if self.fail_agent_get || self.state.lock().unwrap().agent_get_fails() {
             bail!("herdr agent get {name} failed");
         }
         let mut agent = self.find(name)?;
@@ -1374,6 +1395,7 @@ impl Herdr for FakeHerdr {
             let mut state = self.state.lock().unwrap();
             state.sessionless_gets = self.session_after_gets;
             state.agent_unreadable = self.agent_get_fails_after_start;
+            state.failed_gets = self.failed_gets_after_start;
         }
         match self.startup {
             Startup::ReadyThenExits => {
@@ -1385,7 +1407,7 @@ impl Herdr for FakeHerdr {
             Startup::Ready => {
                 self.set_status(name, AgentStatus::Idle);
                 let mut agent = self.find(name)?;
-                if self.session_after_gets > 0 {
+                if self.session_after_gets > 0 || self.ready_without_session {
                     agent.session_id = None;
                 }
                 Ok(StartOutcome::Ready(agent))

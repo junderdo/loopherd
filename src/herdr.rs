@@ -503,37 +503,66 @@ const SESSION_POLL: Duration = Duration::from_millis(200);
 /// How long a ready agent's session gets to show in herdr, within its start timeout.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long to wait for the session of an agent just ready, whose start may
+/// take until `start_deadline`.
+pub fn session_limit(start_deadline: Instant) -> Duration {
+    start_deadline
+        .saturating_duration_since(Instant::now())
+        .min(SESSION_TIMEOUT)
+}
+
+/// Why a ready agent has no session, as the last read of it went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoSession {
+    NotShown { within: Duration },
+    Unread(String),
+}
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            NoSession::NotShown { within } => write!(
+                f,
+                "herdr reported no session within {}s",
+                within.as_millis().div_ceil(1000).max(1)
+            ),
+            NoSession::Unread(error) => {
+                write!(f, "could not read its session from herdr: {error}")
+            }
+        }
+    }
+}
+
 /// herdr can call an agent ready a moment before Claude's SessionStart hook
-/// has told it the agent's session id, so poll for it a while, until
-/// `deadline` at most. Without herdr's Claude integration it never comes, and
-/// a failed read must not fail a start whose agent is ready, so either gives
-/// the agent as last read and why it has no session.
+/// has told it the agent's session id, so poll for it until `limit` after
+/// `began`, reading at least once. Several waits that share `began` take the
+/// longest limit in all. Without herdr's Claude integration it never comes,
+/// and failed reads must not fail a start whose agent is ready, so either
+/// gives the agent as last read and why it has no session.
 pub fn wait_for_session(
     herdr: &dyn Herdr,
     name: &str,
     mut agent: Agent,
-    deadline: Instant,
-) -> (Agent, Option<String>) {
-    let limit = deadline
-        .saturating_duration_since(Instant::now())
-        .min(SESSION_TIMEOUT);
-    let until = Instant::now() + limit;
+    began: Instant,
+    limit: Duration,
+) -> (Agent, Option<NoSession>) {
     while agent.session_id.is_none() {
-        if Instant::now() >= until {
-            let why = format!(
-                "herdr reported no session within {}s",
-                limit.as_millis().div_ceil(1000)
-            );
+        let unread = match herdr.agent(name) {
+            Ok(read) => {
+                agent = read;
+                None
+            }
+            Err(e) => Some(NoSession::Unread(format!("{e:#}"))),
+        };
+        if agent.session_id.is_some() {
+            break;
+        }
+        let left = limit.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            let why = unread.unwrap_or(NoSession::NotShown { within: limit });
             return (agent, Some(why));
         }
-        std::thread::sleep(SESSION_POLL);
-        match herdr.agent(name) {
-            Ok(read) => agent = read,
-            Err(e) => {
-                let why = format!("could not read its session from herdr: {e:#}");
-                return (agent, Some(why));
-            }
-        }
+        std::thread::sleep(SESSION_POLL.min(left));
     }
     (agent, None)
 }
