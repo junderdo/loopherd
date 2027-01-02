@@ -32,6 +32,7 @@ jobs:
   check:
     needs: tag
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       TAG: ${{ needs.tag.outputs.tag }}
     steps:

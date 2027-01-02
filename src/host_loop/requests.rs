@@ -117,6 +117,8 @@ pub enum Request {
     PaneState {
         member: String,
         state: String,
+        /// The session in the pane, when it isn't the one the ledger records.
+        session: Option<String>,
     },
     Add {
         template: String,
@@ -358,7 +360,12 @@ impl Request {
             }
             Request::MarkRemoved { mark, .. } => body["mark"] = json!(mark),
             Request::HandoffWritten { written_at, .. } => body["written_at"] = json!(written_at),
-            Request::PaneState { state, .. } => body["state"] = json!(state),
+            Request::PaneState { state, session, .. } => {
+                body["state"] = json!(state);
+                if let Some(session) = session {
+                    body["session"] = json!(session);
+                }
+            }
             Request::Add {
                 template,
                 params,
@@ -535,6 +542,7 @@ impl Request {
             Some("pane_state") => Ok(Request::PaneState {
                 member: text("member")?,
                 state: text("state")?,
+                session: needed(body, "session", "a string, when it has one")?,
             }),
             Some("add") => Ok(Request::Add {
                 template: text("template")?,
@@ -2083,10 +2091,17 @@ impl Desk<'_> {
                 "handoff",
                 json!({"kind": "handoff.set_aside", "member": member, "actor": "host"}),
             ),
-            Request::PaneState { member, state } => event(
-                "pane",
-                json!({"kind": "pane.state", "member": member, "state": state, "actor": "host"}),
-            ),
+            Request::PaneState {
+                member,
+                state,
+                session,
+            } => {
+                let mut body = json!({"kind": "pane.state", "member": member, "state": state, "actor": "host"});
+                if let Some(session) = session {
+                    body["session"] = json!(session);
+                }
+                event("pane", body)
+            }
             other => bail!("{} isn't a host verb", other.verb()),
         };
         Ok((0, logged))
@@ -6337,7 +6352,11 @@ mod tests {
         serving_as_desktop(&host);
         running_on_laptop(&host, "lt-1");
         let at = "2026-12-17T10:00:00Z";
-        let pane = host_verb("pane_state", "lt-1", json!({"state": "working"}));
+        let pane = host_verb(
+            "pane_state",
+            "lt-1",
+            json!({"state": "working", "session": "other"}),
+        );
         let handoff = host_verb("handoff_written", "lt-1", json!({"written_at": at}));
         host.send("alpha", "laptop-1", laptop(pane));
         host.send("alpha", "laptop-2", laptop(handoff));
@@ -6366,7 +6385,7 @@ mod tests {
             [
                 (
                     "authority:pane-1".to_string(),
-                    json!({"kind": "pane.state", "member": "lt-1", "state": "working", "actor": "host"})
+                    json!({"kind": "pane.state", "member": "lt-1", "state": "working", "session": "other", "actor": "host"})
                 ),
                 (
                     "authority:handoff-2".to_string(),
@@ -6381,6 +6400,7 @@ mod tests {
         );
         let state = host.log.snapshot("alpha").unwrap().state;
         assert_eq!(state["panes"]["lt-1"], "working");
+        assert_eq!(state["pane_sessions"]["lt-1"], "other");
         assert_eq!(state["handoffs"]["lt-1"], json!({"written_at": at}));
     }
 
@@ -6824,6 +6844,12 @@ mod tests {
             Request::PaneState {
                 member: "lt-1".into(),
                 state: "idle".into(),
+                session: None,
+            },
+            Request::PaneState {
+                member: "lt-1".into(),
+                state: "idle".into(),
+                session: Some("other".into()),
             },
             Request::Add {
                 template: "pr".into(),
@@ -6890,6 +6916,7 @@ mod tests {
                 json!({"kind": "request", "verb": "mark_removed", "member": "lt-1", "mark": "pr"}),
                 json!({"kind": "request", "verb": "handoff_written", "member": "lt-1", "written_at": "2026-12-17T10:00:00Z"}),
                 json!({"kind": "request", "verb": "pane_state", "member": "lt-1", "state": "idle"}),
+                json!({"kind": "request", "verb": "pane_state", "member": "lt-1", "state": "idle", "session": "other"}),
                 json!({"kind": "request", "verb": "add", "template": "pr", "params": ["7"], "dry_run": false, "ready_timeout": 60}),
                 json!({"kind": "request", "verb": "retire", "member": "pr-7", "close": true, "force": false}),
                 json!({"kind": "request", "verb": "release", "member": "pr-7", "keep_branch": false, "drop_branch": true, "lead": "lead-h"}),

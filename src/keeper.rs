@@ -71,6 +71,19 @@ impl Following<'_> {
             _ => Acts::Keeper(person.name.clone()),
         }
     }
+
+    /// Whether this machine's person keeps `herd`, whose file names `setting`
+    /// as its `keeper`; `None` when the authority didn't say enough to tell.
+    pub fn keeps(&self, herd: &str, setting: Option<&str>) -> Option<bool> {
+        if let Some(named) = setting {
+            let roster = self.roster?;
+            let person = person_by_name_or_id(&roster.people, named);
+            if let Some(person) = person.filter(|person| person.removed_at.is_none()) {
+                return Some(*roster.own.as_ref()? == person.id);
+            }
+        }
+        Some(self.published_by_you.as_ref()?.contains(herd))
+    }
 }
 
 impl Roster {
@@ -81,6 +94,21 @@ impl Roster {
             people: serde_json::from_value(crate::test_fakes::cloud_people()).unwrap(),
             own: own.map(str::to_string),
         }
+    }
+
+    /// `people`, as the authority tells the device of the one whose ID is `own`.
+    #[cfg(test)]
+    pub fn told(people: serde_json::Value, own: &str) -> Roster {
+        Roster {
+            people: serde_json::from_value(people).unwrap(),
+            own: Some(own.to_string()),
+        }
+    }
+
+    /// The people of the authority `pairing` is with, asked for now.
+    pub fn asked(pairing: &crate::serve::Joined) -> Result<Roster> {
+        let RemotePeople { people, you, .. } = crate::serve::people_now(pairing)?;
+        Ok(Roster { people, own: you })
     }
 
     /// The people of the authority at `url`, which `config_dir`'s machine follows herds on.
@@ -411,6 +439,35 @@ mod tests {
             published_by_you: Some(BTreeSet::new()),
         };
         assert_eq!(no_people.acts("beta", Some("bob")), keeper);
+    }
+
+    #[test]
+    fn a_follower_tells_which_herds_its_person_keeps_or_that_it_cant() {
+        let roster = Roster::of_cloud_people(Some("p-bob"));
+        let bobs = following(&roster, Some(&["alpha"]));
+        for named in ["bob", "p-bob"] {
+            assert_eq!(bobs.keeps("alpha", Some(named)), Some(true));
+            assert_eq!(bobs.keeps("beta", Some(named)), Some(true));
+        }
+        assert_eq!(bobs.keeps("alpha", Some("alice")), Some(false));
+        // No one's, so its publisher's.
+        for setting in [None, Some("zed"), Some("carol")] {
+            assert_eq!(bobs.keeps("alpha", setting), Some(true), "{setting:?}");
+            assert_eq!(bobs.keeps("beta", setting), Some(false), "{setting:?}");
+        }
+
+        let unsaid = following(&roster, None);
+        assert_eq!(unsaid.keeps("alpha", None), None);
+        assert_eq!(unsaid.keeps("alpha", Some("bob")), Some(true));
+        let unnamed = Roster::of_cloud_people(None);
+        let no_one = following(&unnamed, Some(&["alpha"]));
+        assert_eq!(no_one.keeps("alpha", Some("bob")), None);
+        let no_people = Following {
+            roster: None,
+            published_by_you: Some(BTreeSet::from(["alpha".to_string()])),
+        };
+        assert_eq!(no_people.keeps("alpha", Some("bob")), None);
+        assert_eq!(no_people.keeps("alpha", None), Some(true));
     }
 
     #[test]

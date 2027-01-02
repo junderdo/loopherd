@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::client::{Address, RemoteLog};
-use super::join::{client, token};
+use super::join::{Joined, client, token};
 use super::trust::{Person, Role, write_private};
 
 /// How long one read may wait on the authority: the commands that ask go on with the kept list.
@@ -78,6 +78,19 @@ pub fn people_of(config_dir: &Path, url: &str) -> Result<RemotePeople> {
         people: now.people,
         you: now.you,
         unread,
+    })
+}
+
+/// The people the authority `pairing` is with lists now; fails when it has no
+/// such list. Keeps no copy, so it serves the machine that runs `serve` too.
+pub fn people_now(pairing: &Joined) -> Result<RemotePeople> {
+    let url = &pairing.url;
+    let listing = (pairing.log.people()?).with_context(|| format!("{url} has no people list"))?;
+    let Kept { people, you, .. } = listed(url, listing)?;
+    Ok(RemotePeople {
+        people,
+        you,
+        unread: None,
     })
 }
 

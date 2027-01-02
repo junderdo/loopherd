@@ -891,6 +891,40 @@ mod tests {
     }
 
     #[test]
+    fn a_members_pane_on_another_session_is_queued_with_it_once() {
+        let root = tempfile::tempdir().unwrap();
+        let mut authority = hosting(root.path());
+        let mut own = member("pr-7");
+        own.session_id = Some("own".into());
+        authority.ledger_mut().record(own).unwrap();
+        let agents = [Agent {
+            name: Some("pr-7".into()),
+            pane_id: "w1:p1".into(),
+            tab_id: "w1:t1".into(),
+            status: crate::herdr::AgentStatus::Blocked,
+            session_id: Some("other".into()),
+            launch_pending: false,
+            cwd: None,
+            title: None,
+            display_agent: None,
+        }];
+        let outbox = Outbox::in_state(root.path());
+        for agents in [Some(&agents[..]), None, Some(&agents[..])] {
+            outbox.queue(&authority, root.path(), agents).unwrap();
+        }
+
+        let text = fs::read_to_string(root.path().join("authority/outbox/alpha.jsonl")).unwrap();
+        let lines = text.lines().map(serde_json::from_str::<Value>);
+        let bodies = lines.map(|line| line.unwrap()["body"].clone());
+        let panes: Vec<Value> = bodies.filter(|b| b["verb"] == "pane_state").collect();
+        let want = json!({
+            "kind": "request", "verb": "pane_state", "member": "pr-7",
+            "state": "blocked", "session": "other",
+        });
+        assert_eq!(panes, [want]);
+    }
+
+    #[test]
     fn a_write_refused_as_reused_is_dropped_and_listed_and_the_next_is_sent() {
         let root = tempfile::tempdir().unwrap();
         let outbox = two_queued(root.path());
