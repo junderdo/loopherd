@@ -1067,8 +1067,8 @@ fn hidden_check(name: &str, file: &Path) -> Check {
     )
 }
 
-/// One warning per clone loopherd trusted that is gone while Claude's
-/// trust in it remains; removes nothing, as the next feed does.
+/// One warning per clone loopherd trusted that is gone, or remade since its
+/// retire, while Claude's trust in it remains; removes nothing, as the next feed does.
 fn trust_checks(paths: &Paths) -> Vec<Check> {
     let trust = crate::trust::Trust::of(paths);
     match trust.left_behind() {
@@ -1076,9 +1076,13 @@ fn trust_checks(paths: &Paths) -> Vec<Check> {
             .into_iter()
             .map(|grant| {
                 let (dir, file) = (grant.dir, grant.config.display());
+                let gone = match Path::new(&dir).exists() {
+                    true => "was retired and something made it again",
+                    false => "is gone",
+                };
                 warning(
                     "trusted clone",
-                    format!("{dir} is gone, but Claude's trust in it remains in {file}"),
+                    format!("{dir} {gone}, but Claude's trust in it remains in {file}"),
                     format!("the next feed removes it; or remove projects[\"{dir}\"] from {file}"),
                 )
             })
@@ -4601,6 +4605,34 @@ mod tests {
         assert_eq!(
             run(&m, &herdr()),
             ("doctor: 21 ok, 0 warnings, 0 failures\n".into(), 0)
+        );
+    }
+
+    #[test]
+    fn trust_a_late_save_left_for_a_remade_clone_warns_that_it_was_made_again() {
+        let m = machine(&ALL);
+        let clone = m.dir.path().canonicalize().unwrap().join("remade");
+        std::fs::create_dir(&clone).unwrap();
+        let trust = crate::trust::Trust::of(m.paths());
+        trust.grant(&clone).unwrap();
+        std::fs::remove_dir(&clone).unwrap();
+        trust.revoke(&clone).unwrap();
+        std::fs::create_dir(&clone).unwrap();
+        let entry = json!({"lastStartTime": 1000, "lastGracefulShutdown": true});
+        let saved = json!({"projects": { clone.to_str().unwrap(): entry }});
+        std::fs::write(&m.paths().claude_json, saved.to_string()).unwrap();
+
+        let checks = trust_checks(m.paths());
+
+        let [check] = &checks[..] else {
+            panic!("{} checks", checks.len());
+        };
+        assert!(
+            check
+                .detail
+                .contains("was retired and something made it again"),
+            "{}",
+            check.detail
         );
     }
 
