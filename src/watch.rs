@@ -14687,8 +14687,8 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "warning: herd prs's shepherd can't be read, so this watch keeps reading it as \
-                 shepherd-prs's",
+                "warning: herd prs's shepherd can't be read, so it stays shepherd-prs's, whose \
+                 running watch reads it unless narrowed to other herds",
                 PRS_UNWATCHED
             ]
         );
@@ -14743,6 +14743,106 @@ mod tests {
             assert_eq!(woke, asked().filter(|_| live_prints), "{case}");
             assert_eq!(others, asked().filter(|_| !live_prints), "{case}");
         }
+    }
+
+    /// What shepherd-prs's watch prints, prs keyed to it, as `step` runs at each poll.
+    fn prs_watch_through(world: &TwoShepherds, step: impl FnMut(u32)) -> Option<Vec<String>> {
+        let _brokers = ["lead-cards", "lead-prs"].map(|l| crate::broker::stand_in(&world.paths, l));
+        world.warned_through("shepherd-prs", &mut steps(step), &mut vec![])
+    }
+
+    fn break_and_ask(world: &TwoShepherds) {
+        world.write_herd("prs", "shepherd = [");
+        world.ask("lead-prs", "prs?");
+    }
+
+    #[test]
+    fn a_live_watch_keeps_its_herd_when_the_last_known_shepherds_are_deleted() {
+        let world = TwoShepherds::new();
+
+        let woke = prs_watch_through(&world, |poll| {
+            if poll == 2 {
+                fs::remove_file(world.reports().join("watch.shepherds")).unwrap();
+                break_and_ask(&world);
+            }
+        });
+
+        assert_eq!(
+            woke.unwrap(),
+            ["lead-prs question 2026-11-01 09:00 UTC prs?"]
+        );
+    }
+
+    #[test]
+    fn a_live_watch_keeps_its_herd_when_another_read_its_key_gone_and_it_came_back() {
+        let world = TwoShepherds::new();
+
+        let woke = prs_watch_through(&world, |poll| match poll {
+            1 => {
+                world.write_herd("prs", "repo = \"/src/prs\"\n");
+                assert!(world.watch_as("shepherd", &[]).unwrap().is_none());
+                world.write_herd("prs", "shepherd = \"prs\"\nrepo = \"/src/prs\"\n");
+            }
+            4 => break_and_ask(&world),
+            _ => {}
+        });
+
+        assert_eq!(
+            woke.unwrap(),
+            ["lead-prs question 2026-11-01 09:00 UTC prs?"]
+        );
+    }
+
+    #[test]
+    fn a_live_watch_keeps_a_herd_whose_shepherd_it_read_but_could_not_record() {
+        let world = TwoShepherds::new();
+        let mark = world.reports().join("watch.shepherds");
+        fs::create_dir_all(&mark).unwrap();
+
+        let woke = prs_watch_through(&world, |poll| {
+            if poll == 2 {
+                fs::remove_dir(&mark).unwrap();
+                fs::write(&mark, "").unwrap();
+                break_and_ask(&world);
+            }
+        });
+
+        assert_eq!(
+            woke.unwrap(),
+            ["lead-prs question 2026-11-01 09:00 UTC prs?"]
+        );
+    }
+
+    #[test]
+    fn a_narrowed_watch_warns_that_it_leaves_its_broken_herd_unread() {
+        let world = TwoShepherds::new();
+        world.write_herd("foo", "shepherd = \"prs\"\nrepo = \"/src/foo\"\n");
+        assert!(world.watch_as("shepherd", &[]).unwrap().is_none());
+        world.write_herd("prs", "shepherd = [");
+        let (mailboxes, locks) = (
+            FileMailboxes::at(&world.reports()),
+            WatchLocks::in_dir(&world.reports()),
+        );
+        let mut warnings = vec![];
+
+        Scope::start(
+            "shepherd-prs".into(),
+            &["foo".into()],
+            Some(&world.paths),
+            &mailboxes,
+            &locks,
+            &mut |w| warnings.push(w.to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            warnings,
+            [
+                "warning: herd prs's shepherd can't be read, and this watch, of shepherd-prs, last \
+                 known as its shepherd, is narrowed to foo, so no shepherd's watch reads the herd \
+                 here"
+            ]
+        );
     }
 
     #[test]

@@ -36,8 +36,8 @@ pub(super) struct Scope {
 #[derive(PartialEq)]
 struct Unread {
     shepherd: String,
-    /// Set when that shepherd's watch isn't known to run, saying so.
-    unwatched: Option<String>,
+    /// Why no shepherd's watch may be reading it.
+    problem: Option<String>,
 }
 
 impl Scope {
@@ -62,6 +62,7 @@ impl Scope {
             paths.definitions.names()?;
             match last_known(mailboxes) {
                 Ok(known) => {
+                    let known = known.unwrap_or_default();
                     scope.keyed = known.clone();
                     scope.recorded = known;
                 }
@@ -81,10 +82,9 @@ impl Scope {
 
     /// Re-reads each herd's key, so a split since the last poll moves its
     /// herds. Only the key is read, as this runs every poll. A herd whose key
-    /// can't be read keeps the shepherd any watch last read, warning once a
-    /// streak when that is a named one, and whenever that shepherd's watch is
-    /// found not running; unlisted herd files keep every key, as the unled
-    /// checks warn of them. Records a change in [`LAST_KNOWN`].
+    /// can't be read keeps the shepherd any watch last read, with a warning
+    /// ([`Self::warn_unread`]); unlisted herd files keep every key, as the
+    /// unled checks warn of them. Keeps [`LAST_KNOWN`] at what was read.
     pub(super) fn refresh(
         &mut self,
         paths: Option<&Paths>,
@@ -92,11 +92,19 @@ impl Scope {
         locks: &WatchLocks,
         warn: &mut dyn FnMut(&str),
     ) {
-        let Some((paths, names)) =
-            paths.and_then(|p| p.definitions.names().ok().map(|names| (p, names)))
-        else {
+        let Some(paths) = paths else { return };
+        let Some(mut unread) = self.read_keys(paths) else {
             return;
         };
+        let shared = self.share(paths, &mut unread, mailboxes);
+        self.refused(shared.err(), warn);
+        self.warn_unread(unread, locks, warn);
+    }
+
+    /// Reads each herd's key into `keyed` and returns the herds whose key
+    /// can't be read; `None`, changing nothing, when the herds can't be listed.
+    fn read_keys(&mut self, paths: &Paths) -> Option<Vec<String>> {
+        let names = paths.definitions.names().ok()?;
         self.keyed.retain(|herd, _| names.contains(herd));
         let mut unread = vec![];
         for herd in names {
@@ -110,40 +118,57 @@ impl Scope {
                 None => unread.push(herd),
             }
         }
-        if !unread.is_empty() || self.keyed != self.recorded {
-            let shared = self.share(&unread, mailboxes);
-            self.refused(shared.err(), warn);
-        }
-        self.warn_unread(unread, locks, warn);
+        Some(unread)
     }
 
     /// Takes each `unread` herd's shepherd from [`LAST_KNOWN`] where another
-    /// watch changed it, then records `keyed` there if it differs.
-    fn share(&mut self, unread: &[String], mailboxes: &dyn Mailboxes) -> Result<()> {
-        if !unread.is_empty() {
-            self.adopt(last_known(mailboxes)?, unread);
-            if self.keyed == self.recorded {
-                return Ok(());
-            }
+    /// watch changed it, and rewrites the mark where it differs from `keyed`.
+    /// It is compared on every poll, as a mark left stale while the files are
+    /// readable would later pass for another watch's newer reading.
+    fn share(
+        &mut self,
+        paths: &Paths,
+        unread: &mut Vec<String>,
+        mailboxes: &dyn Mailboxes,
+    ) -> Result<()> {
+        if unread.is_empty()
+            && let Ok(marked) = last_known(mailboxes)
+            && marked.unwrap_or_default() == self.keyed
+        {
+            self.recorded = self.keyed.clone();
+            return Ok(());
         }
-        // Held from the read to the write, so neither of two watches undoes the other's change.
         let mark = mailboxes
             .marks()
             .hold(LAST_KNOWN.0, LAST_KNOWN.1, crate::lock::BRIEF)?;
-        if !unread.is_empty() {
-            self.adopt(parse(mark.read()?), unread);
+        // Read again under the lock, so a slower watch never puts an older key back.
+        if let Some(now) = self.read_keys(paths) {
+            *unread = now;
         }
-        let text: String = (self.keyed.iter())
-            .map(|(herd, shepherd)| format!("{herd} {shepherd}\n"))
-            .collect();
-        mark.write(&text)?;
-        self.recorded = self.keyed.clone();
+        match mark.read() {
+            Ok(text) => self.adopt(text.as_deref().map(parse), unread),
+            // With every key read, nothing in the mark is needed: replace it.
+            Err(_) if unread.is_empty() => {}
+            Err(e) => return Err(e),
+        }
+        if self.keyed != self.recorded || unread.is_empty() {
+            let text: String = (self.keyed.iter())
+                .map(|(herd, shepherd)| format!("{herd} {shepherd}\n"))
+                .collect();
+            mark.write(&text)?;
+            self.recorded = self.keyed.clone();
+        }
         Ok(())
     }
 
     /// Only a change since `recorded` is taken: a herd the mark never held may
-    /// be one this watch read but couldn't record.
-    fn adopt(&mut self, marked: BTreeMap<String, String>, unread: &[String]) {
+    /// be one this watch read but couldn't record. A missing mark is no
+    /// change either, as a watch that unkeys the last herd leaves an empty one.
+    fn adopt(&mut self, marked: Option<BTreeMap<String, String>>, unread: &[String]) {
+        let Some(marked) = marked else {
+            self.recorded.clear();
+            return;
+        };
         for herd in unread {
             match marked.get(herd) {
                 now if now == self.recorded.get(herd) => {}
@@ -158,46 +183,66 @@ impl Scope {
         self.recorded = marked;
     }
 
+    /// Warns of each herd of `herds`, whose keys can't be read: once a streak
+    /// when a named shepherd's watch has it, and each time it is found unread
+    /// by any shepherd's watch on this machine.
     fn warn_unread(&mut self, herds: Vec<String>, locks: &WatchLocks, warn: &mut dyn FnMut(&str)) {
         let mut unread = HashMap::new();
         for herd in herds {
             let shepherd = self.of(&herd).to_string();
-            let unwatched = match shepherd == self.name {
-                true => None,
-                false => match locks.shepherd_watched(&shepherd) {
-                    Ok(true) => None,
-                    Ok(false) => Some(
-                        "has no watch running on this machine, so no shepherd's watch reads the \
-                         herd here"
-                            .to_string(),
-                    ),
-                    Err(e) => Some(format!(
-                        "may have no watch running on this machine ({e:#}), so the herd may go \
-                         unread here"
-                    )),
-                },
-            };
             let now = Unread {
+                problem: self.unread_problem(&herd, &shepherd, locks),
                 shepherd,
-                unwatched,
             };
             let before = self.unread.get(&herd);
             let moved = before.is_none_or(|b| b.shepherd != now.shepherd);
             let shepherd = &now.shepherd;
-            match &now.unwatched {
-                Some(why) if before != Some(&now) => warn(&format!(
-                    "warning: herd {herd}'s shepherd can't be read, and {shepherd}, last known as \
-                     its shepherd, {why} until one runs or the file is fixed"
+            let said = match &now.problem {
+                Some(problem) => (before != Some(&now)).then(|| problem.clone()),
+                None if !moved || shepherd == SHEPHERD => None,
+                None if *shepherd == self.name => {
+                    Some(format!("so this watch keeps reading it as {shepherd}'s"))
+                }
+                None => Some(format!(
+                    "so it stays {shepherd}'s, whose running watch reads it unless narrowed to \
+                     other herds"
                 )),
-                None if moved && shepherd != SHEPHERD => warn(&format!(
-                    "warning: herd {herd}'s shepherd can't be read, so this watch keeps reading \
-                     it as {shepherd}'s"
-                )),
-                _ => {}
+            };
+            if let Some(said) = said {
+                warn(&format!(
+                    "warning: herd {herd}'s shepherd can't be read, {said}"
+                ));
             }
             unread.insert(herd, now);
         }
         self.unread = unread;
+    }
+
+    /// Why no shepherd's watch on this machine may be reading `herd`, last
+    /// known as `shepherd`'s. Another watch's narrowing can't be seen from here.
+    fn unread_problem(&self, herd: &str, shepherd: &str, locks: &WatchLocks) -> Option<String> {
+        if shepherd == self.name {
+            return (!self.herd(herd)).then(|| {
+                format!(
+                    "and this watch, of {shepherd}, last known as its shepherd, is narrowed to \
+                     {}, so no shepherd's watch reads the herd here",
+                    self.narrowed.join(", ")
+                )
+            });
+        }
+        match locks.shepherd_watched(shepherd) {
+            Ok(true) => None,
+            Ok(false) => Some(format!(
+                "and {shepherd}, last known as its shepherd, has no watch running on this \
+                 machine, so no shepherd's watch reads the herd here until one runs or the file \
+                 is fixed"
+            )),
+            Err(e) => Some(format!(
+                "and {shepherd}, last known as its shepherd, may have no watch running on this \
+                 machine ({e:#}), so the herd may go unread here until one runs or the file is \
+                 fixed"
+            )),
+        }
     }
 
     fn refused(&mut self, error: Option<anyhow::Error>, warn: &mut dyn FnMut(&str)) {
@@ -227,16 +272,46 @@ impl Scope {
     }
 }
 
-/// Each herd [`LAST_KNOWN`] holds, and its shepherd.
-fn last_known(mailboxes: &dyn Mailboxes) -> Result<BTreeMap<String, String>> {
-    Ok(parse(mailboxes.marks().read(LAST_KNOWN.0, LAST_KNOWN.1)?))
+/// Each herd [`LAST_KNOWN`] holds, and its shepherd; `None` when there is no mark.
+fn last_known(mailboxes: &dyn Mailboxes) -> Result<Option<BTreeMap<String, String>>> {
+    let text = mailboxes.marks().read(LAST_KNOWN.0, LAST_KNOWN.1)?;
+    Ok(text.as_deref().map(parse))
 }
 
-fn parse(mark: Option<String>) -> BTreeMap<String, String> {
-    mark.unwrap_or_default()
-        .lines()
+fn parse(mark: &str) -> BTreeMap<String, String> {
+    mark.lines()
         .filter_map(|line| line.split_once(' '))
         .filter(|(_, shepherd)| valid_shepherd_name(shepherd))
         .map(|(herd, shepherd)| (herd.to_string(), shepherd.to_string()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::report::FileMailboxes;
+
+    #[test]
+    fn a_key_changed_while_a_watch_waited_to_record_it_is_recorded_as_it_is_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let reports = dir.path().join("reports");
+        let mailboxes = FileMailboxes::at(&reports);
+        let locks = WatchLocks::in_dir(&reports);
+        let herd = paths.herds_dir().join("prs.toml");
+        fs::create_dir_all(paths.herds_dir()).unwrap();
+        fs::write(&herd, "").unwrap();
+        let (name, warn) = (SHEPHERD.to_string(), &mut |_: &str| {});
+        let mut scope = Scope::start(name, &[], Some(&paths), &mailboxes, &locks, warn).unwrap();
+
+        fs::write(&herd, "shepherd = \"old\"\n").unwrap();
+        let mut unread = scope.read_keys(&paths).unwrap();
+        fs::write(&herd, "shepherd = \"new\"\n").unwrap();
+        scope.share(&paths, &mut unread, &mailboxes).unwrap();
+
+        let mark = fs::read_to_string(reports.join("watch.shepherds")).unwrap();
+        assert_eq!(mark, "prs shepherd-new\n");
+    }
 }
