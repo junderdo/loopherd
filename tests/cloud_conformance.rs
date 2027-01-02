@@ -3,10 +3,11 @@
 //! token is `LOOPHERD_CLOUD_TOKEN`, each check on herd names of its own.
 //! Skipped unless both are set:
 //! `LOOPHERD_CLOUD_URL=https://<host>:<port> LOOPHERD_CLOUD_TOKEN=<token> cargo test --test cloud_conformance`.
-//! The checks that answers are stamped, that people are listed and that no
-//! device messages the shepherd also need `LOOPHERD_CLOUD_DEVICE`, the name of that device, which must be an owner's, and
-//! `LOOPHERD_CLOUD_OPERATOR_TOKEN`, an operator's device's token; it fails
-//! without them rather than leave such an authority uncaught.
+//! The checks outside `herd_log_conformance!` also need `LOOPHERD_CLOUD_DEVICE`,
+//! the name of that device, which must be an owner's, and all but the one on a
+//! request to a herd with no log need `LOOPHERD_CLOUD_OPERATOR_TOKEN`, an
+//! operator's device's token; they fail without them rather than leave such an
+//! authority uncaught.
 //!
 //! The authority's certificate must chain to a root this machine trusts, and
 //! its herds must fold as the suite's fold does, collecting every body in
@@ -159,5 +160,17 @@ fn an_answer_is_stamped_as_its_holders_and_refused_from_an_operator() {
         &cloud_as(&url, token),
         &also("LOOPHERD_CLOUD_DEVICE"),
         &cloud_as(&url, also("LOOPHERD_CLOUD_OPERATOR_TOKEN")),
+    );
+}
+
+#[test]
+fn a_request_to_a_herd_with_no_log_is_refused_and_creates_none() {
+    if !cloud_is_set() {
+        return;
+    }
+    let (url, token) = cloud().unwrap();
+    herd_log::conformance::a_request_to_a_herd_with_no_log_is_refused_and_creates_none(
+        &cloud_as(&url, token),
+        &also("LOOPHERD_CLOUD_DEVICE"),
     );
 }

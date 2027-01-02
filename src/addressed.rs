@@ -1083,13 +1083,18 @@ mod tests {
     fn on_the_old_form_only_a_listed_herd_published_from_here_is_shared() {
         let config = TempDir::new().unwrap();
         let people = crate::test_fakes::cloud_people();
-        let mut remote =
-            crate::test_fakes::RemoteAuthority::hosting(config.path(), people, "p-dana");
+        let held = Arc::new(crate::herd_log::InProcessLog::new(crate::herd_state::fold));
+        let mut remote = crate::test_fakes::RemoteAuthority::hosting_log(
+            config.path(),
+            people,
+            "p-dana",
+            held.clone(),
+        );
         let log = serve::joined(config.path()).unwrap().log;
         let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
         log.append("alpha", "desk-adopt-1", defined).unwrap();
-        // Named there by a request alone, as an earlier feed left it.
-        log.append(
+        // Named there by a request alone, as an authority from before D557 left it.
+        held.append(
             "asked",
             "desk:1",
             json!({"kind": "request", "verb": "pause"}),
