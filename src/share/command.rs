@@ -87,7 +87,6 @@ pub fn share(
         );
     }
     let listed = sharing.now()?.get(herd).copied();
-    refuse_followed_members(ground)?;
     super::refuse_without_host(sharing)?;
     let people = readers(ground)?;
     let mirror = ground.mirror();
@@ -347,27 +346,6 @@ fn list(ground: &Ground, herd: &str) -> Result<Share> {
         .get(herd)
         .copied()
         .with_context(|| format!("{herd} was taken off [shared] meanwhile; nothing went up"))
-}
-
-/// Fails while this machine runs members of herds it follows, which nothing
-/// would serve once it shares one (D508 item 12, until LH-2116).
-fn refuse_followed_members(ground: &Ground) -> Result<()> {
-    let entries = ground.authority.ledger().entries()?;
-    let followed = (entries.values()).filter(|r| {
-        let here = r
-            .hosted_elsewhere(ground.authority.ledger().host())
-            .is_none();
-        !r.retired && here && !ground.place.is_own_member(r)
-    });
-    let names: Vec<&str> = followed.map(|r| r.name.as_str()).collect();
-    if !names.is_empty() {
-        bail!(
-            "refused: this machine runs members of herds it follows, and can't yet share one \
-             too: {}; retire them first (`loopherd retire --close <name>`)",
-            names.join(", ")
-        );
-    }
-    Ok(())
 }
 
 /// How many people will be able to read the herd; fails unless this
@@ -879,15 +857,18 @@ mod tests {
     }
 
     #[test]
-    fn sharing_refuses_while_followed_herds_have_unretired_members_here() {
+    fn a_herd_is_shared_while_a_followed_herds_member_runs_here_which_never_goes_up() {
         let desk = Desk::new();
         let cursors = desk.dir.path().join("authority/cursors/0000000000000000");
         std::fs::create_dir_all(&cursors).unwrap();
         std::fs::write(cursors.join("theirs"), "3").unwrap();
         desk.record(json!({"name": "t-1", "herd": "theirs", "host": null}));
-        desk.assert_refused(YES, &["t-1", "loopherd retire --close"]);
-        desk.record(json!({"name": "t-1", "herd": "theirs", "retired": true}));
+
         desk.share(YES, "").0.unwrap();
+
+        assert_eq!(desk.log.herds().unwrap(), ["alpha"]);
+        let events = desk.log.read_after("alpha", 0).unwrap();
+        assert!(events.iter().all(|e| e.body["member"] != "t-1"));
     }
 
     #[test]

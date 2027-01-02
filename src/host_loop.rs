@@ -1,8 +1,10 @@
 //! The host loop: runs the requests sent to this machine's herds and
 //! publishes its state files and herdr panes to their logs, as one writer
-//! (D328). On a machine joined to an authority, it sends its own members'
-//! writes instead.
+//! (D328). On a machine joined to an authority, it also sends the writes of its
+//! own members of followed herds.
 
+#[cfg(test)]
+mod both_jobs;
 pub mod mirror;
 pub mod outbox;
 pub mod requests;
@@ -27,7 +29,7 @@ use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd::Paths;
 use crate::herd_log::HerdLog;
 use crate::herdr::Agent;
-use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
+use crate::joined::{Dirs, Follows, JoinedAuthority, Members, Place};
 use crate::lock::{self, Lock};
 use crate::share::Sharing;
 use crate::tui::watcher::{Signal, Watch};
@@ -222,6 +224,51 @@ fn check_loop(
     ground.check(herd, crate::worktree::remote_timeout()?)
 }
 
+/// One of the jobs of a joined machine's `loopherd host`: publishing its
+/// shared herds ([`HostLoop`]), or hosting members of followed ones
+/// ([`MembersHost`]).
+pub struct Job<'a> {
+    /// What it does, as a warning that it failed names it.
+    pub does: &'a str,
+    /// Runs it until the flag given is set, or until it has nothing to do.
+    pub run: &'a (dyn Fn(&Arc<AtomicBool>) -> Result<()> + Sync),
+}
+
+/// Runs each of `jobs` on a thread of its own until `stop` is set, looking
+/// again every `poll` whether one that ended has more to do. One that fails or
+/// panics is begun again after `retry`, and the others go on. It is warned of
+/// once, until it has run for longer than that or fails otherwise.
+pub fn run_jobs(jobs: &[Job], poll: Duration, retry: Duration, stop: &Arc<AtomicBool>) {
+    let wait = |long: Duration| {
+        let start = Instant::now();
+        while !stop.load(Ordering::SeqCst) && start.elapsed() < long {
+            std::thread::sleep(long.min(Duration::from_millis(50)));
+        }
+    };
+    let keep_running = |job: &Job| {
+        let mut said = None;
+        while !stop.load(Ordering::SeqCst) {
+            let begun = Instant::now();
+            let ran = catch_unwind(AssertUnwindSafe(|| (job.run)(stop)));
+            if begun.elapsed() > retry {
+                said = None;
+            }
+            let ran = ran
+                .unwrap_or_else(|panic| bail!("it panicked: {}", requests::panic_message(&*panic)));
+            let failure = (ran.err())
+                .map(|e| format!("warning: {} failed, and is tried again: {e:#}", job.does));
+            let long = if failure.is_some() { retry } else { poll };
+            crate::watch::warn_once(&mut said, failure, &mut |why| eprintln!("loopherd: {why}"));
+            wait(long);
+        }
+    };
+    std::thread::scope(|scope| {
+        for job in jobs {
+            scope.spawn(|| keep_running(job));
+        }
+    });
+}
+
 /// The host loop of a machine joined to an authority, for its own members
 /// of the authority's herds: it keeps the herds' fold on disk for every
 /// other read, runs the requests addressed to this machine, queues its
@@ -246,8 +293,8 @@ pub struct MembersHost<'a> {
 }
 
 impl MembersHost<'_> {
-    /// Passes every `poll`, and at once on a herdr push, until `stop` is set
-    /// or this machine shares a herd, which [`HostLoop`] then publishes.
+    /// Passes every `poll`, and at once on a herdr push, until `stop` is set.
+    /// While this machine shares herds and follows none, asks the authority nothing.
     pub fn run(&self, stop: &AtomicBool) {
         let mut fold = JoinedAuthority::new(self.log.clone(), self.dirs.state, &self.key);
         let label = Writer::Device(
@@ -264,7 +311,19 @@ impl MembersHost<'_> {
         let mut rebased = false;
         let mut said: Vec<String> = vec![];
         let mut pushed = PushedAgents::default();
-        while !stop.load(Ordering::SeqCst) && !self.shares() {
+        let mut only_shares = false;
+        while !stop.load(Ordering::SeqCst) {
+            let place = Place::of(self.dirs.state, self.dirs.config, Some(&self.key));
+            only_shares = place.only_shares().unwrap_or(only_shares);
+            if only_shares {
+                followed.close_all_but(&BTreeSet::new());
+                self.watch.show(vec![]);
+                while self.watch.signals.try_recv().is_ok() {
+                    pushed.changed();
+                }
+                std::thread::sleep(self.poll);
+                continue;
+            }
             let agents = pushed.read(self.desk.herdr, self.desk.authority.ledger());
             let Passed {
                 panes,
@@ -291,18 +350,14 @@ impl MembersHost<'_> {
                 synced.entry(herd).or_default();
             }
             pushed.failed(missed);
-            self.watch.show(pushed.passed(synced, complete));
+            let panes = pushed.passed(synced, complete);
+            self.watch.show_open(panes, pushed.open());
             match self.watch.signals.recv_timeout(self.poll) {
                 Ok(Signal::Invalidated) => pushed.changed(),
                 Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => std::thread::sleep(self.poll),
             }
         }
-    }
-
-    fn shares(&self) -> bool {
-        crate::config::shares(&self.dirs.config.join("config.toml"))
-            .is_ok_and(|shares| !shares.is_empty())
     }
 
     /// Syncs the fold, runs the requests addressed here, queues what
