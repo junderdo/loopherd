@@ -798,6 +798,7 @@ fn checks_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<MemberChecks>
         repo: local_repo(paths, &local, herd, &file.repo),
         done: checks_of(file, account, "done", |t| t.done.as_deref())?,
         merged: checks_of(file, account, "merged", |t| t.merged.as_deref())?,
+        after_merge: file.queue.is_some() && !file.after_merge.is_empty(),
     })
 }
 
@@ -806,6 +807,8 @@ pub struct MemberChecks {
     pub repo: PathBuf,
     pub done: BTreeMap<String, MemberCheck>,
     pub merged: BTreeMap<String, MemberCheck>,
+    /// Whether feed runs an `after_merge` for the herd's members.
+    pub after_merge: bool,
 }
 
 fn queue_in(file: &HerdFile, paths: &Paths, herd: &str) -> Result<Option<Queue>> {

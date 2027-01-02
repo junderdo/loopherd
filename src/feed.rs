@@ -1633,7 +1633,7 @@ impl MergeState {
             Err(_) if ran && known.is_empty() => MergeState::Settled,
             Err(why) => MergeState::Unread(why),
             Ok(None) if ran && !known.is_empty() => MergeState::Unread(format!(
-                "it finds no merge, though after_merge ran for {}",
+                "it finds no merge, though it named these merged PRs before: {}",
                 listed_prs(known)
             )),
             Ok(None) => MergeState::Settled,
@@ -7023,8 +7023,8 @@ jq -r "$filter" < "$prs"
 
         assert_eq!(
             fed.lines[0],
-            "warning: merged check failed zpr-1: it finds no merge, though after_merge ran for \
-             1181; keeping it until its merges can be read"
+            "warning: merged check failed zpr-1: it finds no merge, though it named these \
+             merged PRs before: 1181; keeping it until its merges can be read"
         );
         assert!(!ledger.0["zpr-1"].retired);
     }
