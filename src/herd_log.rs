@@ -735,24 +735,12 @@ pub mod conformance {
                 );
             }
         }
-        assert_eq!(
-            append(
-                owner,
-                &herd,
-                &format!("{device}-shepherd-working-1"),
-                body("working")
-            ),
-            2
-        );
-        assert_eq!(
-            append(
-                owner,
-                &herd,
-                &format!("{device}-shepherd-stopped-1"),
-                body("stopped")
-            ),
-            3
-        );
+        let own = |name: &str| format!("{device}-shepherd-{name}-1");
+        append(owner, &herd, &own("working"), body("working"));
+        append(owner, &herd, &own("stopped"), body("stopped"));
+        let events = owner.read_after(&herd, 0).unwrap();
+        let expected = [adopt, own("working"), own("stopped")];
+        assert_eq!(ids_by_devices(&events), expected, "{events:?}");
     }
 
     /// That one authority keeps the write IDs that name a herd's publisher for
@@ -1280,6 +1268,56 @@ mod tests {
         let lax = Lax { log, stamps: false };
         conformance::what_a_shepherd_does_is_taken_from_the_herds_publisher_alone(
             &lax, "laptop", &lax,
+        );
+    }
+
+    /// An authority that logs a `host.state` of its own as soon as a herd is
+    /// adopted, and takes what a shepherd does from `laptop` alone.
+    struct StatesItsHost<'a> {
+        log: &'a InProcessLog,
+        operator: bool,
+    }
+
+    impl HerdLog for StatesItsHost<'_> {
+        fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+            let own = ["laptop-shepherd-working-1", "laptop-shepherd-stopped-1"];
+            let adopts = body["kind"] == "herd.defined";
+            if !adopts && (self.operator || !own.contains(&write_id)) {
+                return Err(LogError::Transport("forbidden: not the publisher".into()));
+            }
+            let appended = self.log.append(herd, write_id, body)?;
+            if adopts {
+                let state = serde_json::json!({"kind": "host.state"});
+                self.log.append(herd, "authority:host-2", state)?;
+            }
+            Ok(appended)
+        }
+
+        fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+            self.log.read_after(herd, cursor)
+        }
+
+        fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+            self.log.snapshot(herd)
+        }
+
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.log.herds()
+        }
+
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.log.compact(herd, through)
+        }
+    }
+
+    #[test]
+    fn an_authority_that_logs_its_hosts_state_passes_the_conformance_check_on_a_shepherds_work() {
+        let log = &InProcessLog::new(super::bodies);
+        let as_device = |operator| StatesItsHost { log, operator };
+        conformance::what_a_shepherd_does_is_taken_from_the_herds_publisher_alone(
+            &as_device(false),
+            "laptop",
+            &as_device(true),
         );
     }
 
