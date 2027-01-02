@@ -236,7 +236,7 @@ impl RemoteLog {
         let stream = self.tls_stream()?;
         let config = WebSocketConfig::default().max_frame_size(Some(MAX_FRAME));
         let (socket, _) = tungstenite::client::client_with_config(request, stream, Some(config))
-            .map_err(|e| handshake_error(e, herd, write_id))?;
+            .map_err(|e| handshake_error(e, self.address.io_timeout, herd, write_id))?;
         Ok(socket)
     }
 }
@@ -309,7 +309,7 @@ struct FollowedSocket {
 
 impl FollowedSocket {
     fn ping(&mut self) -> Result<(), LogError> {
-        self.socket.send(Message::text(PING)).map_err(transport)?;
+        send_text(&mut self.socket, PING)?;
         self.pinged = true;
         if let Some(due) = &mut self.ping_due {
             *due = Instant::now() + self.ping_after;
@@ -325,7 +325,8 @@ impl Follower {
         self.cursor
     }
 
-    fn read_frame(&mut self) -> Result<Followed, LogError> {
+    /// One try at [`Follow::next`], which reconnects where this fails.
+    pub(super) fn read_frame(&mut self) -> Result<Followed, LogError> {
         let socket = match &mut self.socket {
             Some(socket) => socket,
             None => {
@@ -647,27 +648,40 @@ fn connect_to_any(sockets: &[SocketAddr]) -> std::io::Result<TcpStream> {
 fn shake_hands(stream: &mut Stream) -> Result<()> {
     match stream.conn.complete_io(&mut stream.sock) {
         Ok(_) => Ok(()),
-        Err(e) if is_read_timeout(&e) => {
+        Err(e) if is_timeout(&e) => {
             Err(transport("it accepted the connection but never answered").into())
         }
         Err(e) => Err(e.into()),
     }
 }
 
-/// A socket's read timeout is `WouldBlock` on Unix and `TimedOut` on Windows.
-fn is_read_timeout(error: &std::io::Error) -> bool {
+/// A socket's read or write timeout is `WouldBlock` on Unix and `TimedOut` on Windows.
+fn is_timeout(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     )
 }
 
+/// The error of an authority that let a read or write wait all of `bound` (D430).
+fn unanswered(bound: Duration) -> LogError {
+    transport(format!("it didn't answer within {bound:?}"))
+}
+
+/// A WebSocket's `error`, whose reads or writes wait at most `bound`.
+fn socket_error(error: tungstenite::Error, bound: Duration) -> LogError {
+    match error {
+        tungstenite::Error::Io(e) if is_timeout(&e) => unanswered(bound),
+        other => transport(other),
+    }
+}
+
 /// Sends one HTTP request and reads the reply to the end: its status and JSON body.
 /// An authority that stalls meanwhile is a [`LogError::Transport`] (D430).
 pub(super) fn exchange(stream: &mut Stream, request: &str) -> Result<(u16, Value)> {
     let bound = stream.sock.read_timeout()?.unwrap_or(IO_TIMEOUT);
-    let stalled = |e: std::io::Error| match is_read_timeout(&e) {
-        true => transport(format!("it didn't answer within {bound:?}")).into(),
+    let stalled = |e: std::io::Error| match is_timeout(&e) {
+        true => unanswered(bound).into(),
         false => anyhow::Error::from(e),
     };
     stream.write_all(request.as_bytes()).map_err(stalled)?;
@@ -741,14 +755,22 @@ pub(super) fn write_on(
 }
 
 fn send(socket: &mut Socket, frame: &Value) -> Result<(), LogError> {
+    send_text(socket, &frame.to_string())
+}
+
+fn send_text(socket: &mut Socket, text: &str) -> Result<(), LogError> {
+    let bound = socket.get_ref().sock.write_timeout().map_err(transport)?;
     socket
-        .send(Message::text(frame.to_string()))
-        .map_err(transport)
+        .send(Message::text(text))
+        .map_err(|e| socket_error(e, bound.unwrap_or(IO_TIMEOUT)))
 }
 
 fn next(socket: &mut Socket) -> Result<Value, LogError> {
+    let bound = socket.get_ref().sock.read_timeout().map_err(transport)?;
+    let bound = bound.unwrap_or(IO_TIMEOUT);
     loop {
-        if let Some(frame) = frame_of(socket.read().map_err(transport)?)? {
+        let message = socket.read().map_err(|e| socket_error(e, bound))?;
+        if let Some(frame) = frame_of(message)? {
             return Ok(frame);
         }
     }
@@ -772,11 +794,11 @@ fn next_pinging(followed: &mut FollowedSocket) -> Result<Value, LogError> {
             tcp.set_read_timeout(Some(left)).map_err(transport)?;
         }
         match followed.socket.read() {
-            Err(tungstenite::Error::Io(e)) if is_read_timeout(&e) && !awaiting_answer => {
+            Err(tungstenite::Error::Io(e)) if is_timeout(&e) && !awaiting_answer => {
                 followed.ping()?;
                 awaiting_answer = true;
             }
-            Err(e) => return Err(transport(e)),
+            Err(e) => return Err(socket_error(e, followed.ping_after)),
             Ok(message) => {
                 awaiting_answer = false;
                 match frame_of(message)? {
@@ -870,6 +892,7 @@ fn error_of(frame: &Value, herd: &str, write_id: Option<&str>) -> LogError {
 
 fn handshake_error(
     error: HandshakeError<ClientHandshake<Stream>>,
+    bound: Duration,
     herd: &str,
     write_id: Option<&str>,
 ) -> LogError {
@@ -881,7 +904,9 @@ fn handshake_error(
                 Err(_) => LogError::Transport(format!("HTTP {}", response.status())),
             }
         }
-        other => transport(other),
+        // How tungstenite reports a `WouldBlock`, which on this blocking socket is its timeout.
+        HandshakeError::Interrupted(_) => unanswered(bound),
+        HandshakeError::Failure(error) => socket_error(error, bound),
     }
 }
 
