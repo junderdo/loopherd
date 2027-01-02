@@ -774,7 +774,7 @@ fn the_page_pairs_as_a_phone_and_drops_a_draft_only_once_its_send_is_taken() {
     let script = http(&served, "GET", "/phone.js", None, "").body;
     for wiring in [
         "device: device.value.trim(), phone: true }",
-        "if (!sent || drafts[key] !== draft) return;\n  reviseDraft(key, () => delete drafts[key]);",
+        "if (!sent || drafts[key] !== draft) return;\n  dropDraft(key);",
         "draft.write_id ||= newWriteId();",
     ] {
         assert!(script.contains(wiring), "phone.js lacks {wiring}");
@@ -1211,7 +1211,7 @@ fn the_page_has_a_section_per_shepherd_that_sends_withdraws_and_ages_messages() 
     for wiring in [
         "shepherdsOf(herds).map(shepherdView), herds.length ? herds.map(herdView)",
         "if (!herd.shepherd) continue;",
-        "return send(about || names[0], request,",
+        "return send(to, request,",
         "{ verb: \"shepherd_withdraw\", seq: message.seq }",
         "const UNREAD_AFTER_MS = 5 * 60 * 1000;",
         "no shepherd has picked this up",

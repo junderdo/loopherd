@@ -139,6 +139,10 @@ function load(stored = new Map(), { hash = "", fetch } = {}) {
       await new Promise(setImmediate);
       return sent;
     },
+    /** Taps Send in section `at`, its box as it is. */
+    submit: (at) => main.querySelectorAll(".shepherd")[at].querySelector("form").onsubmit({ preventDefault() {} }),
+    /** The texts shown for shepherds with no herd left to send them to. */
+    unsent: () => main.querySelectorAll(".unsent").map((node) => node.querySelector(".message").textContent),
     /** Runs each timer set for `ms` or less, and what follows from it. */
     elapse: async (ms) => {
       for (const [id, timer] of [...timers]) if (timer.ms <= ms && timers.delete(id)) timer.run();
@@ -161,9 +165,9 @@ const message = (seq, when, text = `m${seq}`) => ({ seq, from: "olive", at: when
 const reply = (seq, when, text = `r${seq}`) => ({ seq, message: 1, from: "shepherd", host: "desk", at: when, text });
 const olive = { id: "p-olive", name: "olive", mine: true };
 const bob = { id: "p-bob", name: "bob", mine: false };
-const herd = (name, { messages = [], replies = [], keeper = olive } = {}) => ({
+const herd = (name, { messages = [], replies = [], keeper = olive, shepherd = "shepherd" } = {}) => ({
   name, paused: null, queue: { templates: [], max: null }, members: [], mailbox: [],
-  shepherd: "shepherd", keeper, shepherd_messages: messages, shepherd_replies: replies,
+  shepherd, keeper, shepherd_messages: messages, shepherd_replies: replies,
 });
 
 test("a thread merges its herds' messages and replies by time, then herd, then seq", () => {
@@ -381,6 +385,14 @@ test("a message about no herd goes to a herd its section's keeper keeps", async 
   assert.deepEqual(await page.send(1, "pause yours"), [{ herd: "api", verb: "shepherd_tell", text: "pause yours" }]);
 });
 
+test("two shepherds of one other person are two sections, each with its own herds", async () => {
+  const page = load();
+  page.render([herd("api", { keeper: bob }), herd("web", { keeper: bob, shepherd: "shepherd-caelum" })]);
+  assert.deepEqual(page.headings(), ["bob's shepherd", "bob's shepherd-caelum"]);
+  assert.deepEqual(await page.send(0, "pause api"), [{ herd: "api", verb: "shepherd_tell", text: "pause api" }]);
+  assert.deepEqual(await page.send(1, "pause web"), [{ herd: "web", verb: "shepherd_tell", text: "pause web" }]);
+});
+
 test("each keeper's section holds its own draft", () => {
   const page = load();
   page.render([herd("api", { keeper: bob }), herd("web")]);
@@ -420,6 +432,230 @@ test("a message to a shepherd whose last herd left while it was typed isn't sent
   const page = typingWhile([herd("api")], "", [herd("api", { keeper: bob })]);
   assert.deepEqual(await page.send(0, "pause everything"), []);
   assert.match(page.toast(), /shepherd has no herd here any more/);
+});
+
+test("a message refused because its section has no herd left stays readable until it is discarded", async () => {
+  const stored = new Map();
+  const before = [herd("api")];
+  const after = [herd("api", { keeper: bob })];
+  const page = load(stored);
+  page.render(before);
+  const box = page.box();
+  page.document.activeElement = box;
+  page.render(after);
+  await page.send(0, "pause everything");
+  assert.match(page.toast(), /shepherd has no herd here any more/);
+
+  page.document.activeElement = null;
+  page.render(after);
+  assert.deepEqual(page.headings(), ["bob's shepherd"]);
+  assert.deepEqual(page.unsent(), ["pause everything"]);
+  page.render([]);
+  assert.deepEqual(page.unsent(), ["pause everything"], "with no herds at all");
+
+  const reloaded = load(stored);
+  reloaded.render(after);
+  assert.deepEqual(reloaded.unsent(), ["pause everything"], "after a reload");
+
+  page.render(before);
+  assert.deepEqual(page.unsent(), []);
+  assert.equal(page.box().value, "pause everything", "back in its box once its shepherd has a herd");
+
+  reloaded.button("Discard").onclick();
+  assert.deepEqual(reloaded.unsent(), []);
+  const discarded = load(stored);
+  discarded.render(after);
+  assert.deepEqual(discarded.unsent(), []);
+});
+
+test("a message sent as its section's last herd leaves is no longer shown once it has landed", async () => {
+  let land;
+  const page = load(new Map(), { fetch: (_path, { method }) => (method === "POST" ? new Promise((done) => (land = done)) : stall()) });
+  page.render([herd("api")]);
+  page.box().value = "pause everything";
+  page.box().oninput();
+  page.submit(0);
+  page.render([herd("api", { keeper: bob })]);
+  assert.deepEqual(page.unsent(), ["pause everything"]);
+  land(answered(200, async () => ({ seq: 1 })));
+  await page.elapse(0);
+  assert.deepEqual(page.unsent(), []);
+});
+
+/** A fetch keeping each request posted, which fails unless `answers` has an answer for its herd. */
+function posting(answers = {}) {
+  const posts = [];
+  const fetch = async (path, { method, body }) => {
+    if (method !== "POST") return stall();
+    const to = path.split("/")[4];
+    posts.push({ herd: to, write_id: JSON.parse(body).write_id, about: JSON.parse(body).request.about });
+    if (!answers[to]) throw new TypeError("network down");
+    return answers[to]();
+  };
+  return { posts, fetch, answers };
+}
+
+/** Taps Send on `page`'s first section, its box as it is, and waits out the retries; the one request it made. */
+async function sendsOnce(page, { posts }) {
+  posts.length = 0;
+  page.submit(0);
+  for (const ms of [0, 1000, 2000]) await page.elapse(ms);
+  assert.ok(posts.length, "a request was made");
+  for (const post of posts) assert.deepEqual(post, posts[0], "one send is one request");
+  return posts[0];
+}
+
+function type(page, text) {
+  page.box().value = text;
+  page.box().oninput();
+}
+
+const refusedWith = (status, code) => () => answered(status, async () => ({ code, message: code }));
+
+test("a message about no herd whose replies were lost is sent again to the herd first tried while its section has it", async () => {
+  const stored = new Map();
+  const network = posting();
+  const page = load(stored, network);
+  page.render([herd("web")]);
+  type(page, "pause everything");
+  const first = await sendsOnce(page, network);
+  assert.equal(first.herd, "web");
+
+  const joined = [herd("api"), herd("web")];
+  const reloaded = load(stored, network);
+  reloaded.render(joined);
+  assert.deepEqual(await sendsOnce(reloaded, network), first, "after a reload");
+  page.render(joined);
+  assert.deepEqual(await sendsOnce(page, network), first);
+
+  reloaded.render([herd("api")]);
+  assert.equal((await sendsOnce(reloaded, network)).herd, "api", "with the herd first tried gone");
+
+  type(page, "pause all of it");
+  const changed = await sendsOnce(page, network);
+  assert.equal(changed.herd, "api", "a changed text is a new message");
+  assert.notEqual(changed.write_id, first.write_id);
+});
+
+test("a message whose replies were lost is sent again about what it was, though the remembered pick differs by then", async () => {
+  const both = [herd("api"), herd("web")];
+  for (const [name, sentWith, pickedSince] of [
+    ["the picked herd was missing as it was sent", [both[0]], null],
+    ["another tab picked since", both, "web"],
+  ]) {
+    const stored = new Map(pickedSince ? [] : [["loopherd-about", JSON.stringify({ shepherd: "web" })]]);
+    const network = posting();
+    const page = load(stored, network);
+    page.render(sentWith);
+    type(page, "merge it");
+    const first = await sendsOnce(page, network);
+    assert.deepEqual([first.herd, first.about], ["api", undefined], name);
+
+    if (pickedSince) stored.set("loopherd-about", JSON.stringify({ shepherd: pickedSince }));
+    page.render(both);
+    const picker = page.box().form.querySelector("select");
+    assert.equal(picker.value, "", `${name}: the picker says what the resend is about`);
+    assert.deepEqual(await sendsOnce(page, network), first, name);
+
+    picker.value = "web";
+    picker.onchange();
+    const repicked = await sendsOnce(page, network);
+    assert.deepEqual([repicked.herd, repicked.about], ["web", "web"], `${name}: a pick by hand is a new message`);
+    assert.notEqual(repicked.write_id, first.write_id);
+  }
+});
+
+test("a message about a herd whose replies were lost is sent again about it, whether its box was rebuilt or kept since", async () => {
+  const both = [herd("api"), herd("web")];
+  for (const focused of [false, true]) {
+    const stored = new Map();
+    const network = posting();
+    const page = load(stored, network);
+    page.render(both);
+    const picker = page.box().form.querySelector("select");
+    picker.value = "web";
+    picker.onchange();
+    type(page, "merge it");
+    const first = await sendsOnce(page, network);
+    assert.deepEqual([first.herd, first.about], ["web", "web"]);
+
+    stored.delete("loopherd-about");
+    page.render([both[0]]);
+    if (focused) page.document.activeElement = page.box();
+    page.render(both);
+    assert.deepEqual(await sendsOnce(page, network), first, `focused: ${focused}`);
+    page.document.activeElement = null;
+    page.render(both);
+    assert.equal(page.box().form.querySelector("select").value, "web");
+  }
+});
+
+test("a message another herd was tried with meanwhile goes back to the herd first tried once its section has that again", async () => {
+  for (const meanwhile of [undefined, refusedWith(409, "host_not_connected")]) {
+    const network = posting();
+    const page = load(new Map(), network);
+    page.render([herd("web")]);
+    type(page, "pause everything");
+    const first = await sendsOnce(page, network);
+    network.answers.api = meanwhile;
+    page.render([herd("api")]);
+    assert.equal((await sendsOnce(page, network)).herd, "api");
+    page.render([herd("api"), herd("web")]);
+    assert.deepEqual(await sendsOnce(page, network), first);
+  }
+});
+
+test("a message its herd refused goes to the section's first herd next, unless a lost reply may have stored it", async () => {
+  const away = refusedWith(409, "host_not_connected");
+  const limited = refusedWith(429, "rate_limited");
+  const broken = refusedWith(500, "internal");
+  for (const [name, answers, next] of [
+    ["refused as its host is away", [away], "api"],
+    ["refused for another reason", [limited], "api"],
+    ["refused as its host is away, which the authority says only of a message it lacks, after a lost reply", [null, away], "api"],
+    ["refused for another reason after a lost reply", [null, limited], "web"],
+    ["answered with a server error", [broken], "web"],
+  ]) {
+    const network = posting();
+    const page = load(new Map(), network);
+    page.render([herd("web")]);
+    type(page, "pause everything");
+    for (const answer of answers) {
+      network.answers.web = answer;
+      assert.equal((await sendsOnce(page, network)).herd, "web", name);
+    }
+    page.render([herd("api"), herd("web")]);
+    assert.equal((await sendsOnce(page, network)).herd, next, name);
+  }
+});
+
+test("a refusal after a lost try of the same send may come from a herd that has the message", async () => {
+  const network = posting();
+  const page = load(new Map(), network);
+  page.render([herd("web")]);
+  type(page, "pause everything");
+  page.submit(0);
+  await page.elapse(0);
+  network.answers.web = refusedWith(429, "rate_limited");
+  await page.elapse(1000);
+  assert.match(page.toast(), /rate_limited/);
+  page.render([herd("api"), herd("web")]);
+  assert.equal((await sendsOnce(page, network)).herd, "web");
+});
+
+test("a message can't be discarded while it is being sent", async () => {
+  const network = posting();
+  const page = load(new Map(), network);
+  page.render([herd("api")]);
+  type(page, "pause everything");
+  page.submit(0);
+  page.render([herd("api", { keeper: bob })]);
+  assert.equal(page.button("Discard").disabled, true);
+  for (const ms of [0, 1000, 2000]) await page.elapse(ms);
+  assert.match(page.toast(), /network down/);
+  assert.equal(page.button("Discard").disabled, false, "once the send has given up");
+  page.button("Discard").onclick();
+  assert.deepEqual(page.unsent(), []);
 });
 
 const scanned = () => new Map([["loopherd-token", "t"], ["loopherd-device", "olive's phone"]]);
