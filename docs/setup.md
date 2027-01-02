@@ -239,7 +239,10 @@ for batch mode unattended). Off a terminal they are left out unless named:
 `groom-single-quotes` to a local tracker's groom prompt written before `init`
 single-quoted the paths and comments in its batch lines, where a `$(...)` or
 backtick would run; a prompt whose commands or rule on quotes were edited by
-hand may be shown the new forms instead. Whatever it can't place, from a
+hand may be shown the new forms instead. It offers `merged-pr-numbers` to a
+herd whose `merged` checks only count the merged PRs, so that they print each
+one's number and `after_merge` runs for every merge of a member
+([D471](decisions/D471.md)). Whatever it can't place, from a
 yes to a template or from a file you reworded, it saves to
 `upgrades/<herd>.md` in the state dir, and it ends with a prompt to paste to
 your shepherd, who has an agent place it ([D518](decisions/D518.md)). When a
