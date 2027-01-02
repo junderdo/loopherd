@@ -639,7 +639,8 @@ keeper who is no one on the authority or was removed; until that's fixed,
 the owner's shepherd keeps the herd. Once more than one person shares the
 authority, `doctor` warns of each herd without `merge_guard =
 "credentials"`: its members push and merge with the host's credentials,
-whoever asked.
+whoever asked. On a joined machine it warns only of the herds that machine
+shares.
 
 ### Who started a member
 
@@ -1061,7 +1062,9 @@ it once. That works with every herd paused too: the shepherd's watch says
   **Replied** says it has answered at least once.
 - Messages and replies show as one thread per section, across its herds,
   oldest first, the latest 50. New ones appear on their own, and what you're
-  typing stays as it is.
+  typing stays as it is. The herd itself keeps its newest 1,000 messages with
+  their replies, fewer if they are very long ([D516](decisions/D516.md)), and
+  takes no more while 50 wait to be read.
 - **`<n> unread`** counts the replies this phone hasn't had on screen yet, and
   the browser tab's title shows it too. Each phone keeps its own count.
 - To be told of a reply with the page closed, add `"shepherd_reply"` to
@@ -1334,7 +1337,10 @@ Other machines `join` the same authority as in step 5.
   **Update every hosting laptop together with the desktop, the laptops
   first,** then restart each one's `loopherd host`. An older laptop sends a
   long mailbox to an updated desktop again every second
-  ([D509](decisions/D509.md)). One from v0.3.0 or before never counts as connected,
+  ([D509](decisions/D509.md)). One from v0.4.0 publishes as before, but never
+  says that its herd is out of work, that a member's work merged, or that the
+  shepherd is working on a message, and can't read a herd whose state has
+  passed 16 MiB. One from v0.3.0 or before never counts as connected,
   so until it is updated the updated `serve` refuses its herds' requests,
   though the laptop is on and its herds keep running:
 
