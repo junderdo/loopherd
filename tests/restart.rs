@@ -169,6 +169,101 @@ fn restart_wait_refuses_without_the_claim_self_restart_hands_it() {
     );
 }
 
+#[cfg(target_os = "linux")] // /proc
+#[test]
+fn self_restart_hands_its_waiter_the_clears_counted_at_its_claim() {
+    let state = tempfile::tempdir().unwrap();
+    write_member(state.path());
+    let restarts = state.path().join("loopherd/restarts");
+    fs::create_dir_all(&restarts).unwrap();
+    // The count is the file's length.
+    fs::write(restarts.join("lh-1.clears"), "...").unwrap();
+    let broker = start_broker(state.path());
+    let out = run(state.path(), &["report", "--kind", "handoff", "at step 3"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let out = run(state.path(), &["restart", "--self"]);
+
+    assert!(out.status.success(), "{out:?}");
+    let claim = restarts.join("lh-1.waiter.lock");
+    let holders = brokers::holders_of(&claim);
+    let [waiter] = holders[..] else {
+        panic!("not one waiter: {holders:?}");
+    };
+    let handed = b"LOOPHERD_RESTART_WAITER_CLEARS=3";
+    // Another process's environment is its parent's until its exec is done.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read(format!("/proc/{waiter}/environ"))
+        .unwrap()
+        .split(|b| *b == 0)
+        .any(|var| var == handed)
+    {
+        assert!(Instant::now() < deadline, "the waiter was handed no count");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::remove_file(state.path().join("loopherd/handoffs/lh-1/handoff.md")).unwrap();
+    while waiter_holds_its_claim(state.path()) {
+        assert!(Instant::now() < deadline, "the waiter never exited");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(broker);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiter_stops_on_a_clear_counted_since_the_count_it_was_handed() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let state = tempfile::tempdir().unwrap();
+    write_member(state.path());
+    let reports = state.path().join("loopherd/reports/lh-1");
+    fs::create_dir_all(&reports).unwrap();
+    let mailbox = reports.join("mailbox.jsonl");
+    fs::write(
+        &mailbox,
+        r#"{"at": "2026-11-01T09:00:00Z", "kind": "handoff", "text": "at step 3"}
+{"at": "2026-11-01T09:30:00Z", "kind": "stop", "crons": 0, "background": {"shells": 0, "subagents": 0, "other": 0}}
+"#,
+    )
+    .unwrap();
+    let bin = state.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let agents = r#"{"result": {"agents": [{"name": "lh-1", "pane_id": "w1:p1", "tab_id": "w1:t1", "agent_status": "idle"}]}}"#;
+    fakes::executable(
+        &bin.join("herdr"),
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"agent list\") echo '{agents}' ;;\n  *) exit 1 ;;\nesac\n"
+        ),
+    );
+    let restarts = state.path().join("loopherd/restarts");
+    fs::create_dir_all(&restarts).unwrap();
+    // One /clear counted after the claim, which read none, and before this waiter.
+    fs::write(restarts.join("lh-1.clears"), ".").unwrap();
+    let claim = File::create(restarts.join("lh-1.waiter.lock")).unwrap();
+    let fd = claim.as_raw_fd();
+    let mut wait = command(state.path(), &["restart-wait", "lh-1"]);
+    wait.env("LOOPHERD_RESTART_WAITER_FD", fd.to_string())
+        .env("LOOPHERD_RESTART_WAITER_CLEARS", "0")
+        .env("PATH", &bin)
+        .env_remove("HERDR_PANE_ID");
+    // SAFETY: fcntl is async-signal-safe.
+    unsafe {
+        wait.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        })
+    };
+
+    let out = wait.output().unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    let said = fs::read_to_string(&mailbox).unwrap();
+    assert!(
+        said.contains("another restart of lh-1 ended without using its handoff"),
+        "{said}"
+    );
+}
+
 /// The shepherd's handoff record naming pane w1:p1 and this test process as
 /// its Claude, a handoff written after it, the hooks in, and a config.toml
 /// with no `self_restart` key, so the switch is on by default.

@@ -4605,6 +4605,9 @@ fn run_restart(
 }
 
 const WAITER_FD: &str = "LOOPHERD_RESTART_WAITER_FD";
+/// The `/clear`s counted as a restart waiter's claim was taken. Passed beside
+/// the claim, not as an argument, which an older loopherd would refuse.
+const WAITER_CLEARS: &str = "LOOPHERD_RESTART_WAITER_CLEARS";
 const LAND_FD: &str = "LOOPHERD_LAND_WAITER_FD";
 
 fn run_restart_self(authority: &mut EmbeddedAuthority) -> Result<i32> {
@@ -4632,7 +4635,7 @@ fn arm_shepherd(authority: &EmbeddedAuthority, place: &shepherd_resume::Place) -
         &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-        |waiter| spawn_waiter(broker::Waiter::Restart(name), waiter),
+        |waiter| spawn_waiter(broker::Waiter::Restart { name, clears: None }, waiter),
     )
 }
 
@@ -4649,7 +4652,7 @@ fn arm_shepherd_at_stop(
         &shepherd_arming(authority, place, &switches),
         &mut watch::RealClock::start(),
         &mut notify,
-        |waiter| spawn_waiter(broker::Waiter::Restart(name), waiter),
+        |waiter| spawn_waiter(broker::Waiter::Restart { name, clears: None }, waiter),
     )
 }
 
@@ -4676,13 +4679,20 @@ fn shepherd_switches(config: &Path) -> Result<shepherd_restart::Switches> {
     })
 }
 
+fn hand_clears(command: &mut std::process::Command, clears: Option<u64>) {
+    match clears {
+        Some(clears) => command.env(WAITER_CLEARS, clears.to_string()),
+        None => command.env_remove(WAITER_CLEARS),
+    };
+}
+
 /// Starts `restart-wait <name>` detached, handing it `waiter`, and lets go of
 /// `waiter` once the waiter holds it, since a broker lives on: the claim
 /// lasts as long as the waiter runs, and no longer.
 #[cfg(windows)]
 fn spawn_waiter(waiter: broker::Waiter, claim: lock::Lock) -> Result<()> {
-    let name = match waiter {
-        broker::Waiter::Restart(name) => name,
+    let (name, clears) = match waiter {
+        broker::Waiter::Restart { name, clears } => (name, clears),
         broker::Waiter::Land { lead, pr, sha } => {
             let waiter = format!("{lead}'s land of PR {pr} at {sha}");
             return Err(platform::unsupported(&waiter).into());
@@ -4696,6 +4706,7 @@ fn spawn_waiter(waiter: broker::Waiter, claim: lock::Lock) -> Result<()> {
         .args(["restart-wait", name])
         .env(WAITER_FD, (waiter.as_raw_handle() as usize).to_string())
         .env_remove("HERDR_PANE_ID");
+    hand_clears(&mut command, clears);
     let child = process::spawn_detached_inheriting(&command, waiter.as_handle())
         .with_context(|| format!("start {} restart-wait", exe.display()))?;
     waiter
@@ -4715,7 +4726,10 @@ fn spawn_waiter(waiter: broker::Waiter, claim: lock::Lock) -> Result<()> {
     let exe = broker::runnable_exe()?;
     let mut command = std::process::Command::new(&exe);
     let (args, fd_env) = match waiter {
-        broker::Waiter::Restart(name) => (vec!["restart-wait".to_string(), name.into()], WAITER_FD),
+        broker::Waiter::Restart { name, clears } => {
+            hand_clears(&mut command, clears);
+            (vec!["restart-wait".to_string(), name.into()], WAITER_FD)
+        }
         broker::Waiter::Land { lead, pr, sha } => (
             vec!["land-wait".into(), lead.into(), pr.to_string(), sha.into()],
             LAND_FD,
@@ -4938,6 +4952,10 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
         .context("restart-wait runs only from `loopherd restart --self`, which holds its claim")?;
+    // Unset when a broker on an older loopherd started this.
+    let clears = std::env::var(WAITER_CLEARS)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
     #[cfg(windows)]
     stop_signal::ignore_on_a_console_of_its_own()?;
     let mut authority = authority?;
@@ -4977,6 +4995,7 @@ fn run_restart_wait(authority: Result<EmbeddedAuthority>, name: &str) -> Result<
         &CliHerdr,
         authority.ledger_mut(),
         &req,
+        clears,
         restart::SELF_RESTART_TIMEOUT,
         Duration::from_secs(2),
     )?;
@@ -8950,7 +8969,11 @@ mod tests {
                 let file = std::fs::File::create(claim).unwrap();
                 let waiter = lock::Lock::try_take(file).unwrap().unwrap();
                 // The waiter is this test binary, which runs no test named "restart-wait".
-                spawn_waiter(broker::Waiter::Restart("no-such-test"), waiter).unwrap();
+                let started = broker::Waiter::Restart {
+                    name: "no-such-test",
+                    clears: None,
+                };
+                spawn_waiter(started, waiter).unwrap();
             }
             spawning.store(false, Ordering::SeqCst);
             forker.join().unwrap()

@@ -443,7 +443,7 @@ enum Refusal {
     /// Another restart of the member holds its lock.
     Busy(String),
     NoHandoff(String),
-    /// Another restart may have sent `/clear` since the waiter began.
+    /// Another restart may have sent `/clear` since the waiter's claim was taken.
     Cleared(String),
     /// Blocked, unfinished or missing in herdr: may pass on a later try.
     NotReady(String),
@@ -474,15 +474,18 @@ pub enum Waited {
 /// since its handoff, then runs the restart with every non-forced check. Gives
 /// up after `give_up`, on a failed restart, or on any error, with a note in
 /// its mailbox; exits quietly once another restart has used the handoff.
+/// `clears_before` is [`Scheduled::clears`]; without one, as from an older
+/// loopherd, the waiter counts from its own start.
 pub fn wait_then_restart(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
     req: &RestartRequest,
+    clears_before: Option<u64>,
     give_up: Duration,
     every: Duration,
 ) -> Result<Waited> {
     let pause = || std::thread::sleep(every);
-    wait_paced(herdr, ledger, req, give_up, &pause, &|| {})
+    wait_paced(herdr, ledger, req, clears_before, give_up, &pause, &|| {})
 }
 
 /// [`wait_then_restart`], calling `pause` between polls and `between_reads`
@@ -491,6 +494,7 @@ fn wait_paced(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
     req: &RestartRequest,
+    clears_before: Option<u64>,
     give_up: Duration,
     pause: &dyn Fn(),
     between_reads: &dyn Fn(),
@@ -502,7 +506,15 @@ fn wait_paced(
         own_lineage: &[],
         ..*req
     };
-    match poll_then_restart(herdr, ledger, &req, give_up, pause, between_reads) {
+    match poll_then_restart(
+        herdr,
+        ledger,
+        &req,
+        clears_before,
+        give_up,
+        pause,
+        between_reads,
+    ) {
         Ok(Ok(waited)) => Ok(waited),
         Ok(Err(why)) => gave_up(&req, why),
         Err(e) => gave_up(&req, format!("self-restart failed: {e:#}")),
@@ -514,6 +526,7 @@ fn poll_then_restart(
     herdr: &dyn Herdr,
     ledger: &mut dyn Ledger,
     req: &RestartRequest,
+    clears_before: Option<u64>,
     give_up: Duration,
     pause: &dyn Fn(),
     between_reads: &dyn Fn(),
@@ -524,7 +537,10 @@ fn poll_then_restart(
     // Room for a running restart to settle before the waiter stops on it.
     let busy_deadline = deadline + 2 * req.settle_timeout;
     let mut saw_busy = false;
-    let clears_before = clears_sent(req.state, name)?;
+    let clears_before = match clears_before {
+        Some(claimed) => claimed,
+        None => clears_sent(req.state, name)?,
+    };
     let gave_up = |waiting: &str| {
         format!(
             "self-restart gave up after {}: {waiting}. Its handoff is still in place; run loopherd restart {name} once it's finished.",
@@ -613,10 +629,12 @@ fn poll_then_restart(
 
 /// Why a waiter stops once another restart left `name`'s handoff in place.
 fn handoff_unused(name: &str) -> String {
+    let quoted = quote(name);
     format!(
         "self-restart stopped: another restart of {name} ended without using its handoff, \
-         and may have sent /clear. Check its pane, then run loopherd restart {name} or \
-         send the resume prompt it printed."
+         and may have sent /clear. Its handoff is still in place. If its pane shows a cleared \
+         session, run loopherd restart --resume-prompt-only {quoted}; if not, run loopherd restart \
+         {quoted} once it's finished."
     )
 }
 
@@ -645,6 +663,9 @@ fn gave_up(req: &RestartRequest, text: String) -> Result<Waited> {
 pub struct Scheduled {
     pub name: String,
     pub waiter: Lock,
+    /// The `/clear`s counted as the claim was taken. A restart that counts one
+    /// after that, even before the waiter runs, stops the waiter.
+    pub clears: u64,
     pub message: String,
 }
 
@@ -709,6 +730,8 @@ pub fn schedule_member(
         ),
         SinceHandoff::NotStopped => {}
     }
+    // Read first, so none counted while the claim is taken is missed.
+    let clears = clears_sent(state, &name)?;
     let waiter = take(state, &name, "waiter")?
         .ok_or_else(|| anyhow!("{name} already has a restart waiting for its stop"))?;
     let message = format!(
@@ -719,6 +742,7 @@ pub fn schedule_member(
     Ok(Scheduled {
         name,
         waiter,
+        clears,
         message,
     })
 }
@@ -1120,6 +1144,8 @@ mod tests {
         native_windows: bool,
         procs: crate::process::FakeProcs,
         resume_only: std::sync::atomic::AtomicBool,
+        /// The `/clear` count `restart --self` hands its waiter, if it does.
+        claimed_clears: Option<u64>,
         /// The session `claude agents` lists as running in the background.
         background: Option<&'static str>,
     }
@@ -1144,6 +1170,7 @@ mod tests {
                 native_windows: false,
                 procs: crate::process::FakeProcs::pane(),
                 resume_only: Default::default(),
+                claimed_clears: None,
                 background: None,
             }
         }
@@ -1373,6 +1400,7 @@ mod tests {
                 &self.herdr,
                 &mut ledger,
                 &req,
+                self.claimed_clears,
                 give_up,
                 pause,
                 between_reads,
@@ -4382,6 +4410,109 @@ mod tests {
         };
         let waited = w.wait_with(Duration::from_secs(5), false, Some(&forced));
         assert_stopped_on_the_other_clear(&w, waited);
+    }
+
+    #[test]
+    fn a_clear_counted_between_the_claim_and_the_waiter_s_start_leaves_it_sending_no_second() {
+        let mut w = World::new();
+        w.put(Body::Handoff { text: "h".into() });
+        let scheduled = schedule(&w, Some("w1:p1")).unwrap();
+        let (timed_out, _) = w.restart(true, false);
+        timed_out.unwrap_err();
+        w.stop(0, None);
+        w.claimed_clears = Some(scheduled.clears);
+
+        let waited = w.wait(Duration::from_secs(5));
+
+        assert_stopped_on_the_other_clear(&w, waited);
+    }
+
+    #[test]
+    fn a_clear_counted_before_the_claim_doesnt_stop_the_waiter() {
+        let mut w = World::new();
+        drop(take(w.state.path(), "lh-1", "restart").unwrap());
+        count_clear(w.state.path(), "lh-1").unwrap();
+        w.put(Body::Handoff { text: "h".into() });
+        w.claimed_clears = Some(schedule(&w, Some("w1:p1")).unwrap().clears);
+        w.stop(0, None);
+
+        let waited = w.wait(Duration::from_secs(5));
+
+        assert!(matches!(waited.unwrap(), Waited::Restarted));
+    }
+
+    #[test]
+    fn a_restart_that_worked_just_before_the_waiter_s_own_leaves_it_exiting_without_a_note() {
+        let w = World::new();
+        w.handed_off();
+        // Past the waiter's own checks, so it never finds the lock busy or the handoff gone.
+        let other = || {
+            let (restarted, _) = w.restart(false, true);
+            restarted.unwrap();
+        };
+
+        let waited = w.wait_with(Duration::from_secs(5), false, Some(&other));
+
+        assert!(matches!(waited.unwrap(), Waited::RestartedElsewhere));
+        assert_eq!(w.herdr.prompts().len(), 2);
+        assert!(w.notes().is_empty(), "{:?}", w.notes());
+    }
+
+    #[test]
+    fn the_note_on_an_unused_handoff_names_steps_that_work_however_that_restart_ended() {
+        let timed_out = |w: &mut World| {
+            w.restart(false, false).0.unwrap_err();
+        };
+        // Killed once its /clear was sent, while it waited for the new session.
+        let killed = |w: &mut World| {
+            drop(take(w.state.path(), "lh-1", "restart").unwrap());
+            count_clear(w.state.path(), "lh-1").unwrap();
+            FileMailboxes::in_state(w.state.path())
+                .marks()
+                .write("lh-1", CLEAR_SENT, "old")
+                .unwrap();
+        };
+        let prompt_failed = |w: &mut World| {
+            w.herdr.fail_prompt = true;
+            w.restart(false, true).0.unwrap_err();
+            w.herdr.fail_prompt = false;
+        };
+        type Ended<'a> = &'a dyn Fn(&mut World);
+        let cases: [(&str, Ended); 3] = [
+            ("timed out", &timed_out),
+            ("killed", &killed),
+            ("prompt failed", &prompt_failed),
+        ];
+        for (case, ended) in cases {
+            for cleared in [true, false] {
+                let mut w = World::new();
+                handed_off_in_old(&w);
+                w.claimed_clears = Some(0);
+                ended(&mut w);
+                let waited = w.wait(Duration::from_secs(5)).unwrap();
+                assert!(matches!(waited, Waited::GaveUp), "{case}");
+                assert_eq!(
+                    w.notes(),
+                    [
+                        "self-restart stopped: another restart of lh-1 ended without using its \
+                         handoff, and may have sent /clear. Its handoff is still in place. If its \
+                         pane shows a cleared session, run loopherd restart --resume-prompt-only \
+                         'lh-1'; if not, run loopherd restart 'lh-1' once it's finished."
+                    ],
+                    "{case}"
+                );
+
+                let step = match cleared {
+                    true => {
+                        session_starts(&w, "clear", "new");
+                        resume_only(&w, false, "new")
+                    }
+                    false => w.restart(false, true).0,
+                };
+
+                assert!(step.is_ok(), "{case}, cleared {cleared}: {step:?}");
+            }
+        }
     }
 
     #[test]

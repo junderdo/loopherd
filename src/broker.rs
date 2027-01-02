@@ -308,8 +308,9 @@ pub type Backgrounded = fn(&str, &Path) -> Option<String>;
 /// A detached waiter a broker or the shepherd starts.
 #[derive(Debug, Clone, Copy)]
 pub enum Waiter<'a> {
-    /// `restart-wait` for the member or shepherd named.
-    Restart(&'a str),
+    /// `restart-wait` for the member or shepherd named, with a member's
+    /// [`Scheduled::clears`](crate::restart::Scheduled::clears).
+    Restart { name: &'a str, clears: Option<u64> },
     /// `land-wait` for a lead's land of a PR.
     Land {
         lead: &'a str,
@@ -704,7 +705,11 @@ impl Op {
                         ctx.handoffs,
                     )?,
                 };
-                (ctx.spawn_waiter)(Waiter::Restart(&scheduled.name), scheduled.waiter)?;
+                let waiter = Waiter::Restart {
+                    name: &scheduled.name,
+                    clears: Some(scheduled.clears),
+                };
+                (ctx.spawn_waiter)(waiter, scheduled.waiter)?;
                 sink.out(&scheduled.message);
                 Ok(0)
             }
