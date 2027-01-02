@@ -3602,6 +3602,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
         &paired(&running, dir.path(), Some("alice"), "phone"),
     );
     let owner = client(&running, TOKEN);
+    log.append("alpha", "w-1", json!({"kind": "note"})).unwrap();
     let host_verbs = [
         "member_set",
         "member_removed",
@@ -3638,7 +3639,7 @@ fn an_operator_sends_its_verbs_and_the_host_verbs_and_any_other_verb_is_refused_
             "{verb}: {refused:?}"
         );
     }
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 17);
+    assert_eq!(log.read_after("alpha", 1).unwrap().len(), 17);
     assert!(
         owner
             .append("alpha", "own-stub", request("stub_shape"))
@@ -4790,7 +4791,8 @@ fn a_follower_overtaken_by_compaction_restarts_from_a_snapshot_and_follows_on() 
     assert_eq!(followed_through(&mut follower, 5), [5]);
 }
 
-/// Sends a resume whose follow opens once `done` answers it at seq 3 and the log is compacted `through`.
+/// Sends a resume, at seq 2, whose follow opens once `done` answers it at seq 4 and the log is
+/// compacted `through`.
 fn send_overtaken_by_compaction(
     done: Value,
     through: u64,
@@ -4798,9 +4800,10 @@ fn send_overtaken_by_compaction(
 ) -> anyhow::Result<crate::host_loop::requests::Done> {
     let dir = TempDir::new().unwrap();
     let (log, running) = served_log(dir.path());
+    log.append("alpha", "w-1", json!({"kind": "note"})).unwrap();
     let laptop = client(&running, TOKEN);
     let follow = |herd: &str, cursor: u64| {
-        log.append(herd, "w-1", json!({"kind": "note"})).unwrap();
+        log.append(herd, "w-2", json!({"kind": "note"})).unwrap();
         log.append(herd, "authority:done-1", done.clone()).unwrap();
         log.compact(herd, through).unwrap();
         Box::new(laptop.follow(herd, cursor)) as Box<dyn Follow>
@@ -4810,21 +4813,21 @@ fn send_overtaken_by_compaction(
 }
 
 fn resumed() -> Value {
-    json!({"kind": "request.done", "request": 1, "verb": "resume", "code": 0, "message": "resumed alpha"})
+    json!({"kind": "request.done", "request": 2, "verb": "resume", "code": 0, "message": "resumed alpha"})
 }
 
 #[test]
 fn a_sender_overtaken_by_compaction_reads_its_answer_from_the_events_left() {
-    let done = send_overtaken_by_compaction(resumed(), 2, Duration::from_secs(2)).unwrap();
+    let done = send_overtaken_by_compaction(resumed(), 3, Duration::from_secs(2)).unwrap();
     assert_eq!((done.code, done.message.as_str()), (0, "resumed alpha"));
 }
 
 #[test]
 fn a_sender_whose_answer_was_compacted_says_it_may_have_been_dropped() {
-    let error = send_overtaken_by_compaction(resumed(), 3, Duration::from_millis(500))
+    let error = send_overtaken_by_compaction(resumed(), 4, Duration::from_millis(500))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("request 1"), "{error}");
+    assert!(error.contains("request 2"), "{error}");
     assert!(error.contains("compacted"), "{error}");
 }
 
@@ -4857,6 +4860,7 @@ fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in
         &running,
         &paired(&running, dir.path(), Some("alice"), "phone"),
     );
+    log.append("alpha", "w-1", json!({"kind": "note"})).unwrap();
     let mut forged = request("tell");
     forged["actor"] = json!({"person": "p-owner", "device": "laptop"});
     phone.append("alpha", "phone-1", forged).unwrap();
@@ -4873,7 +4877,7 @@ fn serve_stamps_each_request_with_its_tokens_person_and_device_over_any_actor_in
         .id
         .clone();
     let bodies: Vec<Value> = log
-        .read_after("alpha", 0)
+        .read_after("alpha", 1)
         .unwrap()
         .into_iter()
         .map(|e| e.body)
@@ -6232,19 +6236,20 @@ fn the_authoritys_own_device_may_send_a_request_but_never_answer_one() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
     let (log, _running) = served_log(dir.path());
+    log.append("alpha", "w-1", json!({"kind": "note"})).unwrap();
     let local = super::local(dir.path()).unwrap();
     let resume = json!({"kind": "request", "verb": "resume"});
     let sent = local.log.append("alpha", "desk-1", resume).unwrap();
-    let done = json!({"kind": "request.done", "request": 1, "code": 0, "message": "resumed"});
+    let done = json!({"kind": "request.done", "request": 2, "code": 0, "message": "resumed"});
 
     let answered = local.log.append("alpha", "desk-2", done);
 
-    assert_eq!(sent, Appended::New(1));
+    assert_eq!(sent, Appended::New(2));
     assert!(
         matches!(&answered, Err(LogError::Transport(m)) if m.starts_with("forbidden: desk is the authority's own name")),
         "{answered:?}"
     );
-    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 2);
 }
 
 const ADDRESSED_HERD: &str = r#"
