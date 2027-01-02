@@ -2000,10 +2000,18 @@ fn assert_stays_private_after(cut: std::sync::Arc<Cut>, at_once: bool) {
         assert!(log.contains("herd.removed"), "{log}");
         assert!(log.contains("ledger.member_removed"), "{log}");
         assert!(!log.contains("secret-client"), "{log}");
+        let begun = laptop.state().join("authority/removing.json");
+        let kept = std::fs::read_to_string(&begun).unwrap();
+        assert!(kept.contains("alpha"), "{kept}");
 
         writable(0o755);
         let said = host_saying(&laptop, "one by one");
         assert!(said.contains("`loopherd herd share alpha`"), "{said}");
+        let start = Instant::now();
+        while begun.exists() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it's still kept");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_secs(3));
         assert!(!config_of(&laptop).contains("alpha = true"));
         assert!(!logged(&desktop, "alpha").contains("secret-client"));
@@ -2085,6 +2093,7 @@ fn a_feed_while_a_removal_hasnt_landed_tells_the_authority_nothing_of_the_new_he
     assert!(cut.was_made(), "{said}");
     feeds(1);
     drop(hosting);
+    assert!(laptop.state().join("authority/removing.json").exists());
     // With no host, and beside one that began nothing itself.
     feeds(2);
     let (_hosting, _) = hosting_until(&laptop, KEEPS_URL);

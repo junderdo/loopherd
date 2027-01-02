@@ -417,7 +417,10 @@ impl OwnHerds {
         let file = crate::config::read(&self.config.join("config.toml"))?;
         match file.authority {
             Some(AuthoritySetting::Hosts(url)) => {
-                let shared = self.whose(&url, herd)? == Whose::Own;
+                let shared = match self.whose(&url, herd)? {
+                    Whose::CantTell => return Err(requests::cant_tell(herd)),
+                    whose => whose == Whose::Own,
+                };
                 self.keep_told(&url, herd, shared);
                 Ok(shared)
             }
@@ -503,7 +506,7 @@ impl OwnHerds {
     }
 
     /// Whose `herd` is on the authority at `url`, on the old `[authority]
-    /// url`. Fails when it can't be told.
+    /// url`. Fails when the authority can't say, of this herd or of any.
     fn whose(&self, url: &str, herd: &str) -> Result<Whose> {
         if self.removal_begun(url, herd)? {
             return Ok(Whose::Nobodys);
@@ -547,7 +550,6 @@ impl OwnHerds {
         }
         match &hosted.listed {
             Ok(_) => match hosted.whose.get(herd) {
-                Some((_, Whose::CantTell)) => Err(requests::cant_tell(herd)),
                 Some((_, whose)) => Ok(whose.clone()),
                 None => Ok(Whose::Nobodys),
             },
@@ -635,18 +637,23 @@ impl Reserve for OwnHerds {
         };
         let grants = Grants::new(&self.state, &url);
         let host_runs = crate::host_loop::host_running(&self.state)?;
+        let mut untold = None;
         if old_form {
             // Known here, so whether the authority answers is no matter.
             if self.removal_begun(&url, herd)? {
                 return Ok((Reserved::Granted, CheckedBy::Authority));
             }
-            if self.known_down(true).is_none() && self.is_private(&url, herd, &grants)? {
-                return Ok((Reserved::Granted, CheckedBy::Authority));
+            if self.known_down(true).is_none() {
+                match self.is_private(&url, herd, &grants)? {
+                    Ok(true) => return Ok((Reserved::Granted, CheckedBy::Authority)),
+                    Ok(false) => {}
+                    Err(why) => untold = Some(why),
+                }
             }
         } else if !host_runs {
             self.refuse_moved(herd, &grants)?;
         }
-        let why = match self.known_down(host_runs) {
+        let why = match untold.or_else(|| self.known_down(host_runs)) {
             Some(why) => why,
             None => match self.through_authority(herd, member, card)? {
                 Ok(reserved) => return Ok((reserved, CheckedBy::Authority)),
@@ -685,19 +692,20 @@ impl OwnHerds {
     /// Whether `herd` is private on the old `[authority] url`, whose file
     /// doesn't say: only the authority tells. While it can't, this is false
     /// and only a full record lets a feed go on (D510 item 7). Fails for a
-    /// herd published from here that another machine publishes now.
-    fn is_private(&self, url: &str, herd: &str, grants: &Grants) -> Result<bool> {
+    /// herd published from here that another machine publishes now. The inner
+    /// error is why it can't be told of `herd` alone: the authority isn't down.
+    fn is_private(&self, url: &str, herd: &str, grants: &Grants) -> Result<Result<bool, String>> {
         match self.whose(url, herd) {
-            Ok(Whose::Own) => Ok(false),
+            Ok(Whose::Own) => Ok(Ok(false)),
             Ok(Whose::Another(device)) if grants.has(herd)? => {
                 grants.doubt(herd)?;
                 Err(moved(&device, herd))
             }
-            Ok(Whose::Another(_) | Whose::Nobodys) => Ok(true),
-            Ok(Whose::CantTell) => Ok(false),
+            Ok(Whose::Another(_) | Whose::Nobodys) => Ok(Ok(true)),
+            Ok(Whose::CantTell) => Ok(Err(unasked(&requests::cant_tell(herd)))),
             Err(e) => {
                 *self.down.lock().unwrap() = Some((Instant::now(), unasked(&e)));
-                Ok(false)
+                Ok(Ok(false))
             }
         }
     }

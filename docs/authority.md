@@ -1247,8 +1247,9 @@ authority counts only once it has held still for two seconds. Until then:
   no names on the authority.
 - A herd whose log the authority can't give, or whose log was compacted until it
   no longer says who published the herd, holds back the rewrite but no other
-  herd: it is neither published anew nor made private, and the host says which
-  one and why. If the log never says again, write the new form yourself, as
+  herd: it is neither published anew nor made private, and the host names each
+  and says why. One the log no longer names a publisher of stops being published
+  too, and isn't removed, as another machine may have taken it over. If the log never says again, write the new form yourself, as
   above, with each herd to share as `<herd> = true` under `[shared]`. A herd
   that isn't defined here and whose log no longer says it is left there, and the
   host names it.
@@ -1268,6 +1269,12 @@ authority counts only once it has held still for two seconds. Until then:
   on this machine before that, as when `grants.json` can't be read, begins none.
   The host keeps the removals it began in `removing.json` in the state dir's
   `authority` folder, until `config.toml` has the new form.
+- **An unreadable removing.json** stops the host from publishing and every feed,
+  and the warning names the file. If no herd here was made under the name of one
+  whose file you deleted, delete `removing.json`: the host begins those removals
+  again. Otherwise it would take the new herd for the old one and publish it, so
+  write the new form yourself, as above, without that herd under `[shared]`; the
+  old one then stays on the authority.
 - `herd share` refuses.
 
 ### What the host does

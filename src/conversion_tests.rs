@@ -469,3 +469,126 @@ fn a_herd_another_machine_took_over_stops_the_feed_until_the_conversion_which_na
     assert!(said.contains("is private"), "{said}");
     assert_eq!(reserve().unwrap(), Reserved::Granted);
 }
+
+#[test]
+fn a_herd_another_machine_may_have_taken_over_before_a_compaction_is_neither_removed_nor_shared() {
+    for gone in [true, false] {
+        let desk = Desk::publishing(&["alpha", "beta"]);
+        desk.log.unreadable.lock().unwrap().insert("beta".into());
+        let mut host = desk.host();
+        host.fails();
+        assert_eq!(host.published(), ["alpha"]);
+
+        // Never read here.
+        desk.logged("alpha", "laptop-sync-90", defined());
+        let head = desk.log.inner.snapshot("alpha").unwrap().cursor;
+        desk.log.inner.compact("alpha", head).unwrap();
+        desk.log.unreadable.lock().unwrap().clear();
+        if gone {
+            desk.delete("alpha");
+            assert_eq!(host.shares(), "beta = true");
+            assert!(host.said().contains("alpha is left on"), "{}", host.said());
+        } else {
+            for _ in 0..2 {
+                let why = host.fails();
+                assert!(why.contains("can't tell who publishes alpha"), "{why}");
+                assert_eq!(host.published(), ["beta"]);
+            }
+        }
+
+        let state = desk.log.inner.snapshot("alpha").unwrap();
+        assert_eq!((state.state["herd"].is_null(), state.cursor), (false, head));
+    }
+}
+
+#[test]
+fn a_herd_taken_over_and_compacted_as_its_removal_is_about_to_be_sent_isnt_removed() {
+    let desk = Desk::publishing(&["alpha"]);
+    let mut host = desk.host();
+    desk.delete("alpha");
+    let device = Writer::Device("desk".into());
+    let authority = EmbeddedAuthority::new(desk.dir.path(), Some(desk.dir.path()));
+    let known = host.conversion.publishers.clone();
+    assert!(!known.others(&device, &desk.log, "alpha").unwrap());
+    desk.logged("alpha", "laptop-sync-90", defined());
+    let head = desk.log.inner.snapshot("alpha").unwrap().cursor;
+    desk.log.inner.compact("alpha", head).unwrap();
+
+    let removed = Mirror::new(&authority, &desk.log, desk.dir.path(), device)
+        .knowing(known)
+        .publish_removed("alpha", 1);
+
+    let why = format!("{:#}", removed.unwrap_err());
+    assert!(why.contains("can't tell who publishes alpha"), "{why}");
+    assert_eq!(desk.log.inner.snapshot("alpha").unwrap().cursor, head);
+    assert_eq!(host.shares(), "");
+}
+
+#[test]
+fn a_removal_that_couldnt_be_kept_as_begun_costs_no_grants() {
+    let desk = Desk::publishing(&["alpha"]);
+    let grant = json!({"card": "1", "host": "desk", "at": "2026-12-01T10:00:00Z"});
+    let kept = json!({"url": desk.pairing.url, "herds": {"alpha": {"pr-1": grant}}});
+    std::fs::write(desk.grants(), kept.to_string()).unwrap();
+    let file = desk.dir.path().join("authority/removing.json");
+    desk.delete("alpha");
+    // Made unwritable once it was read.
+    let blocked = file.clone();
+    let block = move || std::fs::create_dir_all(&blocked).unwrap();
+    *desk.log.at_read.lock().unwrap() = Some(("alpha".into(), Box::new(block)));
+    let mut host = desk.host();
+
+    let why = host.fails();
+
+    assert!(why.contains("removing.json"), "{why}");
+    let now = std::fs::read_to_string(desk.grants()).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&now).unwrap(), kept);
+}
+
+#[test]
+fn an_unreadable_record_of_begun_removals_says_what_to_do() {
+    let desk = Desk::publishing(&["alpha"]);
+    std::fs::write(desk.dir.path().join("authority/removing.json"), "").unwrap();
+
+    let why = desk.host().fails();
+
+    assert!(why.contains("removing.json"), "{why}");
+    assert!(
+        why.contains("delete it") && why.contains("docs/authority.md"),
+        "{why}"
+    );
+}
+
+#[test]
+fn every_herd_that_holds_back_the_conversion_is_named() {
+    let desk = Desk::publishing(&["alpha", "beta"]);
+    let herds = ["alpha".to_string(), "beta".to_string()];
+    desk.log.unreadable.lock().unwrap().extend(herds);
+
+    let why = desk.host().fails();
+
+    assert!(why.contains("alpha") && why.contains("beta"), "{why}");
+}
+
+#[test]
+fn a_herd_whose_publisher_cant_be_told_doesnt_stop_a_private_ones_feed() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let _remote = RemoteAuthority::hosting_log(dir.path(), cloud_people(), "p-dana", log.clone());
+    log.append("alpha", "desk-adopt-1", defined()).unwrap();
+    let resume = json!({"kind": "request", "verb": "resume"});
+    log.append("alpha", "phone-1", resume).unwrap();
+    log.compact("alpha", 1).unwrap();
+    let own = OwnHerds::new(dir.path().into(), dir.path().into(), "desk".into());
+    // Without a host neither is asked about, as no name could be granted.
+    let _lock = crate::host_loop::take_host_lock(dir.path()).unwrap();
+    let pairing = serve::joined(dir.path()).unwrap();
+    let sharing = sharing_of(&paths_in(dir.path()), &pairing);
+    let _told = share::HostFile::write(&sharing).unwrap();
+
+    let stopped = own.reserve("alpha", "pr-1", "1").unwrap_err().to_string();
+    assert!(stopped.contains("no full record"), "{stopped}");
+
+    let (reserved, _) = own.reserve("gamma", "pr-2", "2").unwrap();
+    assert_eq!(reserved, Reserved::Granted);
+}

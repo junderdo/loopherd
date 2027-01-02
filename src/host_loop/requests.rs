@@ -1795,14 +1795,15 @@ pub fn whose(
         return Ok(Whose::Nobodys);
     }
     let known = publishers.read(log, herd)?;
-    if known.publisher.is_none() && !known.dropped {
+    if known.publisher.is_none() && !known.unnamed {
         return Ok(Whose::Nobodys);
     }
     if log.snapshot(herd)?.state["herd"].is_null() {
         return Ok(Whose::Nobodys);
     }
     Ok(match known.publisher {
-        None => Whose::CantTell,
+        _ if known.unnamed => Whose::CantTell,
+        None => Whose::Nobodys,
         Some(publisher) if publisher == *writer => Whose::Own,
         Some(Writer::Device(device)) => Whose::Another(device),
         Some(Writer::Authority) => Whose::Another("the authority itself".into()),
@@ -1818,9 +1819,11 @@ pub fn half_removed(
     herd: &str,
 ) -> Result<bool, LogError> {
     let state = log.snapshot(herd)?.state;
-    Ok(state["herd"].is_null()
-        && !crate::herd_state::removal(&state).is_empty()
-        && publishers.last(log, herd)?.as_ref() == Some(writer))
+    if !state["herd"].is_null() || crate::herd_state::removal(&state).is_empty() {
+        return Ok(false);
+    }
+    let known = publishers.read(log, herd)?;
+    Ok(!known.unnamed && known.publisher.as_ref() == Some(writer))
 }
 
 /// As [`last_publisher`], as of the event `through`.
@@ -1849,8 +1852,9 @@ pub struct LastPublishers(Arc<Mutex<BTreeMap<String, LastKnown>>>);
 struct LastKnown {
     cursor: u64,
     publisher: Option<Writer>,
-    /// Whether compaction dropped events before they were read.
-    dropped: bool,
+    /// Whether compaction dropped events before they were read and none since
+    /// names a publisher, so that `publisher` may be another's by now.
+    unnamed: bool,
 }
 
 impl LastPublishers {
@@ -1871,7 +1875,7 @@ impl LastPublishers {
         }
         let events = match events {
             Err(LogError::CursorCompacted { compacted, .. }) => {
-                known.dropped = true;
+                known.unnamed = true;
                 known.cursor = compacted;
                 log.read_after(herd, compacted)
             }
@@ -1887,6 +1891,7 @@ impl LastPublishers {
         let mut newest_first = events.iter().rev();
         if let Some(publisher) = newest_first.find_map(|e| Writer::publishing(&e.write_id)) {
             known.publisher = Some(publisher);
+            known.unnamed = false;
         }
         all.insert(herd.into(), known.clone());
         Ok(known)
@@ -1920,6 +1925,13 @@ impl LastPublishers {
     /// defined here, the only kind that can turn from another's into this writer's.
     pub fn forget(&self, herd: &str) {
         self.0.lock().unwrap().remove(herd);
+    }
+
+    /// Whether `herd`, as last read, had a publisher that another may have
+    /// replaced since, in events compaction dropped before they were read.
+    pub fn may_have_moved(&self, herd: &str) -> bool {
+        let known = self.0.lock().unwrap();
+        (known.get(herd)).is_some_and(|known| known.unnamed && known.publisher.is_some())
     }
 
     /// Whether `writer` was the last to publish `herd` when last asked.

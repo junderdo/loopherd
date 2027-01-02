@@ -7376,8 +7376,9 @@ impl<'a> Conversion<'a> {
         if let Err(e) = self.publish_removals(pairing, log, &removed) {
             return not(e);
         }
-        if let Some(why) = untold.into_values().next() {
-            return not(why);
+        if !untold.is_empty() {
+            let each = untold.values().map(|why| format!("{why:#}"));
+            return not(anyhow!(each.collect::<Vec<_>>().join("; ")));
         }
         // Telling the authority may take long, and a listed herd outlives its file.
         let defined = match self.paths.definitions.names() {
@@ -7471,6 +7472,8 @@ impl<'a> Conversion<'a> {
                     continue;
                 }
                 requests::Whose::CantTell => {
+                    // Another machine may publish it by now.
+                    self.hosting.forget(herd);
                     (told.untold).insert(herd.clone(), requests::cant_tell(herd));
                     continue;
                 }
@@ -7552,14 +7555,17 @@ impl<'a> Conversion<'a> {
         // What can fail on this machine alone comes first, as nothing is begun then.
         let grants = self.grants()?;
         for herd in &gone {
-            self.hosting.forget(herd);
-            // A herd made under its name is private, and holds none of its names.
-            grants.leave_out(herd)?;
+            grants.has(herd)?;
         }
         // All of them before anything is sent: the first event removes a herd
         // there even if its answer is lost, and one that fails ends this try.
         self.begun.add(&gone)?;
         self.removing.extend(gone.iter().cloned());
+        for herd in &gone {
+            self.hosting.forget(herd);
+            // A herd made under its name is private, and holds none of its names.
+            grants.leave_out(herd)?;
+        }
         let named = gone.join(", ");
         for herd in &gone {
             mirror.publish_removed(herd, 1).with_context(|| {

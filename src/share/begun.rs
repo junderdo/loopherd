@@ -30,7 +30,13 @@ impl Begun {
     }
 
     pub fn herds(&self) -> Result<BTreeSet<String>> {
-        let read = || format!("read {}", self.path.display());
+        let read = || {
+            format!(
+                "read {}, which keeps the removals begun; docs/authority.md says when to delete it, \
+                 and when to write config.toml yourself (\"An unreadable removing.json\")",
+                self.path.display()
+            )
+        };
         let kept: Kept = match std::fs::read_to_string(&self.path) {
             Ok(text) => serde_json::from_str(&text).with_context(read)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Kept::default(),
