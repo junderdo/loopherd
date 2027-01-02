@@ -575,18 +575,9 @@ fn unjudged_lead(runs: &Runs, lead: &AgentRecord) -> Option<(String, String)> {
                 "run loopherd doctor from your own shell".into(),
             ));
         }
+        // Whatever its pane runs, no hook has claimed it, and a revive gets it claimed.
         (_, None) => "no Claude process is claimed for it".to_string(),
-        (PaneSight::Unread, Some(p)) => {
-            return Some((
-                format!(
-                    "herdr lists it running, but its claimed Claude, pid {}, isn't seen from \
-                     here, and herdr didn't say what its pane runs",
-                    p.pid
-                ),
-                "run loopherd doctor again from your own shell".into(),
-            ));
-        }
-        (PaneSight::Shown(foreground), Some(p)) => {
+        (PaneSight::Shown(foreground), Some(p)) if !foreground.is_empty() => {
             let runs_claude = |&pid: &u32| crate::process::runs_claude(runs.procs, pid);
             if !foreground.iter().any(runs_claude) {
                 return None;
@@ -595,6 +586,17 @@ fn unjudged_lead(runs: &Runs, lead: &AgentRecord) -> Option<(String, String)> {
                 "its claimed Claude, pid {}, has ended and another runs in its pane",
                 p.pid
             )
+        }
+        // A pane at its prompt lists its shell, so one listing nothing wasn't read.
+        (PaneSight::Shown(_) | PaneSight::Unread, Some(p)) => {
+            return Some((
+                format!(
+                    "herdr lists it running, but its claimed Claude, pid {}, isn't seen from \
+                     here, and herdr didn't say what its pane runs",
+                    p.pid
+                ),
+                "run loopherd doctor again from your own shell".into(),
+            ));
         }
     };
     Some((
@@ -6769,6 +6771,46 @@ mod tests {
     }
 
     #[test]
+    fn a_claimed_lead_whose_visible_pane_lists_no_process_warns_that_doctor_cant_tell() {
+        let m = machine(&ALL);
+        let (_, herdr) = unseen_lead(&m, 20, &[]);
+
+        assert_eq!(
+            launch_problems(&m, &herdr),
+            [
+                "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+                 running, but its claimed Claude, pid 77, isn't seen from here, and herdr didn't \
+                 say what its pane runs; fix: run loopherd doctor again from your own shell"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unclaimed_lead_warns_naming_revive_when_herdr_wont_read_its_pane_too() {
+        let m = machine(&ALL);
+        let (mut lead, mut herdr) = unseen_lead(&m, 20, &[]);
+        lead.process = None;
+        m.ledger(std::slice::from_ref(&lead));
+        let unclaimed = [
+            "warning lead lead-h launch: lead-h's command line isn't checked: herdr lists it \
+             running, but no Claude process is claimed for it; fix: quit its Claude, then run \
+             loopherd revive --name lead-h, so its hook claims the new one",
+        ];
+        assert_eq!(launch_problems(&m, &herdr), unclaimed, "nothing listed");
+
+        herdr.hang_pane_pids = true;
+        assert_eq!(launch_problems(&m, &herdr), unclaimed, "timed out");
+        herdr.hang_pane_pids = false;
+
+        herdr.fail_shell_pid = true;
+        assert_eq!(launch_problems(&m, &herdr), unclaimed, "failed");
+        herdr.fail_shell_pid = false;
+
+        herdr.set_shell_pid(&lead.pane_id, None);
+        assert_eq!(launch_problems(&m, &herdr), unclaimed, "no shell named");
+    }
+
+    #[test]
     fn a_lead_with_no_live_claude_warns_it_may_run_while_herdr_cant_be_listed() {
         let mut m = machine(&ALL);
         let (mut lead, args) = launched_lead(&m);
@@ -9479,6 +9521,20 @@ mod tests {
         assert!(!found.contains(&exposed), "{found:?}");
         assert!(
             found.iter().any(|p| p.contains("sandbox temp dir")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_claimed_lead_whose_visible_pane_lists_no_process_is_judged_by_this_env() {
+        let mut m = machine(&ALL);
+        let (lead, exposed, herdr) = lead_resumed_unclaimed(&mut m);
+        herdr.set_foreground_pids(&lead.pane_id, &[]);
+
+        let found = problems(&m, &herdr);
+        assert!(found.contains(&exposed), "{found:?}");
+        assert!(
+            !found.iter().any(|p| p.contains("sandbox temp dir")),
             "{found:?}"
         );
     }
