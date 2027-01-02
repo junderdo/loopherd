@@ -304,6 +304,9 @@ const FIRST_ANSWER: Duration = Duration::from_secs(3);
 /// How long names are checked here before an authority that was down is asked again.
 const DOWN_FOR: Duration = Duration::from_secs(60);
 
+/// Why names are checked here though the authority may well answer.
+const NO_HOST: &str = "no `loopherd host` runs here; start it to publish them";
+
 impl OwnHerds {
     pub fn new(config: PathBuf, state: PathBuf, label: String) -> Self {
         let shared = Addressed::paired(config.clone(), label);
@@ -627,6 +630,31 @@ impl Reserve for OwnHerds {
     /// names in the herds it publishes (D508 item 16). It stops unless they
     /// hold every name granted in `herd` (D510 item 1).
     fn reserve(&self, herd: &str, member: &str, card: &str) -> Result<(Reserved, CheckedBy)> {
+        self.reserve_or_here(herd, member, card, None)
+    }
+
+    fn reserve_unasked(
+        &self,
+        herd: &str,
+        member: &str,
+        card: &str,
+        why: &str,
+    ) -> Result<(Reserved, CheckedBy)> {
+        self.reserve_or_here(herd, member, card, Some(why))
+    }
+}
+
+impl OwnHerds {
+    /// As [`Reserve::reserve`], but not through the authority when `unasked`
+    /// says why it couldn't be. Who publishes the herd is still asked, which
+    /// waits for no `loopherd host`.
+    fn reserve_or_here(
+        &self,
+        herd: &str,
+        member: &str,
+        card: &str,
+        unasked: Option<&str>,
+    ) -> Result<(Reserved, CheckedBy)> {
         let file = crate::config::read(&self.config.join("config.toml"))
             .context("feed can't tell where to reserve names")?;
         let (url, old_form) = match file.authority {
@@ -653,7 +681,10 @@ impl Reserve for OwnHerds {
         } else if !host_runs {
             self.refuse_moved(herd, &grants)?;
         }
-        let why = match untold.or_else(|| self.known_down(host_runs)) {
+        // One started since can be asked.
+        let unasked = unasked.filter(|why| *why != NO_HOST).map(str::to_string);
+        let why = unasked.or(untold);
+        let why = match why.or_else(|| self.known_down(host_runs)) {
             Some(why) => why,
             None => match self.through_authority(herd, member, card)? {
                 Ok(reserved) => return Ok((reserved, CheckedBy::Authority)),
@@ -676,13 +707,11 @@ impl Reserve for OwnHerds {
         let reserved = taken.map_or_else(Reserved::HeldBy, |_| Reserved::Granted);
         Ok((reserved, CheckedBy::Here(why)))
     }
-}
 
-impl OwnHerds {
     /// Why asking the authority is no use now, if that is known already.
     fn known_down(&self, host_runs: bool) -> Option<String> {
         if !host_runs {
-            return Some("no `loopherd host` runs here; start it to publish them".into());
+            return Some(NO_HOST.into());
         }
         let down = self.down.lock().unwrap();
         let lately = down.as_ref().filter(|(at, _)| at.elapsed() < DOWN_FOR);
@@ -1245,6 +1274,76 @@ mod tests {
         assert!(matches!(by, CheckedBy::Here(_)), "{by:?}");
         assert!(moved.starts_with("desk publishes alpha now"), "{moved}");
         assert!(down.contains("no full record"), "{down}");
+    }
+
+    /// `loopherd host` running on the state dir `dir`, as long as this is kept.
+    fn host_running_in(dir: &Path, url: &str) -> impl Sized {
+        let lock = crate::host_loop::take_host_lock(dir).unwrap();
+        let told = crate::share::HostFile::write(&crate::share::Sharing {
+            config_dir: dir.into(),
+            state: dir.into(),
+            url: url.into(),
+            key: [0; 32],
+            device: "desk".into(),
+            hosted: None,
+            serving: None,
+        });
+        (lock, told.unwrap())
+    }
+
+    #[test]
+    fn a_name_reserved_unasked_is_checked_here_without_a_word_to_the_authority() {
+        let (url, connections) = hangs_up();
+        let dir = pairing_in("client.json", &url);
+        let config = format!("authority = \"{url}\"\n[shared]\nalpha = true\n");
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        let kept = json!({"url": url, "herds": {"alpha": {}}});
+        std::fs::write(dir.path().join("authority/grants.json"), kept.to_string()).unwrap();
+        let _host = host_running_in(dir.path(), &url);
+        let own = OwnHerds::new(dir.path().into(), dir.path().into(), "desk".into());
+
+        let why = "the host hasn't answered";
+        let answer = own.reserve_unasked("alpha", "pr-7", "7", why).unwrap();
+
+        assert_eq!(answer, (Reserved::Granted, CheckedBy::Here(why.into())));
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        own.reserve_unasked("alpha", "pr-8", "8", NO_HOST).unwrap();
+        let asked = connections.load(Ordering::SeqCst);
+        assert!(asked > 0, "a host started since is asked");
+    }
+
+    #[test]
+    fn on_the_old_form_a_name_reserved_unasked_stops_a_feed_whose_herd_another_device_took_over() {
+        for (host_runs, why) in [(false, NO_HOST), (true, "the host hasn't answered")] {
+            let dir = TempDir::new().unwrap();
+            let people = crate::test_fakes::cloud_people();
+            let _remote = crate::test_fakes::RemoteAuthority::hosting(dir.path(), people, "p-dana");
+            let pairing = serve::joined(dir.path()).unwrap();
+            let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+            (pairing.log.append("alpha", "desk-adopt-1", defined)).unwrap();
+            let authority = dir.path().join("authority");
+            let kept = json!({"url": pairing.url, "herds": {"alpha": {}}});
+            std::fs::write(authority.join("grants.json"), kept.to_string()).unwrap();
+            let _host = host_runs.then(|| host_running_in(dir.path(), &pairing.url));
+            let reserve = |member| {
+                let own = OwnHerds::new(dir.path().into(), dir.path().into(), "laptop".into());
+                own.reserve_unasked("alpha", member, "7", why)
+            };
+
+            let ours = reserve("pr-7").unwrap();
+            // This machine is another device now, so the publisher is a stranger to it.
+            let client = authority.join("client.json");
+            let mut paired: Value =
+                serde_json::from_str(&std::fs::read_to_string(&client).unwrap()).unwrap();
+            paired["device"] = "laptop".into();
+            std::fs::write(&client, paired.to_string()).unwrap();
+            let moved = reserve("pr-8").unwrap_err().to_string();
+
+            assert_eq!(ours, (Reserved::Granted, CheckedBy::Here(why.into())));
+            let events = pairing.log.read_after("alpha", 0).unwrap();
+            assert_eq!(events.len(), 1, "no request was sent: {events:?}");
+            assert!(moved.starts_with("desk publishes alpha now"), "{moved}");
+        }
     }
 
     #[test]
