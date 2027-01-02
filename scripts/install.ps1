@@ -422,7 +422,13 @@ function Install-Loopherd {
         Set-Junction $bin $release
         $loopherd = Join-Path $bin "loopherd.exe"
         # Through bin, so the hooks call bin's loopherd.exe; until they are in, nothing else changes.
-        & $loopherd install-hook
+        # A program that can't start throws, rather than setting an exit code.
+        try {
+            & $loopherd install-hook
+        } catch {
+            Set-Junction $bin $before
+            Fail "loopherd.exe couldn't start, so bin and the Path are as they were and no older release was removed: $_"
+        }
         if ($LASTEXITCODE -ne 0) {
             Set-Junction $bin $before
             Fail "loopherd install-hook failed (said above), so bin and the Path are as they were and no older release was removed"
