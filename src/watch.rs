@@ -1347,7 +1347,6 @@ impl HerdRound<'_> {
                 && e.herd.as_deref() == Some(herd)
                 && e.hosted_elsewhere(ledger.host()).is_none()
         });
-        let after_merge = queue.as_ref().is_some_and(|q| !q.after_merge.is_empty());
         let mut events = vec![];
         let mut failing = vec![];
         let mut passing = vec![(REPO.to_string(), REPO.to_string())];
@@ -1374,7 +1373,7 @@ impl HerdRound<'_> {
             }
             let merges = found
                 .as_ref()
-                .filter(|_| after_merge)
+                .filter(|_| checks.after_merge)
                 .map(|found| merges_of(&worker, found));
             // Feed keeps, done or not, a member whose after_merge is due or unnoted.
             let kept = match worker.after_merge.as_ref() {
@@ -1394,7 +1393,7 @@ impl HerdRound<'_> {
             if done == Some(Ok(true)) && !kept {
                 retiring.push(worker.name.clone());
             }
-            if merge_is_news(&worker, found.as_ref(), after_merge, || done.clone()) {
+            if merge_is_news(&worker, found.as_ref(), checks.after_merge, || done.clone()) {
                 let line = format!("{} {}", worker.name, line::MERGED);
                 let later = found.as_ref().and_then(|found| later_prs(&worker, found));
                 // Keyed alike by both watches, so whichever prints first wins.
@@ -2479,12 +2478,24 @@ fn run_member_check(
 /// The PRs a merged check names, `None` inside when nothing merged.
 type Found = Result<Option<BTreeSet<u64>>, Unchecked>;
 
+/// `worker`'s merged check. One that finds no merge though it named PRs
+/// before has failed, as feed keeps the worker for it (D471).
 fn run_member_merged_check(
     herd: &MemberChecks,
     worker: &AgentRecord,
     budget: &Budget,
 ) -> Option<Found> {
-    run_member_check_with(run_merged_check, &herd.merged, herd, worker, budget)
+    let run = |command: &str, repo: &Path, timeout| {
+        let found = run_merged_check(command, repo, timeout)?;
+        if herd.after_merge
+            && found.is_none()
+            && let MergeState::Unread(why) = MergeState::of(worker, Ok(None))
+        {
+            return Err(why);
+        }
+        Ok(found)
+    };
+    run_member_check_with(run, &herd.merged, herd, worker, budget)
 }
 
 fn merges_of(worker: &AgentRecord, found: &Found) -> MergeState {
@@ -8367,6 +8378,100 @@ mod tests {
         assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
     }
 
+    impl Checked {
+        /// lh-1 of a herd with an after_merge, which ran for `named`, its
+        /// merged check listing the PRs in `prs`, now empty.
+        fn no_longer_merged(named: BTreeSet<u64>) -> Checked {
+            let mut world =
+                Checked::with_template("done = \"exit 0\"\nmerged = \"cat prs | grep .\"\n");
+            world.edit_herd(|herd| {
+                format!(
+                    "after_merge = [\"true\"]\n{}",
+                    herd.replace("max = 2", "max = 1")
+                )
+            });
+            let lh_1 = world.ledger.0.get_mut("lh-1").unwrap();
+            lh_1.after_merge = Some(AfterMerge::Noted);
+            lh_1.merged_prs = named;
+            world.touch("prs", "");
+            world.touch("tasks", "1\n2\n");
+            world
+        }
+
+        /// One poll of the watch that runs the herd's checks: its lead's, or
+        /// the shepherd's once that is retired.
+        fn checking_watch(&self) -> Option<Vec<String>> {
+            match self.ledger.0["lead-cards"].retired {
+                true => self.shepherd(),
+                false => self.once("w9:p0"),
+            }
+        }
+    }
+
+    const NO_LONGER_MERGED: &str = "cards failing  lh-1 merged \"cat prs | grep .\": \
+         it finds no merge, though it named these merged PRs before: 1181, 1195";
+
+    #[test]
+    fn a_merged_check_that_stops_finding_its_named_prs_is_failing_once_and_holds_the_slot() {
+        for watch in ["lead", "shepherd"] {
+            let mut world = Checked::no_longer_merged([1181, 1195].into());
+            if watch == "shepherd" {
+                world.retire("lead-cards");
+            }
+            assert_eq!(
+                world.checking_watch().unwrap(),
+                [NO_LONGER_MERGED],
+                "{watch}"
+            );
+            assert_eq!(
+                world.checking_watch(),
+                None,
+                "{watch} woke twice in one streak"
+            );
+
+            world.touch("prs", "1181\n1195\n");
+            assert_eq!(
+                world.checking_watch().unwrap(),
+                ["cards recovered  lh-1 merged", "lh-2 claimable"],
+                "{watch}"
+            );
+            assert_eq!(
+                world.checking_watch(),
+                None,
+                "{watch} woke twice on one recovery"
+            );
+
+            world.touch("prs", "");
+            assert_eq!(
+                world.checking_watch().unwrap(),
+                [NO_LONGER_MERGED],
+                "{watch}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_merged_check_that_finds_nothing_and_never_named_a_pr_is_not_failing() {
+        for led in [true, false] {
+            let mut world = Checked::no_longer_merged([].into());
+            if !led {
+                world.retire("lead-cards");
+            }
+            assert_eq!(
+                world.checking_watch().unwrap(),
+                ["lh-2 claimable"],
+                "led: {led}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_merged_check_that_stops_finding_its_prs_is_not_failing_once_its_herd_has_no_after_merge() {
+        let world = Checked::no_longer_merged([1181].into());
+        world.edit_herd(|herd| herd.replace("after_merge = [\"true\"]\n", ""));
+        assert_eq!(world.once("w9:p0").unwrap(), ["lh-2 claimable"]);
+    }
+
     /// The ledger of a watch whose procs' `start` stands in for a feed that
     /// notes lh-1's after_merge and exits while the watch runs its checks.
     struct NotedMeanwhile(std::cell::RefCell<MemLedger>);
@@ -10580,10 +10685,13 @@ mod tests {
             .unwrap();
             events.into_iter().map(|(_, e)| e.line).collect::<Vec<_>>()
         };
-        assert!(poll(&world).is_empty());
+        assert!(world.checking_watch().is_empty());
         world.ledger.0.get_mut("lead-cards").unwrap().created = "2026-11-02T00:00:00Z".into();
-        assert!(poll(&world).is_empty(), "the old spawn's poll confirmed it");
-        assert_eq!(poll(&world), ["lead-cards no broker"]);
+        assert!(
+            world.checking_watch().is_empty(),
+            "the old spawn's poll confirmed it"
+        );
+        assert_eq!(world.checking_watch(), ["lead-cards no broker"]);
     }
 
     #[test]
@@ -10606,15 +10714,15 @@ mod tests {
             .unwrap();
             events.into_iter().map(|(_, e)| e.line).collect::<Vec<_>>()
         };
-        assert!(poll(&world).is_empty());
+        assert!(world.checking_watch().is_empty());
         world.ledger.0.get_mut("lead-cards").unwrap().retired = true;
-        assert!(poll(&world).is_empty());
+        assert!(world.checking_watch().is_empty());
         world.ledger.0.get_mut("lead-cards").unwrap().retired = false;
         assert!(
-            poll(&world).is_empty(),
+            world.checking_watch().is_empty(),
             "the poll before it retired confirmed it"
         );
-        assert_eq!(poll(&world), ["lead-cards no broker"]);
+        assert_eq!(world.checking_watch(), ["lead-cards no broker"]);
     }
 
     #[test]
@@ -12208,6 +12316,15 @@ mod tests {
         assert_eq!(world.shepherd_rounds(&[false, false]), None, "said twice");
         world.touch("broken", "");
         failing(world.shepherd_rounds(&[false, false]));
+    }
+
+    #[test]
+    fn the_shepherd_says_an_unwatched_leads_attended_merged_check_no_longer_finds_its_prs() {
+        let world = Checked::no_longer_merged([1181, 1195].into()).attended(true);
+        world.herdr.set_status("lead-cards", AgentStatus::Idle);
+        let woke = world.shepherd_rounds(&[false, false]).unwrap();
+        assert!(woke.contains(&NO_LONGER_MERGED.to_string()), "{woke:?}");
+        assert_eq!(world.shepherd_rounds(&[false, false]), None, "said twice");
     }
 
     #[test]

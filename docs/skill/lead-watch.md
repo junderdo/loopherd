@@ -23,7 +23,10 @@ or `<name> claimable` (feed would spawn `<name>`): feed; or `<member>
 interrupted` (a dead feed left its after_merge unnoted): feed, then do by
 hand what its note says; or `<herd> failing  source "<command>": <stderr
 line>` (also `failing  backlog …`, and `failing  <member> done …` for a
-member's `done` or `merged` check): fix the cause, or tell the shepherd
+member's `done` or `merged` check; a `merged` check that says `it finds no
+merge, though it named these merged PRs before: <n>, …` most likely can't read
+GitHub, as with a logged-out `gh`, and feed keeps that member, and its slot,
+until the check finds them): fix the cause, or tell the shepherd
 with a `loopherd report --kind question`, since feeding stops until it
 passes; `<herd> recovered  <what>` says it passes again. `<herd> failing
 repo <path> is a member's clone, …` means the herd's `repo` is a member's

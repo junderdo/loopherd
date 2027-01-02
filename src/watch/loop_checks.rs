@@ -78,7 +78,6 @@ impl Ground<'_> {
             found.failed.push(format!("{REPO} {why}"));
             return Ok(found);
         }
-        let after_merge = queue.as_ref().is_some_and(|q| !q.after_merge.is_empty());
         // As in a watch's round, a worker hosted elsewhere is its own host's to check.
         let workers = entries.values().filter(|e| {
             !e.retired
@@ -91,7 +90,7 @@ impl Ground<'_> {
                 found.failed.push(format!("{} merged {why}", worker.name));
             }
             let done = || run_member_check(&checks.done, &checks, worker, &budget);
-            if merge_is_news(worker, merge.as_ref(), after_merge, done) {
+            if merge_is_news(worker, merge.as_ref(), checks.after_merge, done) {
                 let later = merge.as_ref().and_then(|merge| later_prs(worker, merge));
                 let merged = Merged {
                     created: worker.created.clone(),
