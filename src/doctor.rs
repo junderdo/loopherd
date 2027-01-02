@@ -6631,6 +6631,73 @@ mod tests {
     }
 
     #[test]
+    fn a_revived_lead_its_hook_claimed_during_the_start_is_judged_by_its_command_line() {
+        let mut m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file("h", &format!("repo = {repo:?}\n[lead]\nprompt = \"go\"\n"));
+        let (mut lead, _) = launched_lead(&m);
+        let worktree = crate::worktree::worktree_path(&repo, "lead-h");
+        std::fs::create_dir_all(&worktree).unwrap();
+        lead.repo = repo;
+        lead.worktree = Some(worktree);
+        lead.session_id = Some("abc".into());
+        lead.workspace_label = Some("loopherd".into());
+        lead.process = None;
+        m.ledger(&[lead]);
+        let kept = crate::sandbox::Lead {
+            herd: "h".into(),
+            args: vec![],
+            path: None,
+        };
+        crate::sandbox::prepare(m.paths(), "lead-h", &kept, || Ok(Sockets::Blocked)).unwrap();
+        let mut ledger = FileLedger::new(m.state().join("ledger.json"));
+        let mut herdr = FakeHerdr::new(&[("w1", "loopherd")]);
+        herdr.on_start = Some(crate::process::claims_pane_claude(&ledger, "lead-h"));
+        let reports = m.state().join("reports");
+        let req = crate::revive::ReviveRequest {
+            name: Some("lead-h".into()),
+            dry_run: false,
+            settle_timeout: Duration::from_secs(5),
+            poll_interval: Duration::ZERO,
+            start_timeout: Duration::from_secs(60),
+            mailboxes: std::sync::Arc::new(FileMailboxes::at(&reports)),
+            watch_locks: crate::watch::WatchLocks::in_dir(&reports),
+            lock_timeout: Duration::from_secs(10),
+            locks: std::sync::Arc::new(crate::authority::MemLocks::default()),
+            startup: None,
+            server: None,
+            paths: m.paths().clone(),
+            sandbox: |_| Ok(Sockets::Blocked),
+            broker: |_, _| Ok(false),
+            restart_broker: |_, _, _| Ok(()),
+            brokers_only: false,
+            same_workspace: false,
+            terminate: |_| Ok(()),
+            signalable: || Ok(()),
+            backgrounded: |_, _| None,
+            handoffs: std::sync::Arc::new(crate::handoff::FileHandoffs::new(&m.state())),
+        };
+        let revived =
+            crate::revive::revive(&herdr, &m.procs, &mut ledger, &req, &|s| s.to_string()).unwrap();
+        assert!(!revived.failed, "{revived:?}");
+
+        let started = herdr.started();
+        assert_eq!(started.len(), 1, "{revived:?}");
+        set_lead_line(&mut m, &started[0].args);
+        assert_eq!(launch_problems(&m, &herdr), Vec::<String>::new());
+
+        m.procs.set_cmdline(30, &["claude", "--resume", "abc"]);
+        let found = launch_problems(&m, &herdr);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(
+                "failure lead lead-h launch: lead-h's Claude, pid 30, runs without --settings "
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn a_live_lead_passed_another_settings_file_fails_and_one_with_its_own_flags_passes() {
         let mut m = machine(&ALL);
         let (lead, args) = launched_lead(&m);

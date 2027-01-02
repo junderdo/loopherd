@@ -1406,6 +1406,8 @@ fn is_platform_package_claude(exe: &Path) -> bool {
         && named(package.and_then(Path::parent)) == Some("@anthropic-ai")
 }
 
+#[cfg(all(test, unix))]
+pub use fake::claims_pane_claude;
 #[cfg(test)]
 pub use fake::{CLAUDE, FakeProcs, NODE, NPM_CLI, PANE_SHELL};
 
@@ -1550,6 +1552,23 @@ mod fake {
             p.add(30, CLAUDE, 20, 920);
             p
         }
+    }
+
+    /// Claims the Claude of [`FakeProcs::pane`] for `name`, as its SessionStart
+    /// hook does, when called: for `FakeHerdr::on_start`.
+    #[cfg(unix)]
+    pub fn claims_pane_claude(
+        ledger: &crate::ledger::FileLedger,
+        name: &'static str,
+    ) -> Box<dyn Fn() + Send + Sync> {
+        let ledger = ledger.clone();
+        Box::new(move || {
+            let mut ledger = ledger.clone();
+            let member = ledger.entries().unwrap().remove(name).unwrap();
+            let session = member.session_id.as_deref();
+            let claimed = claim(&mut ledger, &FakeProcs::pane(), &member, true, 30, session);
+            assert_eq!(claimed.unwrap(), Claim::Claimed);
+        })
     }
 
     impl Procs for FakeProcs {
