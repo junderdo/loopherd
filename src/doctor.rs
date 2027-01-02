@@ -1962,10 +1962,12 @@ pub trait TokenReads {
 pub trait ExpiringTokens {
     /// Asks about `account`, or gh's active one, without renewing its token.
     fn expires(&self, account: Option<&str>) -> bool;
+    /// The login of gh's active account, on the server it asks by default.
+    fn active(&self) -> Option<String>;
 }
 
-/// A warning for each lead on the herdr at `here` whose gh token expires while
-/// no broker runs to renew it, as its sandbox stops its own gh doing (D512).
+/// A warning for each gh token of a lead on the herdr at `here` that expires while
+/// no broker runs to renew it, as the lead's sandbox stops its own gh doing (D512).
 fn expiring_token_checks(
     setup: &Setup,
     only: Option<&str>,
@@ -1983,26 +1985,34 @@ fn expiring_token_checks(
             && here.is_none_or(|here| !elsewhere(Some(here), r))
             && !crate::broker::running(&setup.paths, &r.name)
     });
-    unserved
-        .filter_map(|lead| {
-            let account = crate::gh_renewal::account(&setup.paths, lead.herd.as_deref()?)?;
-            let name = &lead.name;
-            tokens.expires(account.as_deref()).then(|| {
-                let whose = account.unwrap_or("gh's active account".into());
-                warning(
-                    &format!("gh token {name}"),
-                    format!(
-                        "the gh token {name} uses, {whose}'s, expires, and no broker is running \
-                         to renew it, so its gh and git fetch fail with HTTP 401 once it has"
-                    ),
-                    format!(
-                        "loopherd revive --name {name}, or gh auth login --no-expiring for a \
-                         token that doesn't expire"
-                    ),
-                )
-            })
-        })
-        .collect()
+    let active = std::cell::LazyCell::new(|| tokens.active());
+    let mut checks = vec![];
+    for lead in unserved {
+        let herd = lead.herd.as_deref();
+        let Some(named) = herd.and_then(|herd| crate::gh_renewal::account(&setup.paths, herd))
+        else {
+            continue;
+        };
+        let name = &lead.name;
+        for account in crate::gh_renewal::accounts(named, || (*active).clone()) {
+            if !tokens.expires(account.as_deref()) {
+                continue;
+            }
+            let whose = account.unwrap_or("gh's active account".into());
+            checks.push(warning(
+                &format!("gh token {name}"),
+                format!(
+                    "the gh token {name} uses, {whose}'s, expires, and no broker is running \
+                     to renew it, so its gh and git fetch fail with HTTP 401 once it has"
+                ),
+                format!(
+                    "loopherd revive --name {name}, or gh auth login --no-expiring for a \
+                     token that doesn't expire"
+                ),
+            ));
+        }
+    }
+    checks
 }
 
 /// A warning for each credentials lead whose stored token GitHub refuses
@@ -4146,6 +4156,10 @@ mod missing_herdr_tests {
         fn expires(&self, _: Option<&str>) -> bool {
             false
         }
+
+        fn active(&self) -> Option<String> {
+            None
+        }
     }
 
     impl Logins for NoLogins {
@@ -4468,7 +4482,7 @@ mod tests {
                 herdr,
                 &self.procs,
                 &self.logins,
-                &Expiring(&[]),
+                &Expiring(&[], None),
             )
         }
     }
@@ -8171,11 +8185,16 @@ mod tests {
         serving.join().unwrap().unwrap();
     }
 
-    struct Expiring(&'static [Option<&'static str>]);
+    /// The accounts whose tokens expire, and gh's active login.
+    struct Expiring(&'static [Option<&'static str>], Option<&'static str>);
 
     impl ExpiringTokens for Expiring {
         fn expires(&self, account: Option<&str>) -> bool {
             self.0.contains(&account)
+        }
+
+        fn active(&self) -> Option<String> {
+            self.1.map(str::to_string)
         }
     }
 
@@ -8208,8 +8227,7 @@ mod tests {
         m.ledger(&leads);
         let _serving = crate::broker::stand_in(m.paths(), "lead-up");
         let setup = m.setup.as_ref().unwrap();
-        let warned = |only: Option<&str>| -> Vec<String> {
-            let tokens = Expiring(&[Some("acme"), None]);
+        let warned = |only: Option<&str>, tokens: Expiring| -> Vec<String> {
             expiring_token_checks(setup, only, None, &tokens)
                 .iter()
                 .map(|c| format!("{}: {}; {}", c.name, c.detail, c.fix.as_deref().unwrap()))
@@ -8224,14 +8242,32 @@ mod tests {
             )
         };
 
+        let same = || Expiring(&[Some("acme"), None], Some("acme"));
         assert_eq!(
-            warned(None),
+            warned(Some("h"), same()),
+            [warning("lead-h", "acme")],
+            "gh's active account is the herd's"
+        );
+        assert_eq!(
+            warned(None, Expiring(&[Some("acme"), None], None)),
             [
                 warning("lead-h", "acme"),
                 warning("lead-plain", "gh's active account")
             ]
         );
-        assert_eq!(warned(Some("h")), [warning("lead-h", "acme")]);
+        // The herd's own token lasts, and gh's active one doesn't.
+        assert_eq!(
+            warned(Some("lasting"), same()),
+            [warning("lead-lasting", "acme")]
+        );
+        assert_eq!(
+            warned(
+                Some("h"),
+                Expiring(&[Some("acme"), Some("other")], Some("other"))
+            ),
+            [warning("lead-h", "acme"), warning("lead-h", "other")]
+        );
+        assert!(warned(Some("own"), same()).is_empty());
     }
 
     #[test]
@@ -8245,7 +8281,7 @@ mod tests {
 
         for (native_windows, warned) in [(false, true), (true, false)] {
             m.install.native_windows = native_windows;
-            let tokens = Expiring(&[None]);
+            let tokens = Expiring(&[None], None);
             let (procs, logins) = (&m.procs, &m.logins);
             let checks = checks(&m.install, &m.setup, None, &herdr(), procs, logins, &tokens);
 
@@ -10155,7 +10191,7 @@ mod tests {
             &herdr(),
             &m.procs,
             &m.logins,
-            &Expiring(&[]),
+            &Expiring(&[], None),
         )
         .unwrap();
         let claude = checks.iter().find(|c| c.name == "claude login").unwrap();

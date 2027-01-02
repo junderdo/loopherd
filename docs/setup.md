@@ -111,10 +111,11 @@ own worktree and loopherd's state dir, so it doesn't change herd files,
 - **A `gh` token that expires.** `gh auth login` asks for one by default since
   gh 2.108, and a sandboxed lead's `gh` can't renew it. The lead's broker has
   gh do it, looking every 3 minutes ([D512](decisions/D512.md)), and leaves a
-  note in the lead's mailbox when that fails. It renews one account on
-  github.com: the herd's `gh_account` as this machine names it, or gh's active
-  account when the herd names none. Any other account the lead's `gh` uses
-  isn't renewed, nor is a sandboxed worker's where no lead's broker runs. It
+  note in the lead's mailbox when that fails. It renews two accounts: the herd's
+  `gh_account` as this machine names it, and gh's active account, which a plain
+  `gh` or `git fetch` uses. Both are on github.com, or on the server `GH_HOST`
+  names. An account on another server isn't renewed, nor is a third account the
+  lead's `gh` uses, nor a sandboxed worker's where no lead's broker runs. It
   hasn't been tried with a real expiring token yet. To not depend on it, log in
   with `gh auth login --no-expiring`, which asks GitHub for a token that
   doesn't expire. `loopherd doctor` warns when a lead's token expires and its

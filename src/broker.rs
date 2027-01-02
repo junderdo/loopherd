@@ -1736,7 +1736,7 @@ pub struct Host<'a> {
     pub path: Option<String>,
     pub elsewhere: Option<&'a (dyn Elsewhere + Sync)>,
     pub reserve: Option<&'a (dyn crate::feed::Reserve + Sync)>,
-    /// Has gh renew the lead's expiring token, which its sandbox stops gh doing (D512).
+    /// Has gh renew the lead's expiring tokens, which its sandbox stops gh doing (D512).
     pub gh: Option<crate::gh_renewal::Renewing>,
 }
 
@@ -5827,6 +5827,39 @@ mod tests {
             "{notes:?}"
         );
         assert!(!notes[0].contains("gho_secret"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_broker_renews_ghs_active_account_beside_its_herds_and_notes_each_by_name() {
+        use crate::gh_renewal::testing::{activate, expiring, gh, runs};
+        let w = World::new();
+        let herd = w.paths.herds_dir().join("h.toml");
+        let text = std::fs::read_to_string(&herd).unwrap();
+        std::fs::write(&herd, format!("gh_account = \"acme\"\n{text}")).unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        activate(bin.path(), "other");
+        let failing = expiring(Duration::from_secs(5 * 60), "Could not refresh: timeout.");
+
+        let serving = w.serve_renewing(gh(bin.path(), &failing));
+        w.wait_for_gh(bin.path(), 8);
+        w.retire("lead-h");
+
+        assert_eq!(serving.join().unwrap().unwrap(), Served::Retired);
+        assert_eq!(
+            runs(bin.path())[..4],
+            [
+                "auth token --user acme",
+                "auth token --user other",
+                "auth token --user acme",
+                "auth token --user other"
+            ]
+        );
+        let notes = w.notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        for (note, login) in notes.iter().zip(["acme", "other"]) {
+            let whose = format!("couldn't renew gh's token for {login}, which expires: Could not");
+            assert!(note.contains(&whose), "{notes:?}");
+        }
     }
 
     #[test]

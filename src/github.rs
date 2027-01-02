@@ -300,6 +300,10 @@ impl crate::doctor::ExpiringTokens for GhCli {
     fn expires(&self, account: Option<&str>) -> bool {
         crate::gh_renewal::expires(&self.program, account, HEAD_TIMEOUT)
     }
+
+    fn active(&self) -> Option<String> {
+        crate::gh_renewal::active(&self.program, HEAD_TIMEOUT)
+    }
 }
 
 impl crate::doctor::PushAccess for GhCli {
