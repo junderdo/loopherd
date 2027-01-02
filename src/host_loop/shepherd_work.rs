@@ -635,6 +635,7 @@ mod tests {
                 key: [0; 32],
                 device: "desk".into(),
                 hosted: None,
+                serving: None,
             };
             std::fs::write(&config, sharing_config("alpha = true")).unwrap();
             let unsharing = Unsharing {

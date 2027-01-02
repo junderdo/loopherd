@@ -8,10 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
+use crate::authority::Herds;
 use crate::config::{AuthoritySetting, Share};
+use crate::herd::FileHerds;
+use crate::herd_log::HerdLog;
+use crate::host_loop::requests::{self, Whose, Writer};
 use crate::joined::Place;
 use crate::lock::Lock;
 use crate::report::Marks;
@@ -30,6 +34,9 @@ pub struct Sharing {
     /// While `config.toml` has the old `[authority] url`, what stands for the
     /// list it lacks.
     pub hosted: Option<Arc<Hosting>>,
+    /// On a machine that runs `serve`, what says which herds that publishes;
+    /// the authority is then its own, and it alone writes there as itself.
+    pub serving: Option<Arc<Serving>>,
 }
 
 /// A `config.toml` with the old `[authority] url`, and the herds published
@@ -91,12 +98,174 @@ impl Hosting {
     }
 }
 
+/// Which of this machine's herds its own `serve` publishes: those `[shared]`
+/// lists, or until the file has that table those published already (D508
+/// items 10 and 14).
+pub struct Serving {
+    config_dir: PathBuf,
+    definitions: FileHerds,
+    /// The herds published already, while `config.toml` couldn't be given the table yet.
+    unconverted: Mutex<Option<BTreeSet<String>>>,
+    /// The herds shared as last read, and when `config.toml` was last looked at.
+    known: Mutex<Option<(Instant, BTreeSet<String>)>>,
+}
+
+/// What [`Serving::convert`] wrote: every herd defined here, by what it is now.
+#[derive(Debug, PartialEq)]
+pub struct Converted {
+    pub shared: BTreeSet<String>,
+    pub private: Vec<String>,
+}
+
+impl Serving {
+    /// How long what `config.toml` said stands for one more client's read.
+    const KNOWN_FOR: Duration = Duration::from_millis(100);
+
+    pub fn new(config_dir: &Path) -> Serving {
+        Serving {
+            config_dir: config_dir.into(),
+            definitions: FileHerds::new(config_dir),
+            unconverted: Mutex::new(Some(BTreeSet::new())),
+            known: Mutex::default(),
+        }
+    }
+
+    fn config(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    /// Gives `config.toml` its `[shared]` table if it has none, listing the
+    /// herds defined here that `log`, this machine's own, holds as published
+    /// by `serve`. `None` when it has one. Until this works, those herds
+    /// alone are shared, and none while the file can't be read.
+    pub fn convert(&self, log: &dyn HerdLog) -> Result<Option<Converted>> {
+        let config = self.config();
+        crate::config::read(&config)?;
+        if crate::config::has_shares(&config)? {
+            *self.unconverted.lock().unwrap() = None;
+            return Ok(None);
+        }
+        let listed = log.herds().map_err(|e| anyhow!(e))?;
+        let (mut shared, mut private) = (BTreeSet::new(), vec![]);
+        for herd in self.definitions.names()? {
+            let whose = requests::whose(&Writer::Authority, log, &listed, &herd);
+            match whose.map_err(|e| anyhow!(e))? {
+                Whose::Own => drop(shared.insert(herd)),
+                Whose::Another(_) | Whose::Nobodys => private.push(herd),
+            }
+        }
+        *self.unconverted.lock().unwrap() = Some(shared.clone());
+        crate::config::start_sharing(&config, &shared)?;
+        *self.unconverted.lock().unwrap() = None;
+        Ok(Some(Converted { shared, private }))
+    }
+
+    /// The herds shared now. Fails, so that nothing is published, while
+    /// `config.toml` can't be read or names another authority.
+    fn now(&self) -> Result<BTreeMap<String, Share>> {
+        let config = self.config();
+        let file = crate::config::read(&config)?;
+        if let Some(AuthoritySetting::Joined(url) | AuthoritySetting::Hosts(url)) = file.authority {
+            bail!(
+                "{} names another authority now, {url}; stop `loopherd authority serve`",
+                config.display()
+            );
+        }
+        let unconverted = self.unconverted.lock().unwrap();
+        match &*unconverted {
+            Some(published) if !crate::config::has_shares(&config)? => {
+                let published = published.iter().cloned();
+                Ok(published.map(|herd| (herd, Share::Whole)).collect())
+            }
+            _ => Ok(file.shared),
+        }
+    }
+
+    /// Whether `herd` is defined here and not shared, so no client may see it.
+    /// While `config.toml` can't be read this goes by what it last said, and
+    /// fails when it never said anything.
+    pub fn keeps_private(&self, herd: &str) -> Result<bool> {
+        if !self.defines(herd)? {
+            return Ok(false);
+        }
+        let mut known = self.known.lock().unwrap();
+        let fresh = |at: &Instant| at.elapsed() < Serving::KNOWN_FOR;
+        if !known.as_ref().is_some_and(|(at, _)| fresh(at)) {
+            match (self.now(), &mut *known) {
+                (Ok(shares), known) => {
+                    *known = Some((Instant::now(), shares.into_keys().collect()))
+                }
+                (Err(_), Some((at, _))) => *at = Instant::now(),
+                (Err(e), None) => return Err(e.context("tell which herds are shared")),
+            }
+        }
+        Ok((known.as_ref()).is_none_or(|(_, shared)| !shared.contains(herd)))
+    }
+
+    fn defines(&self, herd: &str) -> Result<bool> {
+        Ok(crate::herd::is_name(herd) && self.definitions.present(herd)?)
+    }
+}
+
+/// Whether the machine configured in `config_dir` runs `serve`, now or at times.
+pub fn serves(config_dir: &Path) -> bool {
+    match crate::config::read(&config_dir.join("config.toml")).map(|file| file.authority) {
+        Ok(Some(AuthoritySetting::Serves(_))) => true,
+        Ok(Some(AuthoritySetting::Joined(_) | AuthoritySetting::Hosts(_))) => false,
+        _ => crate::serve::has_served(config_dir),
+    }
+}
+
+/// Whether `herd` is private on a machine that [`serves`], `None` on another
+/// and while its `config.toml` has no `[shared]` yet, so that only its log tells.
+pub fn kept_private_from_serve(config_dir: &Path, herd: &str) -> Result<Option<bool>> {
+    match serves(config_dir) {
+        true => unlisted(config_dir, herd),
+        false => Ok(None),
+    }
+}
+
+/// Whether `herd` is defined in `config_dir` and not in its `[shared]`, `None`
+/// while there is no such table.
+pub fn unlisted(config_dir: &Path, herd: &str) -> Result<Option<bool>> {
+    let config = config_dir.join("config.toml");
+    if !crate::config::has_shares(&config)? {
+        return Ok(None);
+    }
+    let defined = crate::herd::is_name(herd) && FileHerds::new(config_dir).present(herd)?;
+    Ok(Some(
+        defined && !crate::config::shares(&config)?.contains_key(herd),
+    ))
+}
+
 impl Sharing {
+    /// What this machine's own `serve` publishes, by `serving`.
+    pub fn served(state: &Path, label: String, serving: Arc<Serving>) -> Sharing {
+        Sharing {
+            config_dir: serving.config_dir.clone(),
+            state: state.into(),
+            url: "this machine's own `loopherd authority serve`".into(),
+            key: [0; 32],
+            device: label,
+            hosted: None,
+            serving: Some(serving),
+        }
+    }
+
+    /// Whether `herd` is gone here but may be in the log of this machine's own
+    /// `serve`, which then publishes its removal and answers its requests.
+    pub fn outlived(&self, herd: &str) -> bool {
+        (self.serving.as_ref()).is_some_and(|s| s.defines(herd).is_ok_and(|defined| !defined))
+    }
+
     /// `[shared]` as it is now, or what stands for it on the old form. Fails,
     /// so that nothing is published, while `config.toml` can't be read, names
     /// another authority or has the other form, and once this machine is
     /// paired as another device.
     pub fn now(&self) -> Result<BTreeMap<String, Share>> {
+        if let Some(serving) = &self.serving {
+            return serving.now();
+        }
         let config = self.config_dir.join("config.toml");
         let file = crate::config::read(&config)?;
         let shares = match (file.authority, &self.hosted) {
@@ -130,6 +299,10 @@ impl Sharing {
 
     /// This machine's place on that authority, every herd here private but these.
     pub fn place(&self) -> Place {
+        if self.serving.is_some() {
+            let shared = self.now().unwrap_or_default().into_keys().collect();
+            return Place::of(&self.state, &self.config_dir, None).hosting(shared);
+        }
         let place = Place::of(&self.state, &self.config_dir, Some(&self.key));
         match &self.hosted {
             Some(hosting) => place.hosting(hosting.published()),
@@ -142,6 +315,7 @@ impl Sharing {
     pub fn check(&self, herd: &str) -> Result<()> {
         match self.now()?.contains_key(herd) {
             true => Ok(()),
+            false if self.outlived(herd) => Ok(()),
             false => bail!("it is no longer listed in [shared]"),
         }
     }
@@ -475,5 +649,93 @@ fn list(array: &Value) -> &[Value] {
 fn remove(object: &mut Value, key: &str) {
     if let Some(object) = object.as_object_mut() {
         object.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::herd_log::InProcessLog;
+
+    /// A config dir with herds `alpha` and `beta`, and a log that holds `alpha` as `serve`'s.
+    fn desk() -> (tempfile::TempDir, InProcessLog) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("herds")).unwrap();
+        for herd in ["alpha", "beta"] {
+            let file = dir.path().join(format!("herds/{herd}.toml"));
+            std::fs::write(file, "repo = \"/r\"\n").unwrap();
+        }
+        let log = InProcessLog::new(crate::herd_state::fold);
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        log.append("alpha", "authority:adopt-1", defined).unwrap();
+        (dir, log)
+    }
+
+    fn text(dir: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(dir.path().join("config.toml")).unwrap()
+    }
+
+    fn shared(serving: &Serving) -> Vec<String> {
+        serving.now().unwrap().into_keys().collect()
+    }
+
+    #[test]
+    fn a_first_start_shares_what_the_log_holds_and_no_later_one_shares_more() {
+        let (dir, log) = desk();
+        let wrote = Serving::new(dir.path()).convert(&log).unwrap().unwrap();
+        assert_eq!(wrote.shared, ["alpha".to_string()].into());
+        assert_eq!(wrote.private, ["beta"]);
+        assert_eq!(text(&dir), "[shared]\nalpha = true\n");
+
+        assert!(crate::config::remove_share(&dir.path().join("config.toml"), "alpha").unwrap());
+        let serving = Serving::new(dir.path());
+        assert_eq!(serving.convert(&log).unwrap(), None);
+        assert_eq!(shared(&serving), Vec::<String>::new());
+        assert!(serving.keeps_private("alpha").unwrap());
+    }
+
+    #[test]
+    fn while_the_config_cant_be_read_nothing_is_published_and_no_herd_known_private_shows() {
+        let (dir, log) = desk();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "host = \n").unwrap();
+        let serving = Serving::new(dir.path());
+        assert!(serving.convert(&log).is_err());
+        assert!(serving.now().is_err() && serving.keeps_private("beta").is_err());
+        assert!(!serving.keeps_private("another").unwrap());
+
+        std::fs::write(&config, "").unwrap();
+        assert!(serving.convert(&log).unwrap().is_some());
+        assert!(!serving.keeps_private("alpha").unwrap());
+        std::fs::write(&config, "host = \n").unwrap();
+        serving.known.lock().unwrap().as_mut().unwrap().0 -= Serving::KNOWN_FOR;
+        assert!(serving.now().is_err());
+        assert!(!serving.keeps_private("alpha").unwrap());
+        assert!(serving.keeps_private("beta").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn until_the_table_can_be_written_only_what_was_published_is_shared() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, log) = desk();
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(dir.path(), mode).unwrap();
+        };
+        mode(0o500);
+        let serving = Serving::new(dir.path());
+        let failed = serving.convert(&log).is_err();
+        let (now, private) = (shared(&serving), serving.keeps_private("beta").unwrap());
+        mode(0o700);
+        // Root writes it all the same.
+        if failed {
+            assert_eq!(now, ["alpha"]);
+            assert!(private);
+            assert!(serving.convert(&log).unwrap().is_some());
+        }
+        assert_eq!(shared(&serving), ["alpha"]);
     }
 }

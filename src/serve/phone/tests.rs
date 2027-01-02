@@ -26,6 +26,11 @@ fn served() -> Served {
 }
 
 fn served_from(log: Arc<dyn HerdLog>) -> Served {
+    served_keeping(log, |_| false)
+}
+
+/// Serves `log` on a machine that keeps the herds `private` says.
+fn served_keeping(log: Arc<dyn HerdLog>, private: fn(&str) -> bool) -> Served {
     let dir = TempDir::new().unwrap();
     let authority = dir.path().join("authority");
     std::fs::create_dir_all(&authority).unwrap();
@@ -37,6 +42,7 @@ fn served_from(log: Arc<dyn HerdLog>) -> Served {
         log: log.clone(),
         request_timeout: super::super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(move |herd| Ok(private(herd))),
     })
     .unwrap();
     Served { log, running, dir }
@@ -160,6 +166,21 @@ fn herd_with_a_questioning_member(log: &dyn HerdLog) {
     for (n, body) in events.into_iter().enumerate() {
         append(log, "alpha", &format!("authority:adopt-{}", n + 1), body);
     }
+}
+
+#[test]
+fn a_private_herd_is_not_on_the_page_and_takes_no_request() {
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(herd_state::fold));
+    herd_with_a_questioning_member(&*log);
+    let served = served_keeping(log, |herd| herd == "alpha");
+
+    let state = get(&served, "/v1/phone/state").json();
+    assert_eq!(state["herds"], json!([]), "{state}");
+    assert!(!state.to_string().contains("alpha"), "{state}");
+    let pause = json!({"verb": "pause"});
+    assert_eq!(post_request(&served, "alpha", "p-1", pause).status, 404);
+    let answer = get(&served, "/v1/phone/herds/alpha/requests/1");
+    assert_eq!(answer.status, 404);
 }
 
 #[test]

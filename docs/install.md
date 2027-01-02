@@ -382,6 +382,7 @@ way, with herdr and Claude Code, then pair it with the herd's authority:
 ```bash
 # on the herd's host
 loopherd authority serve       # keep running; needs [authority] listen in config.toml
+loopherd herd share <herd>     # in another terminal, for each herd to show
 loopherd authority pair        # in another terminal: prints the join command
 
 # on the new machine: the command pair printed, then the code it asks for

@@ -178,6 +178,7 @@ one queue and reviews and lands only its own machine's members
 ```bash
 # on the herd's host
 loopherd authority serve                    # with [authority] listen in config.toml
+loopherd herd share <herd>                  # in another terminal, for each herd to show
 loopherd authority pair                     # prints the join command
 
 # on the other machine

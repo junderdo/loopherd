@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
@@ -130,21 +130,7 @@ pub fn share(
         )?;
     } else {
         say_what_goes_up(herd, url, people, &observed, left, out)?;
-        if !how.yes {
-            if !how.terminal {
-                bail!(
-                    "refused: there is no terminal to ask on; run it with --yes once you agree \
-                     to what it says goes up"
-                );
-            }
-            write!(out, "Share {herd}? [y/N] ")?;
-            out.flush()?;
-            let mut answer = String::new();
-            input.read_line(&mut answer).context("read the answer")?;
-            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                bail!("not shared; nothing was changed");
-            }
-        }
+        agree(herd, how, input, out)?;
     }
 
     let _held = sharing.publishing()?;
@@ -172,6 +158,130 @@ pub fn share(
     writeln!(
         out,
         "shared {herd} on {url}; `loopherd host` keeps it up to date there"
+    )?;
+    Ok(())
+}
+
+/// Fails unless the human agrees to share `herd`, or did with `--yes`.
+fn agree(herd: &str, how: How, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
+    if how.yes {
+        return Ok(());
+    }
+    if !how.terminal {
+        bail!(
+            "refused: there is no terminal to ask on; run it with --yes once you agree \
+             to what it says goes up"
+        );
+    }
+    write!(out, "Share {herd}? [y/N] ")?;
+    out.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer).context("read the answer")?;
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => bail!("not shared; nothing was changed"),
+    }
+}
+
+/// Where a herd is shared on the `serve` its own machine runs.
+pub struct OwnServe<'a> {
+    pub config: PathBuf,
+    /// What `serve` shows this machine's own commands of its log.
+    pub log: &'a dyn HerdLog,
+    /// This machine's own stores.
+    pub authority: &'a dyn Authority,
+    pub home: &'a Path,
+    /// Who is on the account, as `serve` says now.
+    pub people: &'a dyn Fn() -> Result<RemotePeople>,
+}
+
+/// How long the running `serve` may take to publish a herd once it is listed.
+const SERVE_PUBLISHES: Duration = Duration::from_secs(30);
+
+/// Shares `herd` on this machine's own running `serve`: refuses, changing
+/// nothing, when it can't be shared; says what goes up and asks; then lists it
+/// in `[shared]` and returns once `serve`, which publishes it, shows it whole.
+pub fn share_on_serve(
+    ground: &OwnServe,
+    herd: &str,
+    how: How,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    const ON: &str = "this machine's `loopherd authority serve`";
+    if !(crate::herd::is_name(herd) && ground.authority.herds().defines(herd)?) {
+        bail!("refused: no herd file here defines {herd}");
+    }
+    let listing = (ground.log.listing()).map_err(|e| anyhow!("ask {ON} for its herds: {e}"))?;
+    if let Some(device) = listing.published_by.get(herd) {
+        bail!(
+            "refused: {device} publishes a herd {herd} on {ON} already; rename the one here \
+             first (`loopherd herd rename {herd} <name>`)"
+        );
+    }
+    let twin = |other: &&String| *other != herd && other.eq_ignore_ascii_case(herd);
+    if let Some(twin) = listing.herds.iter().find(twin) {
+        bail!(
+            "refused: {ON} holds a herd {twin}, whose name differs only in case; rename the one \
+             here first (`loopherd herd rename {herd} <name>`)"
+        );
+    }
+    // Only tells what goes up: `serve` itself publishes it.
+    let mirror = Mirror::new(
+        ground.authority,
+        ground.log,
+        ground.home,
+        requests::Writer::Authority,
+    );
+    let listed = crate::config::shares(&ground.config)?.remove(herd);
+    let share = listed.unwrap_or_else(|| Share::Since(SystemTime::now()));
+    let lacks = |share: Share| {
+        let (folded, _) = mirror.folded(herd)?;
+        mirror.first_events(herd, share, &folded, None)
+    };
+    let (events, observed, left) = lacks(share)?;
+    if how.dry_run {
+        for event in &events {
+            writeln!(out, "{event}")?;
+        }
+        return Ok(());
+    }
+    match listed {
+        Some(_) if events.is_empty() => {
+            writeln!(
+                out,
+                "{herd} is shared on {ON} already, and up to date there"
+            )?;
+            return Ok(());
+        }
+        Some(_) => writeln!(out, "{herd} is listed in [shared] already")?,
+        None => {
+            let people = (ground.people)().context("read who is on the account")?;
+            let here = people.people.iter().filter(|p| p.removed_at.is_none());
+            say_what_goes_up(herd, ON, here.count(), &observed, left, out)?;
+            agree(herd, how, input, out)?;
+            crate::config::set_share(&ground.config, herd, share)?;
+        }
+    }
+    let asked = Instant::now();
+    loop {
+        // As listed, since the file keeps whole seconds.
+        let share = crate::config::shares(&ground.config)?.remove(herd);
+        let share = share.with_context(|| format!("{herd} was taken off [shared] meanwhile"))?;
+        if lacks(share)?.0.is_empty() {
+            break;
+        }
+        if asked.elapsed() > SERVE_PUBLISHES {
+            bail!(
+                "{herd} is listed in [shared], but {ON} hasn't published all of it yet; what it \
+                 prints says why, and running this again waits for it"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    writeln!(
+        out,
+        "shared {herd} on {ON}, which keeps it up to date there"
     )?;
     Ok(())
 }
@@ -612,6 +722,7 @@ mod tests {
                 key: [0; 32],
                 device: "laptop".into(),
                 hosted: None,
+                serving: None,
             }
         }
 

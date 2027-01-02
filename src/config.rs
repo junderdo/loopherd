@@ -399,6 +399,27 @@ fn share_in(doc: &mut DocumentMut, herd: &str, share: Share) -> Result<()> {
     Ok(())
 }
 
+/// Whether `config` has a `[shared]` table, even an empty one.
+pub fn has_shares(config: &Path) -> Result<bool> {
+    let text = read_text(config)?;
+    let file: toml::Table = toml::from_str(&text).with_context(|| config.display().to_string())?;
+    Ok(file.contains_key("shared"))
+}
+
+/// Writes the `[shared]` table a `serve` machine lacks, listing `published` as
+/// shared whole. Written with no herd too, as having the table is what says
+/// that this was done (D508 item 14).
+pub fn start_sharing(config: &Path, published: &BTreeSet<String>) -> Result<()> {
+    edit(config, |doc| {
+        doc.entry("shared")
+            .or_insert_with(|| Item::Table(Table::new()));
+        for herd in published {
+            share_in(doc, herd, Share::Whole)?;
+        }
+        Ok(())
+    })
+}
+
 /// Takes `herd` off `[shared]`; whether it was there.
 pub fn remove_share(config: &Path, herd: &str) -> Result<bool> {
     Ok(take_share(config, herd, None)?.is_some())
@@ -409,12 +430,14 @@ pub fn rename_share(config: &Path, old: &str, new: &str) -> Result<bool> {
     Ok(take_share(config, old, Some(new))?.is_some())
 }
 
-/// Takes `herd`'s entry off `[shared]`, to `renamed` when given.
+/// Takes `herd`'s entry off `[shared]`, to `renamed` when given. An emptied
+/// table goes too, unless this machine may `serve`, which would fill it again.
 fn take_share(config: &Path, herd: &str, renamed: Option<&str>) -> Result<Option<Share>> {
     let Some(share) = shares(config)?.remove(herd) else {
         return Ok(None);
     };
     edit(config, |doc| {
+        let joined = doc.get("authority").is_some_and(Item::is_str);
         let shared = doc.get_mut("shared").and_then(Item::as_table_like_mut);
         let mut emptied = false;
         if let Some(shared) = shared {
@@ -423,7 +446,7 @@ fn take_share(config: &Path, herd: &str, renamed: Option<&str>) -> Result<Option
         }
         match renamed {
             Some(renamed) => share_in(doc, renamed, share)?,
-            None if emptied => drop(doc.remove("shared")),
+            None if emptied && joined => drop(doc.remove("shared")),
             None => {}
         }
         Ok(())

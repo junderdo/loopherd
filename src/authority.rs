@@ -3061,6 +3061,11 @@ fn c() {}
         ("main.rs", "run_view"),
         // The note of a shared herd's rename this host began and didn't finish.
         ("main.rs", "unlist_undefined"),
+        // The log of this machine's own `serve`, which these ask whether it
+        // runs or read while it doesn't, and the place it publishes from.
+        ("main.rs", "share_on_own_serve"),
+        ("main.rs", "in_own_log"),
+        ("main.rs", "serve_log"),
         // The broker's restart claims and the request dirs its lead's
         // sandboxed process opens.
         ("broker.rs", "carry_out"),

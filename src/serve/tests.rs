@@ -211,6 +211,7 @@ fn serve_with_request_timeout(
         log,
         request_timeout,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap()
 }
@@ -2311,6 +2312,7 @@ fn a_machine_joined_with_port_443_goes_on_as_it_was_and_joins_again_without_the_
             key: pairing.key,
             device: pairing.device,
             hosted: None,
+            serving: None,
         };
         assert!(sharing.now().unwrap().contains_key("alpha"));
     };
@@ -2809,6 +2811,7 @@ fn start_on(dir: &Path) -> Running {
         log: Arc::new(InProcessLog::new(bodies)),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap()
 }
@@ -3289,6 +3292,7 @@ fn a_device_cant_plant_state_in_a_herd_the_authority_defines_but_hasnt_published
         log: log.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(move |herd| stores.herds().defines(herd)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let laptop = client(&running, TOKEN);
@@ -3298,6 +3302,68 @@ fn a_device_cant_plant_state_in_a_herd_the_authority_defines_but_hasnt_published
     assert_eq!(log.herds().unwrap(), Vec::<String>::new());
     let elsewhere = laptop.append("beta", "laptop-adopt-1", lead_question());
     assert_eq!(elsewhere, Ok(Appended::New(1)));
+}
+
+/// Serves `log` from `dir` on a machine that defines `alpha` and keeps it private.
+fn served_with_alpha_private(dir: &Path, log: Arc<dyn HerdLog>) -> Running {
+    write_devices(dir, &[("laptop", TOKEN), ("desk-2", "tok-desk-2")]);
+    start(Config {
+        listen: vec!["127.0.0.1:0".parse().unwrap()],
+        dir: dir.join("authority"),
+        log,
+        request_timeout: super::REQUEST_TIMEOUT,
+        defines: Box::new(|herd| Ok(herd == "alpha")),
+        keeps_private: Box::new(|herd| Ok(herd == "alpha")),
+    })
+    .unwrap()
+}
+
+fn unknown<T>(read: Result<T, LogError>) -> bool {
+    matches!(read, Err(LogError::UnknownHerd(_)))
+}
+
+#[test]
+fn a_private_herd_is_in_no_answer_even_when_its_log_holds_it_and_no_device_takes_its_name() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    for herd in ["alpha", "beta"] {
+        log.append(herd, "authority:adopt-1", defined.clone())
+            .unwrap();
+    }
+    let running = served_with_alpha_private(dir.path(), log.clone());
+    let laptop = client(&running, TOKEN);
+
+    let listing = laptop.listing().unwrap();
+    assert_eq!(listing.herds, ["beta"]);
+    assert_eq!(listing.published_by, BTreeMap::new());
+    assert!(unknown(laptop.snapshot("alpha")));
+    assert!(unknown(laptop.read_after("alpha", 0)));
+    assert!(unknown(laptop.follow("alpha", 0).next()));
+    let pause = json!({"kind": "request", "verb": "pause"});
+    assert!(unknown(laptop.append("alpha", "laptop-1", pause)));
+    assert_forbidden(laptop.append("alpha", "laptop-adopt-1", defined));
+    assert_eq!(log.read_after("alpha", 0).unwrap().len(), 1);
+}
+
+#[test]
+fn a_herd_a_device_published_before_one_here_took_its_name_stays_that_devices() {
+    let dir = TempDir::new().unwrap();
+    let log: Arc<dyn HerdLog> = Arc::new(InProcessLog::new(crate::herd_state::fold));
+    let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    log.append("alpha", "laptop-adopt-1", defined.clone())
+        .unwrap();
+    let running = served_with_alpha_private(dir.path(), log);
+    let laptop = client(&running, TOKEN);
+
+    assert_eq!(laptop.herds().unwrap(), ["alpha"]);
+    let paused = json!({"kind": "paused.set", "since": "2026-12-18T11:00:00Z", "reason": null});
+    assert!(laptop.append("alpha", "laptop-sync-2", paused).is_ok());
+
+    let removed = json!({"kind": "herd.removed"});
+    laptop.append("alpha", "laptop-sync-3", removed).unwrap();
+    assert!(laptop.herds().unwrap().is_empty());
+    assert_forbidden(laptop.append("alpha", "laptop-adopt-4", defined));
 }
 
 #[test]
@@ -4525,6 +4591,7 @@ fn a_host_loop_on_a_remote_authority_publishes_to_a_joined_laptop_and_answers_it
         log: Arc::new(InProcessLog::new(crate::herd_state::fold)),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let desktop = client(&running, "tok-desktop");
@@ -4646,6 +4713,7 @@ fn a_publishing_devices_runner_logs_the_pane_and_handoff_another_machine_sends_f
         log: log.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let (laptop, tablet) = (
@@ -4750,6 +4818,7 @@ fn a_laptop_hosting_a_herd_on_a_desktops_serve_publishes_it_and_alone_answers_fo
         log: log.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let laptop = client(&running, "tok-laptop");
@@ -4870,6 +4939,7 @@ fn a_joined_hosts_worker_reporting_through_a_cut_connection_reaches_the_desktop_
         log: served.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let desktop = HostLoop {
@@ -5257,6 +5327,7 @@ fn a_joined_host_runs_a_tell_addressed_to_it_once_and_refuses_one_naming_another
         log: served.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let definition = json!({"kind": "herd.defined", "definition": JOINED_HERD, "prompts": {}});
@@ -5634,6 +5705,7 @@ fn desk_and_laptop(definition: &str, drive: impl FnOnce(&Pair) + Send) {
         log: served.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let desktop = HostLoop {
@@ -6377,7 +6449,8 @@ fn two_devices_after(
     use crate::host_loop::requests::{Desk, People, Writer};
 
     let desk_dir = TempDir::new().unwrap();
-    std::fs::write(desk_dir.path().join("config.toml"), "host = \"desk\"\n").unwrap();
+    let config = "host = \"desk\"\n[shared]\nalpha = true\n";
+    std::fs::write(desk_dir.path().join("config.toml"), config).unwrap();
     let desk = EmbeddedAuthority::at(desk_dir.path());
     desk.herds()
         .create("alpha", definition, &[], &|| Ok(()))
@@ -6398,6 +6471,7 @@ fn two_devices_after(
         log: served.clone(),
         request_timeout: super::REQUEST_TIMEOUT,
         defines: Box::new(|_| Ok(false)),
+        keeps_private: Box::new(|_| Ok(false)),
     })
     .unwrap();
     let laptop_dir = TempDir::new().unwrap();
