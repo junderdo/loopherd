@@ -99,8 +99,9 @@ decides what's next:
   checks and ran none. Ask the human to add one, then land the same head
   again, or ask the shepherd to gate it as below. Once the shepherd's gate
   passes, merge it yourself with `merge` on (`gh pr merge <n> --squash
-  --match-head-commit <full head sha>`), or ask as Asking to merge in your
-  core says with it off.
+  --match-head-commit <full head sha>`, with `--merge` for `--squash` if
+  your herd declines `squash-merge`: its herd file's `declined` lists it),
+  or ask as Asking to merge in your core says with it off.
 - **It merged:** land says so itself when no `<member> merged` line will
   come, as the herd has no `merged` check or the PR is from no member's
   branch. Run the after-merge steps.
