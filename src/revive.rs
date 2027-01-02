@@ -218,7 +218,10 @@ pub fn revive(
                     .or(current.session_id.take())
                     .map(|s| live(&s));
                 current.socket = current.socket.take().or_else(|| here.clone());
-                current.process = None;
+                // The new Claude's hook may have claimed it during the start.
+                if current.process == record.process {
+                    current.process = None;
+                }
                 current.unsandboxed = unsandboxed.clone();
                 current.sockets_unblocked = sockets_unblocked.clone();
                 if current.attended.is_some() {
@@ -3721,6 +3724,31 @@ mod tests {
         let (out, _) = run(&herdr, &mut ledger, &request());
         assert_eq!(out, "resumed a w1:p1");
         assert_eq!(ledger.0["a"].process, None);
+    }
+
+    #[test]
+    fn a_claim_the_new_claudes_hook_makes_during_the_start_is_kept() {
+        for recorded in [None, Some(OLD_PROCESS)] {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut ledger = crate::ledger::FileLedger::new(cwd.path().join("ledger.json"));
+            ledger
+                .record(AgentRecord {
+                    process: recorded,
+                    ..record("a", cwd.path())
+                })
+                .unwrap();
+            let mut herdr = herdr();
+            herdr.on_start = Some(crate::process::claims_pane_claude(&ledger, "a"));
+
+            let (out, _) = revive(&herdr, &FakeProcs::pane(), &mut ledger, &request(), &|s| {
+                s.to_string()
+            })
+            .unwrap()
+            .report();
+
+            assert_eq!(out, "resumed a w1:p1");
+            assert_eq!(ledger.entries().unwrap()["a"].process, Some(CLAIMED));
+        }
     }
 
     #[test]
