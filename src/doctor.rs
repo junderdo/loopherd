@@ -613,9 +613,9 @@ fn unjudged_lead(runs: &Runs, lead: &AgentRecord) -> Option<(String, String)> {
 }
 
 /// A running worker without the sandbox its herd's `[worker]` turns on.
-fn worker_sandbox_check(paths: &Paths, worker: &AgentRecord) -> Option<Check> {
+fn worker_sandbox_check(paths: &Paths, procs: &dyn Procs, worker: &AgentRecord) -> Option<Check> {
     let name = &worker.name;
-    let (why, _, _) = match crate::worker_sandbox::running_unsandboxed(paths, worker) {
+    let (why, _, _) = match crate::worker_sandbox::running_unsandboxed(paths, procs, worker) {
         Ok(running) => running?,
         Err(e) => {
             return Some(warning(
@@ -2424,7 +2424,7 @@ fn state_checks(
         members
             .iter()
             .filter(|r| !r.retired && !r.may_be_lead())
-            .filter_map(|worker| worker_sandbox_check(&setup.paths, worker)),
+            .filter_map(|worker| worker_sandbox_check(&setup.paths, runs.procs, worker)),
     );
     checks.extend(
         members
@@ -8527,6 +8527,45 @@ mod tests {
                  sandbox); fix: quit its Claude and run loopherd revive --name w-old",
                 "warning worker w-pre: w-pre runs unsandboxed (bubblewrap not installed); fix: \
                  quit its Claude and run loopherd revive --name w-pre",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_live_worker_resumed_without_its_settings_is_named_with_the_revive_that_fixes_it() {
+        let mut m = machine(&ALL);
+        let repo = m.herd("h");
+        m.herd_file(
+            "h",
+            &format!(
+                "repo = {:?}\n[template.t]\nparams = []\nprompt = \"go\"\n\
+                 [worker]\nsandbox = \"require\"\n",
+                repo.to_str().unwrap()
+            ),
+        );
+        let settings = crate::sandbox::settings_file(m.paths(), "w-1");
+        let mut worker = member("w-1", "h", "w1:p1", None);
+        worker.claude_args = vec!["--settings".into(), settings.display().to_string()];
+        worker.process = Some(PANE_CLAUDE);
+        let launched = worker.claude_args.clone();
+        m.ledger(&[worker]);
+        let found = |m: &Machine| -> Vec<String> {
+            problems(m, &herdr())
+                .into_iter()
+                .filter(|p| p.starts_with("warning worker "))
+                .collect()
+        };
+
+        assert_eq!(found(&m), Vec::<String>::new(), "unread");
+        set_lead_line(&mut m, &launched);
+        assert_eq!(found(&m), Vec::<String>::new(), "with its settings");
+        set_lead_line(&mut m, &["--resume".into(), "abc".into()]);
+        assert_eq!(
+            found(&m),
+            [
+                "warning worker w-1: w-1 runs unsandboxed (its Claude runs without the \
+                 --settings it was started with); fix: quit its Claude and run loopherd revive \
+                 --name w-1"
             ]
         );
     }
