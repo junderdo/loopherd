@@ -1401,6 +1401,22 @@ mod tests {
     }
 
     #[test]
+    fn a_herd_shared_anew_has_its_feed_wait_for_the_host_to_read_who_holds_its_names() {
+        let desk = Desk::new();
+        let known = json!({"url": URL, "herds": {"alpha": {}}}).to_string();
+        std::fs::write(desk.dir.path().join("authority/grants.json"), known).unwrap();
+        let waits = || {
+            let grants = crate::grants::Grants::new(desk.dir.path(), URL);
+            grants.unsettled("alpha").unwrap()
+        };
+        assert!(!waits());
+
+        desk.share(YES, "").0.unwrap();
+
+        assert!(waits());
+    }
+
+    #[test]
     fn sharing_refuses_a_host_that_is_older_or_began_before_the_join() {
         let desk = Desk::new();
         let file = desk.dir.path().join("authority/host.json");

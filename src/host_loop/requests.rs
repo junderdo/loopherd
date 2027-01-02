@@ -1201,6 +1201,7 @@ impl Requests {
     fn forget(&mut self, herd: &str) {
         self.shared.remove(herd);
         self.read.remove(herd);
+        self.settled.remove(herd);
         self.waiting.remove(herd);
         self.unsent.remove(herd);
         self.unlogged.remove(herd);
@@ -1271,7 +1272,11 @@ impl Requests {
                 .or_default()
                 .insert(seq, done);
             self.save(herd)?;
+            let settled = self.settled.contains(herd);
             dropped.extend(self.send_unsent(log, desk, herd)?);
+            if settled && !self.settled.contains(herd) {
+                dropped.extend(self.settle(log, desk, herd)?);
+            }
         }
         Ok(dropped)
     }
@@ -1375,13 +1380,21 @@ impl Requests {
     /// stopping at a write that may yet land. An answer refused for good is
     /// dropped, so it can't hold up the rest, and returned; an event refused
     /// for good, or one that changed nothing, turns its answer into a failure.
-    /// None is sent, but each kept, while the herd gets none from here.
+    /// None is sent, but each kept, while the herd gets none from here. An event
+    /// refused for good leaves the herd to be settled, its place saved.
     fn send_unsent(&mut self, log: &dyn HerdLog, desk: &Desk, herd: &str) -> Result<Vec<String>> {
         let mut unsent = self.unsent.remove(herd).unwrap_or_default();
         let mut unlogged = self.unlogged.remove(herd).unwrap_or_default();
-        let sent = self.send_each(log, desk, herd, &mut unsent, &mut unlogged);
+        let mut refused = false;
+        let sent = self.send_each(log, desk, herd, &mut unsent, &mut unlogged, &mut refused);
         self.unsent.insert(herd.into(), unsent);
         self.unlogged.insert(herd.into(), unlogged);
+        if refused {
+            // The name it grants is still in [`Grants`], though not in the log.
+            self.settled.remove(herd);
+            // Before that name is freed, so a restart doesn't try to log the grant again.
+            self.save(herd)?;
+        }
         sent
     }
 
@@ -1392,6 +1405,7 @@ impl Requests {
         herd: &str,
         unsent: &mut BTreeMap<u64, Value>,
         unlogged: &mut BTreeMap<u64, Unlogged>,
+        refused: &mut bool,
     ) -> Result<Vec<String>> {
         let mut dropped = vec![];
         while let Some(mut first) = unsent.first_entry() {
@@ -1408,7 +1422,10 @@ impl Requests {
                     Err(e) if may_yet_land(&e) => {
                         return Err(anyhow!(e).context(format!("log {write_id}")));
                     }
-                    Err(e) => Err((1, format!("append {write_id}: {e}"))),
+                    Err(e) => {
+                        *refused = true;
+                        Err((1, format!("append {write_id}: {e}")))
+                    }
                 };
                 match logged {
                     Ok(()) => desk.notify_of_reply(log, herd, seq, body),
@@ -1448,7 +1465,13 @@ impl Requests {
                     cursor: self.served_from(&sharing.state, log, herd)?,
                     ..Place::default()
                 },
-                (_, Some(share)) => Place::from_now(log, herd, *share)?,
+                (sharing, Some(share)) => {
+                    if let Some(sharing) = sharing {
+                        // What this passes over may have cleared a name.
+                        Grants::new(&sharing.state, &sharing.url).doubt(herd)?;
+                    }
+                    Place::from_now(log, herd, *share)?
+                }
                 _ => Place::default(),
             },
         };
@@ -7685,7 +7708,7 @@ mod tests {
         let laptop = Writer::Device("laptop".into());
         let config = host.state().join("config.toml");
         let hosting = crate::share::Hosting::new(config, url.into(), ["alpha".to_string()].into());
-        let mut requests = Requests::new(laptop, None).sharing(Some(Sharing {
+        let shares = Sharing {
             config_dir: host.state().into(),
             state: host.state().into(),
             url: url.into(),
@@ -7693,15 +7716,24 @@ mod tests {
             device: "laptop".into(),
             hosted: Some(Arc::new(hosting)),
             serving: None,
-        }));
+        };
+        let mut requests = Requests::new(laptop.clone(), None).sharing(Some(shares.clone()));
+        let authority = EmbeddedAuthority::at(host.state());
+        let mirror =
+            crate::host_loop::mirror::Mirror::new(&authority, &*host.log, host.state(), laptop)
+                .sharing(Some(shares));
         assert_feed_stops(&host);
         host.pass(&mut requests);
         assert_eq!(feed_takes(&host, "pr-8"), Reserved::Granted);
 
         published(&host, "alpha", "desk-sync-2");
-        host.pass(&mut requests);
-
-        assert_feed_stops(&host);
+        // The publisher beside it mustn't write there, which would make the herd this machine's again.
+        for _ in 0..2 {
+            let failed = mirror.pass(None).failed;
+            assert!(failed[0].contains("desk publishes a herd"), "{failed:?}");
+            host.pass(&mut requests);
+            assert_feed_stops(&host);
+        }
     }
 
     /// The bodies of `kind` in `alpha`'s log.
@@ -7950,6 +7982,229 @@ mod tests {
         host.pass(&mut requests);
 
         assert_eq!(feed_takes(&host, "pr-7"), Reserved::Granted);
+    }
+
+    #[test]
+    fn a_name_taken_here_gives_way_to_the_one_who_got_it_while_another_machine_published_the_herd()
+    {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        assert_eq!(feed_takes(&host, "pr-7"), Reserved::Granted);
+        published(&host, "alpha", "desk-sync-2");
+        let at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
+        let granted = json!({"kind": "reservation", "member": "pr-7", "card": "7", "host": "phone", "at": at});
+        host.send("alpha", "desk-reservation-1", granted);
+        host.pass(&mut requests);
+        published(&host, "alpha", "laptop-sync-3");
+
+        host.pass(&mut requests);
+
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["reservations"]["pr-7"]["host"], "phone");
+        assert_eq!(feed_takes(&host, "pr-7"), Reserved::HeldBy("phone".into()));
+        assert_eq!(logged(&host, "reservation").len(), 1);
+    }
+
+    /// `alpha`'s reservation of `member`, ended by another machine.
+    fn cleared_elsewhere(host: &Host, member: &str) {
+        let state = host.log.snapshot("alpha").unwrap().state;
+        let cleared = crate::herd_state::reservation_cleared(&state, member);
+        assert_eq!(cleared["host"], "laptop");
+        host.send("alpha", &format!("phone-clears-{member}"), cleared);
+    }
+
+    #[test]
+    fn a_name_cleared_while_its_herd_wasnt_shared_isnt_published_once_it_is_again() {
+        for case in 0..8 {
+            let [restarted, seen_private, by_command] = [1, 2, 4].map(|bit| case & bit != 0);
+            let case = format!(
+                "restarted: {restarted}, seen private: {seen_private}, by command: {by_command}"
+            );
+            let host = Host::new();
+            let mut requests = sharing_alpha(&host);
+            feed_takes(&host, "pr-7");
+            host.pass(&mut requests);
+            assert_eq!(logged(&host, "reservation").len(), 1, "{case}");
+
+            let shares = sharing(&host, "");
+            if seen_private {
+                host.pass(&mut requests);
+            }
+            cleared_elsewhere(&host, "pr-7");
+            if by_command {
+                // As `herd share` does before it lists the herd.
+                let at = humantime::parse_rfc3339("2027-01-01T00:00:00Z").unwrap();
+                let places = host.dir.path().join("places");
+                start_from_now(&places, &*host.log, "alpha", Share::Since(at)).unwrap();
+                let grants = Grants::new(host.state(), "https://cloud.example:443");
+                grants.doubt("alpha").unwrap();
+            }
+            sharing(&host, "alpha = \"2027-01-01T00:00:00Z\"");
+            if restarted {
+                requests = sharing_requests(&host, &shares);
+            }
+            host.pass(&mut requests);
+
+            assert_eq!(logged(&host, "reservation").len(), 1, "{case}");
+            assert_eq!(feed_takes(&host, "pr-8"), Reserved::Granted, "{case}");
+            host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+            host.pass(&mut requests);
+            let answer = (0, "reserved pr-7 for phone".into());
+            assert_eq!(done_of(&host, "alpha"), answer, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_herd_shared_again_whose_log_was_compacted_gives_up_only_a_name_that_could_be_cleared() {
+        for (minutes, held) in [(0, true), (31, false)] {
+            let host = Host::new();
+            let mut requests = sharing_alpha(&host);
+            let grants = Grants::new(host.state(), "https://cloud.example:443");
+            let stores = EmbeddedAuthority::at(host.state());
+            let at = SystemTime::now() - Duration::from_secs(minutes * 60);
+            let feed = Asks::ThisFeed("laptop");
+            let taken = grants.take(stores.ledger(), "alpha", "pr-7", "7", feed, at);
+            assert!(taken.unwrap().is_ok());
+            host.pass(&mut requests);
+            sharing(&host, "");
+            host.pass(&mut requests);
+            cleared_elsewhere(&host, "pr-7");
+            let end = host.log.snapshot("alpha").unwrap().cursor;
+            host.log.compact("alpha", end).unwrap();
+            published(&host, "alpha", "laptop-sync-9");
+
+            sharing(&host, "alpha = true");
+            host.pass(&mut requests);
+
+            let state = host.log.snapshot("alpha").unwrap().state;
+            let reserved = state["reservations"]["pr-7"]["host"] == "laptop";
+            assert_eq!(reserved, held, "taken {minutes} minutes ago");
+        }
+    }
+
+    fn over_quota() -> LogError {
+        LogError::QuotaExceeded {
+            write_id: "x".into(),
+            message: "over".into(),
+        }
+    }
+
+    #[test]
+    fn a_grant_the_authority_refuses_for_good_holds_nothing_once_its_asker_was_told() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        let cloud = Flaky::over(&host);
+        (cloud.away.lock().unwrap()).push(("reservation", over_quota()));
+
+        let failed = requests.pass(&cloud, &host.desk());
+
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(done_of(&host, "alpha").0, 1);
+        assert_eq!(feed_takes(&host, "pr-7"), Reserved::Granted);
+    }
+
+    #[test]
+    fn a_host_killed_as_it_frees_a_refused_grants_name_doesnt_log_the_grant_after_a_restart() {
+        for refused_later in [false, true] {
+            let host = Host::new();
+            let mut requests = sharing_alpha(&host);
+            host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+            let place = host.dir.path().join("places/alpha.json");
+            let cloud = Flaky {
+                place: Some(place.clone()),
+                ..Flaky::over(&host)
+            };
+            if refused_later {
+                let lost = LogError::Transport("connection reset".into());
+                cloud.away.lock().unwrap().push(("reservation", lost));
+                let failed = requests.pass(&cloud, &host.desk());
+                assert_eq!(failed.len(), 1, "{failed:?}");
+            }
+            for kind in ["reservation", "request.done"] {
+                cloud.away.lock().unwrap().push((kind, over_quota()));
+            }
+            requests.pass(&cloud, &host.desk());
+            assert!(cloud.away.lock().unwrap().is_empty());
+            assert_eq!(feed_takes(&host, "pr-7"), Reserved::Granted);
+
+            // As it was on disk when the log was last read, to settle the herd.
+            let at_kill = cloud.place_read.lock().unwrap().take().unwrap();
+            std::fs::write(&place, at_kill).unwrap();
+            let shares = sharing(&host, "alpha = true");
+            host.pass(&mut sharing_requests(&host, &shares));
+
+            let case = format!("refused later: {refused_later}");
+            let sent = logged(&host, "reservation");
+            assert!(sent.iter().all(|body| body["host"] == "laptop"), "{case}");
+            let granted = codes(&host, "alpha").into_iter().any(|(code, _)| code == 0);
+            assert!(!granted, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_name_asked_for_again_whose_second_grant_is_refused_for_good_is_still_held_by_the_first() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        host.send("alpha", "phone-1", reserve("pr-7", "phone"));
+        host.pass(&mut requests);
+        host.send("alpha", "phone-2", reserve("pr-7", "phone"));
+        let cloud = Flaky::over(&host);
+        (cloud.away.lock().unwrap()).push(("reservation", over_quota()));
+
+        let failed = requests.pass(&cloud, &host.desk());
+
+        assert!(failed.is_empty(), "{failed:?}");
+        let codes: Vec<i64> = codes(&host, "alpha").into_iter().map(|(c, _)| c).collect();
+        assert_eq!(codes, [0, 1]);
+        assert_eq!(feed_takes(&host, "pr-7"), Reserved::HeldBy("phone".into()));
+    }
+
+    #[test]
+    fn a_member_recorded_after_the_clock_was_set_back_ends_the_name_taken_for_it() {
+        for published_first in [false, true] {
+            let host = Host::new();
+            let mut requests = sharing_alpha(&host);
+            feed_takes(&host, "pr-7");
+            if published_first {
+                host.pass(&mut requests);
+            }
+            let mut record = self::member("pr-7", "alpha");
+            let earlier = SystemTime::now() - Duration::from_secs(3600);
+            record.created = humantime::format_rfc3339_seconds(earlier).to_string();
+            let mut stores = EmbeddedAuthority::at(host.state());
+            stores.ledger_mut().record(record.clone()).unwrap();
+            for n in 1..=3 {
+                mirrored(&host);
+                host.pass(&mut requests);
+                let set = json!({"kind": "ledger.member_set", "member": "pr-7", "record": record});
+                host.send("alpha", &format!("laptop-set-{n}"), set);
+            }
+            host.pass(&mut requests);
+
+            let sent = logged(&host, "reservation").len();
+            assert_eq!(sent, usize::from(published_first));
+            let state = host.log.snapshot("alpha").unwrap().state;
+            assert_eq!(state["reservations"], json!({}));
+        }
+    }
+
+    #[test]
+    fn a_reservation_that_landed_after_a_record_dated_before_it_is_ended() {
+        let host = Host::new();
+        let mut requests = sharing_alpha(&host);
+        let record = started(&host, "pr-7");
+        let set = json!({"kind": "ledger.member_set", "member": "pr-7", "record": record});
+        host.send("alpha", "laptop-sync-2", set);
+        let ahead = SystemTime::now() + Duration::from_secs(3600);
+        let at = humantime::format_rfc3339_seconds(ahead).to_string();
+        let late = json!({"kind": "reservation", "member": "pr-7", "card": "7", "host": "laptop", "at": at});
+        host.send("alpha", "laptop-taken-pr-7", late);
+
+        host.pass(&mut requests);
+
+        let state = host.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["reservations"], json!({}));
     }
 
     #[test]
@@ -8589,8 +8844,11 @@ mod tests {
 
     /// A cloud that logs `first`, a write ID and body, just before the first
     /// shepherd's event the host writes, or loses its ack of each kind in `unheard` once,
-    /// or turns each kind in `away` away once, logging nothing.
+    /// or turns each kind in `away` away once, logging nothing. Keeps in
+    /// `place_read` what the file `place` held at the last snapshot.
     struct Flaky {
+        place: Option<PathBuf>,
+        place_read: std::sync::Mutex<Option<Vec<u8>>>,
         log: Arc<InProcessLog>,
         first: std::sync::Mutex<Option<(&'static str, Value)>>,
         unheard: std::sync::Mutex<Vec<&'static str>>,
@@ -8601,6 +8859,8 @@ mod tests {
     impl Flaky {
         fn over(host: &Host) -> Flaky {
             Flaky {
+                place: None,
+                place_read: None.into(),
                 log: host.log.clone(),
                 first: None.into(),
                 unheard: vec![].into(),
@@ -8639,6 +8899,9 @@ mod tests {
         }
 
         fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            if let Some(place) = &self.place {
+                *self.place_read.lock().unwrap() = std::fs::read(place).ok();
+            }
             self.log.snapshot(herd)
         }
 
