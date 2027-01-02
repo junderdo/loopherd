@@ -1602,12 +1602,13 @@ fn run() -> ExitCode {
         }
         Command::InstallSummary(args) => ("install-summary", run_install_summary(args)),
     };
-    if queues
-        && let Ok(authority) = &authority
-        && let Err(e) = queue_host_writes(authority)
-        && !(in_claudes_sandbox() && write_refused(&e))
-    {
-        eprintln!("loopherd {command}: warning: queue the writes for the authority: {e:#}");
+    if queues && let Ok(authority) = &authority {
+        let failed = queue_host_writes(authority).unwrap_or_else(|e| vec![e]);
+        for e in failed {
+            if !(in_claudes_sandbox() && write_refused(&e)) {
+                eprintln!("loopherd {command}: warning: queue the writes for the authority: {e:#}");
+            }
+        }
     }
     finish(command, result)
 }
@@ -2000,7 +2001,11 @@ fn own_then_followed(
                 return Ok(mine);
             }
             let theirs = run_revive(&mut hosting, dry_run, None, startup, same_workspace)?;
-            queue_host_writes(&hosting)?;
+            let failed = queue_host_writes(&hosting)?;
+            if !failed.is_empty() {
+                let failed: Vec<String> = failed.iter().map(|e| format!("{e:#}")).collect();
+                bail!("{}", failed.join("; "));
+            }
             Ok(mine.max(theirs))
         };
         return ("revive", revive());
@@ -2252,13 +2257,14 @@ fn is_hook(command: &Command) -> bool {
     )
 }
 
-/// Queues the writes this machine's own members made for the authority it joined.
-fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
+/// Queues the writes this machine's own members made for the authority it
+/// joined, returning why each herd whose writes weren't queued failed.
+fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<Vec<anyhow::Error>> {
     let home = dirs::home(dirs::env).context(dirs::Unset::Home)?;
     let own = authority.with_own_members();
     let outbox =
         host_loop::outbox::Outbox::following(joined::Place::from_env()?, own.local_paths().state);
-    outbox.queue(&own, &home, None)
+    Ok(outbox.queue(&own, &home, None)?.failed)
 }
 
 /// Whether this runs inside Claude Code's sandbox, where a member isn't meant

@@ -33,7 +33,7 @@ use crate::share::Sharing;
 use crate::tui::watcher::{Signal, Watch};
 use crate::watch::loop_checks;
 use mirror::{Loops, Mirror, Pass, Published, PushedAgents};
-use outbox::Outbox;
+use outbox::{Outbox, QueuePass};
 use requests::{Desk, Requests, Writer};
 use shepherd_work::ShepherdWork;
 
@@ -268,7 +268,8 @@ impl MembersHost<'_> {
             let agents = pushed.read(self.desk.herdr, self.desk.authority.ledger());
             let Passed {
                 panes,
-                applied,
+                in_step,
+                complete,
                 failed,
             } = self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
             let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
@@ -283,13 +284,14 @@ impl MembersHost<'_> {
                 eprintln!("loopherd: {failure}");
             }
             said = failed;
-            // One key for every herd here, as they are queued together.
-            let own = panes.map(|panes| (String::new(), panes));
-            let own = own.into_iter().collect();
-            self.watch.show(match applied {
-                true => pushed.passed(own, true),
-                false => pushed.failed(own),
-            });
+            let (mut synced, missed): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                (panes.into_iter()).partition(|(herd, _)| in_step.contains(herd));
+            // One whose members here all left the ledger has no panes.
+            for herd in in_step {
+                synced.entry(herd).or_default();
+            }
+            pushed.failed(missed);
+            self.watch.show(pushed.passed(synced, complete));
             match self.watch.signals.recv_timeout(self.poll) {
                 Ok(Signal::Invalidated) => pushed.changed(),
                 Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -336,13 +338,15 @@ impl MembersHost<'_> {
         }
         let place = fold.place().clone();
         let outbox = Outbox::following(place.clone(), self.dirs.state);
-        let mut panes = None;
+        let mut panes = BTreeMap::<String, Vec<String>>::new();
         let queued = crate::joined::hosting(self.dirs, &self.key, self.url, Members::Own).and_then(
             |hosting| {
                 let entries = hosting.ledger().entries()?;
-                let own = (entries.values())
-                    .filter(|r| !r.retired && r.herd.as_ref().is_some_and(|h| place.follows(h)));
-                panes = Some(own.map(|r| r.pane_id.clone()).collect());
+                for record in entries.into_values().filter(|r| !r.retired) {
+                    if let Some(herd) = record.herd.filter(|herd| place.follows(herd)) {
+                        panes.entry(herd).or_default().push(record.pane_id);
+                    }
+                }
                 if synced.is_ok() && !*rebased {
                     let label = hosting
                         .ledger()
@@ -354,14 +358,18 @@ impl MembersHost<'_> {
                 outbox.queue(&hosting, self.dirs.home, agents)
             },
         );
-        let applied = queued.is_ok();
-        if let Err(e) = queued {
-            failed.push(format!("queue this machine's members' writes: {e:#}"));
-        }
+        let queued = queued.unwrap_or_else(|e| QueuePass {
+            failed: vec![e],
+            ..QueuePass::default()
+        });
+        let said = |e| format!("queue this machine's members' writes: {e:#}");
+        let complete = queued.failed.is_empty();
+        failed.extend(queued.failed.iter().map(said));
         failed.extend(outbox.send(&*self.log, SystemTime::now()));
         Passed {
             panes,
-            applied,
+            in_step: queued.in_step,
+            complete,
             failed,
         }
     }
@@ -369,10 +377,12 @@ impl MembersHost<'_> {
 
 /// What one [`MembersHost::pass`] did.
 struct Passed {
-    /// The panes of this machine's unretired members; `None` when its ledger couldn't be read.
-    panes: Option<Vec<String>>,
-    /// Whether what changed was queued, herdr's answer included.
-    applied: bool,
+    /// The panes of this machine's unretired members, by herd; none when its ledger couldn't be read.
+    panes: BTreeMap<String, Vec<String>>,
+    /// The herds whose changes were queued, herdr's answer included.
+    in_step: BTreeSet<String>,
+    /// Whether that is every herd with members here.
+    complete: bool,
     failed: Vec<String>,
 }
 
@@ -1017,6 +1027,17 @@ mod tests {
 
     #[test]
     fn a_joined_host_keeps_a_herd_current_while_a_later_one_is_unreadable() {
+        a_joined_host_keeps_alpha_current_beside_an_unreadable("beta");
+    }
+
+    #[test]
+    fn a_joined_host_keeps_a_herd_current_while_an_earlier_one_is_unreadable() {
+        a_joined_host_keeps_alpha_current_beside_an_unreadable("aardvark");
+    }
+
+    /// Runs a joined machine with a member of `alpha` and one, bobby, of
+    /// `unreadable`, whose mailbox can't be read until the end.
+    fn a_joined_host_keeps_alpha_current_beside_an_unreadable(unreadable: &str) {
         use crate::herdr::AgentStatus;
         use crate::herdr::events::Subscription;
         use crate::herdr::fake::Which;
@@ -1027,7 +1048,7 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), "host = \"laptop\"\n").unwrap();
         let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
-        for herd in ["alpha", "beta"] {
+        for herd in ["alpha", unreadable] {
             let defined =
                 json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
             log.append(herd, "authority:sync-1", defined).unwrap();
@@ -1041,7 +1062,7 @@ mod tests {
             .unwrap()
         };
         let mut stores = EmbeddedAuthority::new(&state, Some(&config));
-        for (name, pane, herd) in [("pr-7", PANE, "alpha"), ("bobby", "w9:p5", "beta")] {
+        for (name, pane, herd) in [("pr-7", PANE, "alpha"), ("bobby", "w9:p5", unreadable)] {
             stores
                 .ledger_mut()
                 .record(record(name, pane, herd))
@@ -1123,9 +1144,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(300));
                 assert_eq!(asked.load(Ordering::SeqCst), before, "read with no push");
 
-                assert!(!sent("beta", "bobby", "working"));
+                assert!(!sent(unreadable, "bobby", "working"));
                 std::fs::remove_dir(&mailbox).unwrap();
-                until("bobby sent", &|| sent("beta", "bobby", "working"));
+                until("bobby sent", &|| sent(unreadable, "bobby", "working"));
             });
             let checked = checking.join();
             stop.store(true, Ordering::SeqCst);

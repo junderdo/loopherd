@@ -666,6 +666,9 @@ time ([D363](decisions/D363.md)):
 - **Offline.** Commands and hooks only queue, so they never wait on the
   network. A write that can't reach the host holds up the rest of its herd
   until the next pass; on reconnect the outbox goes out in order.
+- **Unreadable here.** A herd whose files on this machine can't be read is
+  named in `loopherd host`'s output and holds up no other herd; what changed
+  in it is queued once they can be read.
 - **Restart.** `<herd>.sent`, beside the outbox, counts the writes the host
   acked, so a restart sends only what's after it. A write sent twice is
   acked as a duplicate and applied once. On start, `loopherd host` also
