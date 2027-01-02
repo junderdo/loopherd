@@ -460,8 +460,8 @@ What differs from the shepherd:
   account form your prompt gives, with `--merge` for `--squash` if your
   herd declines `squash-merge`. Leave out `--delete-branch`. If another PR
   must merge first, name it. Single-quote the report, `loopherd report
-  --kind question '<question with the merge line>'`: double quotes run any
-  `$(...)` in it and can leak a token.
+  --kind question '<question with merge line>'`: double quotes run any
+  `$(...)` and can leak a token.
 - **Another machine's PR.** `land` refuses it, naming the lead that lands
   it. Leave it to that lead, and don't merge it yourself. If none runs:
   `loopherd docs lead-review`.
