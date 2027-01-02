@@ -972,23 +972,25 @@ fn tag_actor(
 
 /// Whether a later round of this watch may ask about a failed unlock not yet
 /// asked about, in its lead's herd or, for the shepherd, any it reads with no
-/// open lead. No watch would, once `drained` ends this one.
+/// open lead. No watch would, once `drained` ends this one. A herd whose repo
+/// is a member's clone has none to come, as its rounds end before asking (D445).
 fn question_to_come(ledger: &dyn Ledger, req: &Request, reader: &Reader) -> Result<bool> {
     let Some(paths) = req.herd_files else {
         return Ok(false);
     };
+    let entries = ledger.entries()?;
     let to_come = |herd: &str| {
         // As a round does, takes an unreadable lock ledger for one with nothing to ask.
         crate::lfs_lock::has_stranded(&paths.state, herd).unwrap_or(false)
             && herd::repo(paths, herd).map_or(true, |repo| {
-                crate::lfs_lock::may_ask(req.lfs, &paths.state, &repo, herd)
+                clone_refusal(&entries, ledger.host(), &repo).is_none()
+                    && crate::lfs_lock::may_ask(req.lfs, &paths.state, &repo, herd)
             })
     };
     let scope = match reader {
         Reader::Lead { herd, .. } => return Ok(to_come(herd)),
         Reader::Shepherd(scope) => scope,
     };
-    let entries = ledger.entries()?;
     // An unreadable folder of herd files is warned of by the round.
     let herds = paths.definitions.names().unwrap_or_default();
     Ok((herds.iter())
@@ -10251,6 +10253,32 @@ mod tests {
         world.pause();
         world.herdr.set_status("lead-cards", AgentStatus::Idle);
         assert_eq!(world.shepherd().unwrap(), ["all drained"]);
+    }
+
+    #[test]
+    fn a_failed_unlock_of_a_herd_in_a_member_clone_holds_off_no_drained() {
+        for lead in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut world = Checked::drained();
+            let _broker = world.with_a_drained_herd();
+            if !lead {
+                world.retire("lead-cards");
+            }
+            let server = FakeLfs::new("o");
+            world.stranded(&server);
+            let clone = world.in_a_member_clone(root.path());
+            let me = server.as_user("me");
+
+            let refused = world.once_on(&me, lead).unwrap();
+            assert_eq!(refused, [clone_refused(&clone)], "lead {lead}");
+            let drained = if lead { "cards drained" } else { "all drained" };
+            assert_eq!(world.once_on(&me, lead).unwrap(), [drained]);
+            assert_eq!(world.lock_questions(), 0);
+
+            world.back_in_its_repo(&clone);
+            world.once_on(&me, lead);
+            assert_eq!(world.lock_questions(), 1, "never asked once allowed");
+        }
     }
 
     impl Checked {
