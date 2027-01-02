@@ -592,3 +592,46 @@ fn a_herd_whose_publisher_cant_be_told_doesnt_stop_a_private_ones_feed() {
     let (reserved, _) = own.reserve("gamma", "pr-2", "2").unwrap();
     assert_eq!(reserved, Reserved::Granted);
 }
+
+#[test]
+fn a_removal_whose_grants_cant_be_written_isnt_begun() {
+    let desk = Desk::publishing(&["alpha", "beta"]);
+    let grant = json!({"card": "1", "host": "desk", "at": "2026-12-01T10:00:00Z"});
+    let kept = json!({"url": desk.pairing.url, "herds": {"alpha": {"pr-1": grant}}});
+    std::fs::write(desk.grants(), kept.to_string()).unwrap();
+    let lock = desk.grants().with_extension("lock");
+    std::fs::create_dir(&lock).unwrap();
+    let mut host = desk.host();
+    desk.delete("alpha");
+
+    let why = host.fails();
+
+    assert!(why.contains("grants.lock"), "{why}");
+    assert!(!desk.dir.path().join("authority/removing.json").exists());
+    let now = std::fs::read_to_string(desk.grants()).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&now).unwrap(), kept);
+    std::fs::remove_dir(&lock).unwrap();
+    desk.define("alpha", "/r");
+    assert_eq!(host.shares(), "alpha = true\nbeta = true");
+    assert!(!desk.log_of("alpha").contains("herd.removed"));
+}
+
+#[test]
+fn a_removal_another_machine_may_have_begun_before_a_compaction_isnt_finished_here() {
+    let desk = Desk::publishing(&["alpha", "beta"]);
+    desk.log.unreadable.lock().unwrap().insert("beta".into());
+    let mut host = desk.host();
+    host.fails();
+    // Never read here; its member's record is still to be removed.
+    let member = json!({"kind": "ledger.member_set", "member": "n", "record": {"name": "n"}});
+    desk.logged("alpha", "laptop-sync-89", member);
+    desk.logged("alpha", "laptop-sync-90", json!({"kind": "herd.removed"}));
+    let head = desk.log.inner.snapshot("alpha").unwrap().cursor;
+    desk.log.inner.compact("alpha", head).unwrap();
+    desk.log.unreadable.lock().unwrap().clear();
+    desk.delete("alpha");
+
+    assert_eq!(host.shares(), "beta = true");
+
+    assert_eq!(desk.log.inner.snapshot("alpha").unwrap().cursor, head);
+}

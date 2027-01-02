@@ -48,17 +48,35 @@ impl Begun {
         })
     }
 
-    /// Adds `herds`, on disk before it returns.
-    pub fn add(&self, herds: &[String]) -> Result<()> {
+    /// Adds `herds`, on disk before it returns, and gives those it lacked.
+    pub fn add(&self, herds: &[String]) -> Result<Vec<String>> {
         let mut kept = self.herds()?;
-        let before = kept.len();
-        kept.extend(herds.iter().cloned());
-        if kept.len() == before {
+        let new = herds.iter().filter(|herd| !kept.contains(*herd)).cloned();
+        let new: Vec<String> = new.collect();
+        if !new.is_empty() {
+            kept.extend(new.iter().cloned());
+            self.write(kept)?;
+        }
+        Ok(new)
+    }
+
+    /// Takes out `herds`, just added, as nothing was sent of their removal.
+    pub fn take_back(&self, herds: &[String]) -> Result<()> {
+        if herds.is_empty() {
             return Ok(());
         }
+        let mut kept = self.herds()?;
+        kept.retain(|herd| !herds.contains(herd));
+        match kept.is_empty() {
+            true => self.clear(),
+            false => self.write(kept),
+        }
+    }
+
+    fn write(&self, herds: BTreeSet<String>) -> Result<()> {
         let kept = Kept {
             url: self.url.clone(),
-            herds: kept,
+            herds,
         };
         crate::joined::write_replacing_flushed(&self.path, &serde_json::to_string(&kept)?)
     }
@@ -71,5 +89,26 @@ impl Begun {
             }
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taking_back_leaves_only_what_was_begun_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let begun = Begun::new(dir.path(), "https://a");
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(begun.add(&names(&["alpha"])).unwrap(), ["alpha"]);
+        let new = begun.add(&names(&["alpha", "beta"])).unwrap();
+        assert_eq!(new, ["beta"]);
+
+        begun.take_back(&new).unwrap();
+        assert_eq!(begun.herds().unwrap(), BTreeSet::from(["alpha".into()]));
+
+        begun.take_back(&names(&["alpha"])).unwrap();
+        assert!(!begun.path.exists());
     }
 }

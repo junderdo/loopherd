@@ -1266,7 +1266,10 @@ authority counts only once it has held still for two seconds. Until then:
   file you make under that name is a new herd and private: its feed tells the
   authority nothing and doesn't wait for it. Of several herds whose files are
   gone, the removals begin together, before the first is sent. A try that fails
-  on this machine before that, as when `grants.json` can't be read, begins none.
+  on this machine before that, as when `grants.json` can't be read or written,
+  begins none. One begun isn't finished if the herd's log was compacted since
+  until it no longer says who published the herd, as another machine may have
+  taken it over.
   The host keeps the removals it began in `removing.json` in the state dir's
   `authority` folder, until `config.toml` has the new form.
 - **An unreadable removing.json** stops the host from publishing and every feed,

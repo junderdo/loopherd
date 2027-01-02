@@ -210,6 +210,26 @@ impl Grants {
         self.write(&kept)
     }
 
+    /// As [`Grants::leave_out`], of all of `herds` at once, running `begin` once
+    /// that can hardly fail anymore. Nothing is dropped when `begin` fails.
+    pub fn leave_out_once_begun(
+        &self,
+        herds: &[String],
+        begin: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let _held = self.lock()?;
+        let before = self.read()?;
+        let mut kept = before.clone();
+        for herd in herds {
+            kept.herds.remove(herd);
+            kept.unsure.remove(herd);
+        }
+        if kept == before {
+            return begin();
+        }
+        crate::joined::write_replacing_after(&self.path, &serde_json::to_string(&kept)?, begin)
+    }
+
     /// Forgets the grants that `events` of `herd`'s log clear. One this feed
     /// took is ended by nothing else in the log.
     pub fn end_cleared(&self, herd: &str, events: &[Event]) -> Result<()> {

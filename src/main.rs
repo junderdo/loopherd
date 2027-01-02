@@ -7554,18 +7554,20 @@ impl<'a> Conversion<'a> {
         let gone: Vec<String> = gone.into_iter().cloned().collect();
         // What can fail on this machine alone comes first, as nothing is begun then.
         let grants = self.grants()?;
-        for herd in &gone {
-            grants.has(herd)?;
-        }
         // All of them before anything is sent: the first event removes a herd
         // there even if its answer is lost, and one that fails ends this try.
-        self.begun.add(&gone)?;
-        self.removing.extend(gone.iter().cloned());
-        for herd in &gone {
-            self.hosting.forget(herd);
-            // A herd made under its name is private, and holds none of its names.
-            grants.leave_out(herd)?;
+        let mut new = vec![];
+        // A herd made under such a name is private, and holds none of its names.
+        let begun = grants.leave_out_once_begun(&gone, || {
+            new = self.begun.add(&gone)?;
+            Ok(())
+        });
+        if let Err(e) = begun {
+            self.begun.take_back(&new)?;
+            return Err(e);
         }
+        gone.iter().for_each(|herd| self.hosting.forget(herd));
+        self.removing.extend(gone.iter().cloned());
         let named = gone.join(", ");
         for herd in &gone {
             mirror.publish_removed(herd, 1).with_context(|| {
