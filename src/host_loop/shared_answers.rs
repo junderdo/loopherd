@@ -885,3 +885,73 @@ fn an_error_starting_a_queue_lines_member_doesnt_show_the_name_the_line_held() {
         assert!(!untrusted.contains("topsecret"), "{untrusted}");
     }
 }
+
+#[test]
+fn a_private_lead_with_no_record_in_the_ledger_is_not_named() {
+    let mut laptop = Laptop::new(Private {
+        herd: "hush",
+        ..TOPSECRET
+    });
+    laptop.redefine(|text| text.replace("cat notes >&2; exit 3", "true"));
+    // pr-9, which is done, in the worktree that lead would have.
+    let mut member = laptop.stores().ledger().entries().unwrap()["pr-9"].clone();
+    member.worktree = Some(laptop.root.path().join("repo-worktrees/lead-hush"));
+    laptop.stores().ledger_mut().remove("pr-9").unwrap();
+    laptop.stores().ledger_mut().record(member).unwrap();
+    let sandbox = laptop.home().join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let kept = sandbox.join("lead-hush.lead.json");
+    std::fs::write(&kept, r#"{"herd": "hush", "args": []}"#).unwrap();
+    let (_, taken) = laptop.answer(feed(false));
+    assert!(taken.contains("names lead [private]'s worktree"), "{taken}");
+
+    laptop.run_by_lead(&sandbox.join("lead-hush.json"));
+    std::fs::write(&kept, "not json").unwrap();
+    let (_, unparsed) = laptop.answer(feed(false));
+    let said = "parse <root>/home/sandbox/[private].lead.json: ";
+    assert!(unparsed.contains(said), "{unparsed}");
+
+    // The path is the one pr-9's own record names.
+    assert!(!taken.contains("lead lead-hush"), "{taken}");
+    assert!(!unparsed.contains("hush"), "{unparsed}");
+}
+
+#[test]
+fn a_private_name_a_queues_branch_ends_in_is_cut_from_its_worktrees_path() {
+    let mut laptop = Laptop::new(TOPSECRET);
+    laptop.queue("topsecret\n");
+    laptop.redefine(|text| {
+        text.replace("branch = \"pr-{n}\"", "branch = \"feat/{n}\"")
+            .replace("name = \"pr-{n}\"", "name = \"pr-x\"")
+            .replace("locks = \"cat cards/{n}\"\n", "")
+    });
+    let there = laptop.root.path().join("repo-worktrees/feat-topsecret");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("x"), "not a worktree").unwrap();
+
+    let (_, refused) = laptop.answer(feed(false));
+
+    assert!(
+        refused.contains("<root>/repo-worktrees/feat-[private]"),
+        "{refused}"
+    );
+    assert!(!refused.contains("topsecret"), "{refused}");
+}
+
+#[test]
+fn a_leads_record_with_a_value_of_the_wrong_type_isnt_quoted() {
+    let mut laptop = Laptop::new(TOPSECRET);
+    laptop.redefine(|text| text.replace("cat notes >&2; exit 3", "true"));
+    let sandbox = laptop.home().join("sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    laptop.run_by_lead(&sandbox.join("lead-topsecret.json"));
+    let kept = sandbox.join("lead-topsecret.lead.json");
+    std::fs::write(&kept, r#"{"herd": "topsecret", "args": "--topsecret"}"#).unwrap();
+
+    let (_, unparsed) = laptop.answer(feed(false));
+
+    let said = "parse <root>/home/sandbox/[private].lead.json: it isn't as loopherd writes it, at \
+                line 1 column ";
+    assert!(unparsed.contains(said), "{unparsed}");
+    assert!(!unparsed.contains("topsecret"), "{unparsed}");
+}

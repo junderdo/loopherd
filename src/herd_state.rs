@@ -519,6 +519,13 @@ pub fn diff(folded: &Value, observed: &Value) -> Vec<Value> {
     bodies
 }
 
+/// The event bodies left to send of the removal of the herd `folded`, none
+/// once all of it is gone. They begin with `herd.removed`, so one stopped
+/// partway has some left though its herd is `null`.
+pub fn removal(folded: &Value) -> Vec<Value> {
+    diff(folded, &empty())
+}
+
 /// The loop lines that began or ended. A `merged` never ends before its member does.
 fn loop_changes(folded: &Value, observed: &Value) -> Vec<Value> {
     let mut bodies = vec![];

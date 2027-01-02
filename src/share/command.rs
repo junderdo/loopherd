@@ -128,11 +128,11 @@ pub fn share(
             "{herd} is listed in [shared] already; sending what {url} lacks of it"
         )?;
     } else {
-        say_what_goes_up(herd, url, people, &observed, left, out)?;
+        say_what_goes_up(herd, url, people, (&observed, &folded), left, out)?;
         agree(herd, how, input, out)?;
     }
 
-    let _held = sharing.publishing()?;
+    mirror.hold()?;
     // Read again, as it may have been listed or taken off while this asked.
     let relisted = sharing.now()?.get(herd).copied();
     let share = match relisted {
@@ -140,7 +140,8 @@ pub fn share(
         None => list(ground, herd)?,
     };
     if let Err(e) = mirror.publish(herd, share, ground.agents, TRIES) {
-        if mirror.sent() > 0 || relisted.is_some() {
+        // While it gave way the host may have sent some of it.
+        if mirror.sent() > 0 || mirror.gave_way() || relisted.is_some() {
             return Err(e.context(format!(
                 "{herd} is listed in [shared], but not all of it went up; `loopherd host` goes \
                  on sending the rest, and running this again waits for it"
@@ -236,9 +237,10 @@ pub fn share_on_serve(
     let share = listed.unwrap_or_else(|| Share::Since(SystemTime::now()));
     let lacks = |share: Share| {
         let (folded, _) = mirror.folded(herd)?;
-        mirror.first_events(herd, share, &folded, None)
+        let (events, observed, left) = mirror.first_events(herd, share, &folded, None)?;
+        anyhow::Ok((events, observed, left, folded))
     };
-    let (events, observed, left) = lacks(share)?;
+    let (events, observed, left, folded) = lacks(share)?;
     if how.dry_run {
         for event in &events {
             writeln!(out, "{event}")?;
@@ -257,7 +259,8 @@ pub fn share_on_serve(
         None => {
             let people = (ground.people)().context("read who is on the account")?;
             let here = people.people.iter().filter(|p| p.removed_at.is_none());
-            say_what_goes_up(herd, ON, here.count(), &observed, left, out)?;
+            let goes = (&observed, &folded);
+            say_what_goes_up(herd, ON, here.count(), goes, left, out)?;
             agree(herd, how, input, out)?;
             crate::config::set_share(&ground.config, herd, share)?;
         }
@@ -325,7 +328,6 @@ pub struct Moving<'a> {
     ground: &'a Ground<'a>,
     herd: &'a str,
     mirror: Mirror<'a>,
-    _held: crate::lock::Lock,
 }
 
 impl<'a> Moving<'a> {
@@ -340,11 +342,11 @@ impl<'a> Moving<'a> {
                  once it can be reached"
             )
         })?;
+        mirror.hold()?;
         Ok(Moving {
             ground,
             herd,
             mirror,
-            _held: ground.sharing.publishing()?,
         })
     }
 
@@ -356,9 +358,10 @@ impl<'a> Moving<'a> {
         }
     }
 
-    /// Notes that the herd is about to become `new` here, for
-    /// [`Moving::left_unpublished`] once that is interrupted.
-    pub fn renames_to(&self, new: &str) -> Result<()> {
+    /// Notes that the herd became `new` here, for [`Moving::left_unpublished`]
+    /// once its publishing is interrupted. Only then, as until its file moved a
+    /// `new` may be one written by hand, which nobody agreed to share.
+    pub fn renamed_to(&self, new: &str) -> Result<()> {
         let file = Renaming::file(&self.ground.sharing.state);
         crate::joined::write_replacing(&file, &serde_json::to_string(&self.renaming(new))?)
     }
@@ -520,11 +523,12 @@ fn refuse_oversized(herd: &str, url: &str, events: &[Value]) -> Result<()> {
     Ok(())
 }
 
+/// Says what of `herd` goes to `url`: `observed`, where the log holds `folded`.
 fn say_what_goes_up(
     herd: &str,
     url: &str,
     people: usize,
-    observed: &Value,
+    (observed, folded): (&Value, &Value),
     left: Left,
     out: &mut dyn Write,
 ) -> Result<()> {
@@ -534,8 +538,11 @@ fn say_what_goes_up(
         _ => 0,
     };
     let entries = (observed["mailboxes"].as_object().into_iter())
-        .flat_map(|mailboxes| mailboxes.values())
-        .map(len)
+        .flatten()
+        // Those the log dropped only hold their place.
+        .map(|(member, entries)| {
+            len(entries).saturating_sub(crate::herd_state::mailboxes::start(folded, member))
+        })
         .sum();
     let paused = match observed["paused"].is_null() {
         true => "not paused now",
@@ -611,6 +618,8 @@ mod tests {
         host: Option<(crate::lock::Lock, HostFile)>,
         role: Role,
         self_hosted: bool,
+        /// Why the list of people is only the last one read.
+        unread: Option<String>,
         /// Each herd whose log was read by name.
         asked: Mutex<Vec<String>>,
     }
@@ -667,6 +676,7 @@ mod tests {
                 host: None,
                 role: Role::Owner,
                 self_hosted: false,
+                unread: None,
                 asked: Mutex::default(),
                 dir,
             };
@@ -735,7 +745,7 @@ mod tests {
                         person("eve", Role::Owner, Some("2026-12-01T00:00:00Z".into())),
                     ],
                     you: Some("ann".into()),
-                    unread: None,
+                    unread: self.unread.clone(),
                 })
             };
             run(&Ground {
@@ -886,7 +896,7 @@ mod tests {
         assert!(!left("beta"), "beta is private, and was never alpha");
         desk.with(|ground| {
             let moving = Moving::begin(ground, "alpha").unwrap();
-            moving.renames_to("beta").unwrap();
+            moving.renamed_to("beta").unwrap();
         });
         assert!(left("beta") && !left("gamma"));
         forget_renaming(desk.dir.path(), "beta").unwrap();
@@ -1078,5 +1088,351 @@ mod tests {
                 .to_string()
                 .contains("tower publishes a herd gamma")
         );
+    }
+
+    #[test]
+    fn what_goes_up_leaves_out_the_entries_the_log_dropped() {
+        let desk = Desk::new();
+        desk.record(json!({}));
+        for n in 0..502 {
+            let body = Body::Done {
+                text: n.to_string(),
+            };
+            let entry = Entry::new(SystemTime::now(), body);
+            desk.authority.mailboxes().append("lh-1", &entry).unwrap();
+        }
+        let (shared, said) = desk.share(YES, "");
+        shared.unwrap();
+        assert!(said.contains("502 mailbox entries, in full"), "{said}");
+        crate::config::remove_share(&desk.config(), "alpha").unwrap();
+
+        let (shared, said) = desk.share(YES, "");
+
+        shared.unwrap();
+        assert!(said.contains("500 mailbox entries, in full"), "{said}");
+    }
+
+    /// `RefusingLog`, rate-limited until `loopherd host` could publish.
+    struct Limited<'a> {
+        inner: &'a RefusingLog,
+        /// Told once it refused one.
+        refused: std::sync::mpsc::Sender<()>,
+        host_published: &'a std::sync::atomic::AtomicBool,
+        asked: Instant,
+    }
+
+    impl HerdLog for Limited<'_> {
+        fn append(
+            &self,
+            herd: &str,
+            write_id: &str,
+            body: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            if self
+                .host_published
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return self.inner.append(herd, write_id, body);
+            }
+            let waited = self.asked.elapsed();
+            assert!(waited < Duration::from_secs(20), "the host never could");
+            let _ = self.refused.send(());
+            Err(LogError::RateLimited {
+                write_id: write_id.into(),
+                retry_after_ms: 1,
+            })
+        }
+        fn read_after(
+            &self,
+            herd: &str,
+            cursor: u64,
+        ) -> Result<Vec<crate::herd_log::Event>, LogError> {
+            self.inner.read_after(herd, cursor)
+        }
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.inner.snapshot(herd)
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.inner.herds()
+        }
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.inner.compact(herd, through)
+        }
+    }
+
+    /// Runs `publish` on a log that is rate-limited until a host's pass gets its turn.
+    fn while_rate_limited(desk: &Desk, publish: &dyn Fn(&Ground)) {
+        let published = std::sync::atomic::AtomicBool::new(false);
+        let (refused, limited) = std::sync::mpsc::channel();
+        desk.with(|ground| {
+            let (sharing, published) = (ground.sharing.clone(), &published);
+            std::thread::scope(|scope| {
+                let host = scope.spawn(move || {
+                    limited.recv_timeout(Duration::from_secs(20)).unwrap();
+                    let _held = sharing.publishing().unwrap();
+                    published.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let log = Limited {
+                    inner: &desk.log,
+                    refused,
+                    host_published: published,
+                    asked: Instant::now(),
+                };
+                publish(&Ground {
+                    log: &log,
+                    ..*ground
+                });
+                host.join().unwrap();
+            });
+        });
+    }
+
+    #[test]
+    fn the_host_publishes_its_other_herds_while_a_share_waits_out_a_rate_limit() {
+        let desk = Desk::new();
+        desk.record(json!({}));
+        while_rate_limited(&desk, &|ground| {
+            share(ground, "alpha", YES, &mut &b""[..], &mut vec![]).unwrap();
+        });
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["ledger"]["lh-1"]["name"], "lh-1");
+
+        while_rate_limited(&desk, &|ground| {
+            let moving = Moving::begin(ground, "alpha").unwrap();
+            moving.removed().unwrap();
+        });
+        assert!(desk.log.snapshot("alpha").unwrap().state["herd"].is_null());
+    }
+
+    #[test]
+    fn a_share_that_fails_once_it_let_the_host_publish_leaves_the_herd_listed() {
+        let desk = Desk::refused([
+            LogError::RateLimited {
+                write_id: String::new(),
+                retry_after_ms: 1,
+            },
+            LogError::QuotaExceeded {
+                write_id: String::new(),
+                message: "20 herds".into(),
+            },
+        ]);
+
+        let (shared, _) = desk.share(YES, "");
+
+        let why = format!("{:#}", shared.unwrap_err());
+        assert!(why.contains("not all of it went up"), "{why}");
+        let shares = crate::config::shares(&desk.config()).unwrap();
+        assert!(shares.contains_key("alpha"));
+    }
+
+    /// The log of an authority that can't be reached.
+    struct Down;
+
+    impl Down {
+        fn why<T>() -> Result<T, LogError> {
+            Err(LogError::Transport("connection refused".into()))
+        }
+    }
+
+    impl HerdLog for Down {
+        fn append(
+            &self,
+            _: &str,
+            _: &str,
+            _: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            Down::why()
+        }
+        fn read_after(&self, _: &str, _: u64) -> Result<Vec<crate::herd_log::Event>, LogError> {
+            Down::why()
+        }
+        fn snapshot(&self, _: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            Down::why()
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            Down::why()
+        }
+        fn compact(&self, _: &str, _: u64) -> Result<(), LogError> {
+            Down::why()
+        }
+    }
+
+    #[test]
+    fn a_removal_or_rename_begins_only_once_the_authority_can_be_read() {
+        let desk = Desk::new();
+        desk.share(YES, "").0.unwrap();
+        desk.with(|ground| {
+            let down = Down;
+            let ground = Ground {
+                log: &down,
+                ..*ground
+            };
+            let Err(e) = Moving::begin(&ground, "alpha") else {
+                panic!("began with the authority down");
+            };
+            assert!(format!("{e:#}").contains("nothing was changed"), "{e:#}");
+        });
+    }
+
+    #[test]
+    fn a_first_publish_leaves_out_what_another_herd_left_under_a_name() {
+        let desk = Desk::new();
+        let marks = desk.authority.mailboxes();
+        marks.marks().write("lh-1", "seen", "private").unwrap();
+        let handoff = crate::handoff::path(desk.dir.path(), "lh-1");
+        std::fs::create_dir_all(handoff.parent().unwrap()).unwrap();
+        std::fs::write(handoff, "private").unwrap();
+        // Begun once both were written, which are beta's run's so.
+        desk.record(json!({
+            "created": "2099-01-01T00:00:00Z",
+            "earlier": [{
+                "name": "lh-1", "pane_id": "w1:p1", "session_id": null, "repo": "/private",
+                "worktree": null, "workspace": "w1", "prompt": "private", "prompt_sent": true,
+                "created": "2026-12-16T09:00:00Z", "herd": "beta", "retired": true,
+            }],
+        }));
+        // As one shared before herds were shared from a time on.
+        let config = desk.config();
+        crate::config::set_share(&config, "alpha", Share::Whole).unwrap();
+
+        desk.share(YES, "").0.unwrap();
+
+        let state = desk.log.snapshot("alpha").unwrap().state;
+        assert_eq!(state["ledger"]["lh-1"]["created"], "2099-01-01T00:00:00Z");
+        assert!(state["ledger"]["lh-1"]["earlier"].is_null(), "{state}");
+        assert!(state["marks"]["lh-1"].is_null(), "{state}");
+        assert!(state["handoffs"]["lh-1"].is_null(), "{state}");
+    }
+
+    /// A log that takes a write only while [`Sharing::publishing`] is held.
+    struct Guarded<'a>(&'a RefusingLog, PathBuf);
+
+    impl HerdLog for Guarded<'_> {
+        fn append(
+            &self,
+            herd: &str,
+            write_id: &str,
+            body: Value,
+        ) -> Result<crate::herd_log::Appended, LogError> {
+            let lock = self.1.join("authority").join("publish.lock");
+            let free = crate::lock::Lock::try_take(crate::lock::open(&lock).unwrap());
+            assert!(free.unwrap().is_none(), "{write_id} sent without the lock");
+            self.0.append(herd, write_id, body)
+        }
+        fn read_after(
+            &self,
+            herd: &str,
+            cursor: u64,
+        ) -> Result<Vec<crate::herd_log::Event>, LogError> {
+            self.0.read_after(herd, cursor)
+        }
+        fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, LogError> {
+            self.0.snapshot(herd)
+        }
+        fn herds(&self) -> Result<Vec<String>, LogError> {
+            self.0.herds()
+        }
+        fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+            self.0.compact(herd, through)
+        }
+    }
+
+    #[test]
+    fn a_share_a_hosts_pass_and_a_removal_each_write_only_while_no_other_can() {
+        let desk = Desk::new();
+        std::fs::create_dir_all(desk.dir.path().join("authority")).unwrap();
+        let log = Guarded(&desk.log, desk.dir.path().into());
+        desk.with(|ground| {
+            let ground = Ground {
+                log: &log,
+                ..*ground
+            };
+            share(&ground, "alpha", YES, &mut &b""[..], &mut vec![]).unwrap();
+
+            desk.record(json!({}));
+            let pass = ground.mirror().pass(None);
+            assert_eq!(pass.failed, Vec::<String>::new());
+            let state = desk.log.snapshot("alpha").unwrap().state;
+            assert_eq!(state["ledger"]["lh-1"]["name"], "lh-1");
+
+            let moving = Moving::begin(&ground, "alpha").unwrap();
+            moving.removed().unwrap();
+        });
+        assert!(desk.log.snapshot("alpha").unwrap().state["herd"].is_null());
+    }
+
+    #[test]
+    fn a_herd_of_a_followed_ones_name_isnt_shared() {
+        let desk = Desk::new();
+        let place = Place::of(desk.dir.path(), desk.dir.path(), Some(&[0; 32]));
+        std::fs::create_dir_all(&place.cursors).unwrap();
+        let followed = json!({
+            "cursor": 1,
+            "state": {"herd": {"definition": "repo = \"/theirs\"\n", "prompts": {}}},
+        });
+        std::fs::write(place.cursors.join("alpha"), followed.to_string()).unwrap();
+
+        desk.assert_refused(YES, &["this machine follows a herd alpha", "herd rename"]);
+    }
+
+    #[test]
+    fn a_herd_isnt_shared_while_who_would_read_it_is_only_what_was_last_read() {
+        let desk = Desk {
+            unread: Some("the authority didn't answer".into()),
+            ..Desk::new()
+        };
+        desk.assert_refused(
+            YES,
+            &["can't tell who would read it: the authority didn't answer"],
+        );
+    }
+
+    #[test]
+    fn what_a_log_held_before_its_herd_was_shared_is_passed_over() {
+        let desk = Desk::new();
+        let asked = json!({"kind": "request", "verb": "pause", "reason": "old"});
+        desk.log.append("alpha", "phone-1", asked).unwrap();
+
+        desk.share(YES, "").0.unwrap();
+
+        let place = std::fs::read_to_string(desk.dir.path().join("places/alpha.json")).unwrap();
+        let place: Value = serde_json::from_str(&place).unwrap();
+        assert_eq!(place["cursor"], 1, "{place}");
+    }
+
+    #[test]
+    fn sharing_refuses_a_host_that_is_older_or_began_before_the_join() {
+        let desk = Desk::new();
+        let file = desk.dir.path().join("authority/host.json");
+        let told: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for (key, before) in [
+            ("url", json!("https://old.example:443")),
+            ("device", json!("laptop-2")),
+            ("records_grants", json!(false)),
+            ("hosts_members", json!(false)),
+        ] {
+            let mut told = told.clone();
+            told[key] = before;
+            std::fs::write(&file, told.to_string()).unwrap();
+            desk.assert_refused(YES, &["is an older one, or was started before"]);
+        }
+        std::fs::write(&file, told.to_string()).unwrap();
+        desk.share(YES, "").0.unwrap();
+    }
+
+    #[test]
+    fn nothing_is_shared_once_this_machine_is_paired_as_another_device() {
+        let desk = Desk::new();
+        let client = desk.dir.path().join("authority/client.json");
+        let paired = |device: &str| {
+            let text = json!({"url": URL, "device": device}).to_string();
+            std::fs::write(&client, text).unwrap();
+        };
+        paired("laptop");
+        desk.sharing().now().unwrap();
+        paired("laptop-2");
+        let why = format!("{:#}", desk.sharing().now().unwrap_err());
+        assert!(why.contains("paired as laptop-2 now, not laptop"), "{why}");
+        desk.assert_refused(YES, &["paired as laptop-2 now"]);
     }
 }

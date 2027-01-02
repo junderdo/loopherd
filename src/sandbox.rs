@@ -401,6 +401,15 @@ impl Lead {
         match std::fs::read_to_string(&file) {
             Ok(text) => serde_json::from_str(&text)
                 .map(Some)
+                // The parser's own words quote a value of the wrong type.
+                .map_err(|e| match private_names::is_answering() {
+                    true => anyhow::anyhow!(
+                        "it isn't as loopherd writes it, at line {} column {}",
+                        e.line(),
+                        e.column()
+                    ),
+                    false => e.into(),
+                })
                 .with_context(|| format!("parse {}", private_names::path(&file))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("read {}", private_names::path(&file))),

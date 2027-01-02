@@ -374,17 +374,17 @@ fn hosted_url(doc: &DocumentMut) -> Option<&str> {
     doc.get("authority")?.as_table_like()?.get("url")?.as_str()
 }
 
-/// Sets `authority` to `url`, in place of a table hosting on one.
+/// Sets `authority` to `url`, in place of a table hosting on one, whose
+/// comments it keeps.
 fn join_in(doc: &mut DocumentMut, url: &str) {
-    let table = match doc.get("authority").is_some_and(Item::is_table_like) {
+    let table = match doc.get("authority").is_some_and(Item::is_table) {
         true => doc.remove("authority"),
         false => None,
     };
-    let comments = table
-        .as_ref()
-        .and_then(Item::as_table)
-        .map(|table| text_of(table.decor().prefix()).to_string())
-        .filter(|prefix| prefix.contains('#'));
+    let (comments, beside) = (table.as_ref().and_then(Item::as_table))
+        .map(comments_of)
+        .unwrap_or_default();
+    let comments = Some(comments).filter(|comments| !comments.is_empty());
     if doc.get("authority").is_none() && comments.is_none() {
         lift_header(doc);
     }
@@ -392,6 +392,38 @@ fn join_in(doc: &mut DocumentMut, url: &str) {
     if let (Some(comments), Some(mut key)) = (comments, doc.key_mut("authority")) {
         key.leaf_decor_mut().set_prefix(comments);
     }
+    if let (Some(beside), Some(value)) = (
+        beside,
+        doc.get_mut("authority").and_then(Item::as_value_mut),
+    ) {
+        value.decor_mut().set_suffix(beside);
+    }
+}
+
+/// The comments of an `[authority]` table hosting on a URL: those above,
+/// beside and inside it, a line each, and the one beside its `url`.
+fn comments_of(table: &Table) -> (String, Option<String>) {
+    let (mut above, mut beside) = (String::new(), None);
+    let mut add = |raw: Option<&RawString>| {
+        let text = text_of(raw);
+        if text.contains('#') {
+            above += text.trim_start_matches([' ', '\t']);
+            if !above.ends_with('\n') {
+                above.push('\n');
+            }
+        }
+    };
+    add(table.decor().prefix());
+    add(table.decor().suffix());
+    for (name, item) in table.iter() {
+        add(table.key(name).and_then(|key| key.leaf_decor().prefix()));
+        let suffix = item.as_value().and_then(|value| value.decor().suffix());
+        match name {
+            "url" => beside = Some(text_of(suffix)).filter(|text| text.contains('#')),
+            _ => add(suffix),
+        }
+    }
+    (above, beside.map(str::to_string))
 }
 
 /// The herds this machine publishes to the authority it joined, by `[shared]`.
@@ -2423,5 +2455,42 @@ mod authority_tests {
         let (_dir, config) = file(text);
         convert_hosted_authority(&config, "https://cloud.example", &[]).unwrap_err();
         assert_eq!(fs::read_to_string(&config).unwrap(), text);
+    }
+
+    #[test]
+    fn converting_a_hosting_table_keeps_every_comment_beside_and_inside_it() {
+        let (_dir, config) = file(
+            "# mine\n[authority] # the cloud\n# moved in May\nurl = \"https://cloud.example\" # ours\n\
+             # listen = []\n\n# dark\n[view]\ntheme = \"dark\"\n",
+        );
+
+        convert_hosted_authority(&config, "https://cloud.example", &["alpha".into()]).unwrap();
+
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(
+            text.starts_with(
+                "# mine\n# the cloud\n# moved in May\n\
+                 authority = \"https://cloud.example\" # ours\n"
+            ),
+            "{text}"
+        );
+        for comment in ["# listen = []\n", "\n# dark\n[view]\n"] {
+            assert_eq!(text.matches(comment).count(), 1, "{comment:?}: {text}");
+        }
+        assert_eq!(read(&config).unwrap().shared.len(), 1);
+    }
+
+    #[test]
+    fn converting_an_inline_hosting_table_keeps_the_comment_beside_it() {
+        let (_dir, config) =
+            file("# mine\nauthority = { url = \"https://cloud.example\" } # ours\n");
+
+        convert_hosted_authority(&config, "https://cloud.example", &[]).unwrap();
+
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(
+            text.starts_with("# mine\nauthority = \"https://cloud.example\" # ours\n"),
+            "{text}"
+        );
     }
 }

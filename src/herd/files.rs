@@ -278,7 +278,7 @@ impl Herds for FileHerds {
     fn delete(&self, stored: &Stored) -> Result<()> {
         let _all = self.definitions_lock()?;
         let dir = self.dir()?;
-        let begun = Unfinished::read(dir).ok().flatten();
+        let begun = Unfinished::noted(dir).ok().flatten();
         stored.delete_resolved(dir)?;
         // A later herd of either name isn't the one that rename left partway.
         let of = |herd: &str| file_of(dir, herd).is_ok_and(|f| stored.is_at(&f));
@@ -321,19 +321,23 @@ impl Herds for FileHerds {
         let _file = lock_beside(&target, self.lock_wait)?;
         let text = fs::read_to_string(here).with_context(|| format!("read {}", here.display()))?;
         let is_resumed = resumed.is_some();
-        let (prompts, kept) = match resumed {
-            Some(begun) => (begun.prompts, vec![]),
-            None => prompts_to_rename(dir, home, here, old, new)?,
+        let (prompts, definition, kept) = match resumed {
+            Some(begun) => (begun.prompts, begun.definition, vec![]),
+            None => {
+                let (prompts, kept) = prompts_to_rename(dir, home, here, old, new)?;
+                (prompts, Some(Definition::Unmoved), kept)
+            }
         };
         let edited = refer_to_renamed(&text, dir, home, &prompts)
             .with_context(|| here.display().to_string())?;
         let mut pairs = prompts.clone();
-        pairs.push((from, to.clone()));
+        pairs.push((from.clone(), to.clone()));
         if !is_resumed {
             move_all(&pairs, Step::Check)?;
         }
         Ok(Box::new(FileRenaming {
             dir,
+            from,
             to,
             pairs,
             kept,
@@ -341,6 +345,7 @@ impl Herds for FileHerds {
                 old: old.into(),
                 new: new.into(),
                 prompts,
+                definition,
             },
             resumed: is_resumed,
             original: text,
@@ -365,6 +370,19 @@ struct Unfinished {
     old: String,
     new: String,
     prompts: Vec<FromTo>,
+    /// `None` in a note from an older loopherd, which kept no such record.
+    definition: Option<Definition>,
+}
+
+/// How far an unfinished rename got with the definition, which tells whether
+/// the one under the new name is the herd's or was written there by hand.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Definition {
+    Unmoved,
+    /// About to move, or just moved, and reading as this.
+    Moving(String),
+    Moved,
 }
 
 impl Unfinished {
@@ -372,18 +390,35 @@ impl Unfinished {
         dir.join(".renaming.json")
     }
 
-    /// The one in `dir`; none once neither name has a definition to finish with.
+    /// The one in `dir`; none once neither name has a definition to finish
+    /// with. One under the new name that the rename didn't put there is another herd's.
     fn read(dir: &Path) -> Result<Option<Unfinished>> {
+        let Some(begun) = Self::noted(dir)? else {
+            return Ok(None);
+        };
+        if Stored::at(&file_of(dir, &begun.old)?)?.is_some() {
+            return Ok(Some(begun));
+        }
+        let to = file_of(dir, &begun.new)?;
+        let moved = match &begun.definition {
+            Some(Definition::Unmoved) => false,
+            Some(Definition::Moving(text)) => fs::read_to_string(&to).is_ok_and(|now| now == *text),
+            // Without the record, whatever is there may be the herd's.
+            Some(Definition::Moved) | None => Stored::at(&to)?.is_some(),
+        };
+        Ok(moved.then_some(begun))
+    }
+
+    /// The one in `dir`, whether or not anything is left to finish with.
+    fn noted(dir: &Path) -> Result<Option<Unfinished>> {
         let file = Self::file(dir);
         let text = match fs::read(&file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             text => text.with_context(|| format!("read {}", file.display()))?,
         };
-        let begun: Unfinished =
+        let begun =
             serde_json::from_slice(&text).with_context(|| format!("parse {}", file.display()))?;
-        let defined = |herd| anyhow::Ok(Stored::at(&file_of(dir, herd)?)?.is_some());
-        let live = defined(&begun.old)? || defined(&begun.new)?;
-        Ok(live.then_some(begun))
+        Ok(Some(begun))
     }
 
     fn write(&self, dir: &Path) -> Result<()> {
@@ -408,6 +443,7 @@ impl Unfinished {
 /// A [`FileHerds::renaming`].
 struct FileRenaming<'a> {
     dir: &'a Path,
+    from: PathBuf,
     to: PathBuf,
     /// The prompt files, then the definition.
     pairs: Vec<FromTo>,
@@ -421,6 +457,13 @@ struct FileRenaming<'a> {
     _locks: [Lock; 3],
 }
 
+impl FileRenaming<'_> {
+    fn note(&mut self, definition: Definition) -> Result<()> {
+        self.begun.definition = Some(definition);
+        self.begun.write(self.dir)
+    }
+}
+
 impl Renaming for FileRenaming<'_> {
     fn resumed(&self) -> bool {
         self.resumed
@@ -431,7 +474,11 @@ impl Renaming for FileRenaming<'_> {
     }
 
     fn apply(&mut self) -> Result<Vec<Moved>> {
+        if Stored::at(&self.from)?.is_some() {
+            self.note(Definition::Moving(self.original.clone()))?;
+        }
         self.moved = move_all(&self.pairs, Step::Move)?;
+        self.note(Definition::Moved)?;
         if let Some(text) = &self.edited {
             replace(&self.to, text)?;
         }
@@ -444,7 +491,11 @@ impl Renaming for FileRenaming<'_> {
             true => replace(&self.to, &self.original),
             false => Ok(()),
         };
-        move_back(&moved).and(text)
+        move_back(&moved).and(text)?;
+        // Its failure leaves a note that `finish` removes, or that a definition back under
+        // the old name makes good; a full disk, say, is no reason to call this partly renamed.
+        let _ = self.note(Definition::Unmoved);
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<()> {

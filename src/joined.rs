@@ -420,6 +420,17 @@ impl Place {
         Ok(())
     }
 
+    /// Whether `herd` was removed by its publisher when last synced.
+    pub fn saw_removed(&self, herd: &str) -> bool {
+        self.load(herd).is_some_and(|synced| synced.removed())
+    }
+
+    /// [`Place::saw_removed`], and that publisher was `device`.
+    pub fn saw_removed_by(&self, herd: &str, device: &str) -> bool {
+        let by = |synced: Synced| synced.publishing_device() == Some(device) && synced.removed();
+        self.load(herd).is_some_and(by)
+    }
+
     /// Drops the copy of `herd` kept from when this machine followed it, if
     /// `follow` now leaves it out, so a herd here of that name came first.
     pub fn forget_unfollowed(&self, herd: &str) -> Result<()> {

@@ -13,6 +13,15 @@ use crate::lead::lead_name;
 use crate::ledger::{AgentRecord, Ledger};
 use crate::{herd_log, lfs_lock};
 
+/// What a caller of [`rename`] does as the herd moves.
+pub struct Steps<'a> {
+    /// Run once nothing is left to refuse, before the first file moves.
+    pub moving: &'a dyn Fn() -> Result<()>,
+    /// Run once all of the herd is under its new name, before the rename
+    /// forgets it was begun: a rerun of one interrupted here runs it again.
+    pub moved: &'a dyn Fn() -> Result<()>,
+}
+
 type Undo<'a> = Box<dyn FnOnce() -> Result<()> + 'a>;
 
 /// Renames herd `old` to `new`: its file and the prompt files named for it,
@@ -22,8 +31,7 @@ type Undo<'a> = Box<dyn FnOnce() -> Result<()> + 'a>;
 /// changing nothing, while any member is not retired or may still be open,
 /// as [`super::remove`] does, or when `new` can't name the herd or already
 /// names one; a failure partway undoes what was done, and a rerun finishes
-/// one interrupted partway. Runs `moving` once nothing is left to refuse,
-/// before the first file moves. Never touches
+/// one interrupted partway. Runs each of `steps` in its turn. Never touches
 /// worktrees, branches, tabs or a task tracker.
 pub fn rename(
     paths: &Paths,
@@ -32,7 +40,7 @@ pub fn rename(
     stores: &dyn Authority,
     old: &str,
     new: &str,
-    moving: &dyn Fn() -> Result<()>,
+    steps: &Steps,
 ) -> Result<Vec<String>> {
     if !herd_log::is_name(new) {
         bail!("refused: {new:?} is not a herd name");
@@ -78,7 +86,7 @@ pub fn rename(
             }
             gates.rename(old, new, Step::Check)?;
         }
-        moving()?;
+        (steps.moving)()?;
         if !resumed {
             begun = true;
             renaming.begin()?;
@@ -135,6 +143,7 @@ pub fn rename(
     };
     paused
         .remove(old)
+        .and_then(|_| (steps.moved)())
         .and_then(|_| renaming.finish())
         .with_context(|| format!("renamed, but not cleaned up; {again}"))?;
     let (prompts, kept) = (renaming.prompts(), renaming.kept());
@@ -268,6 +277,11 @@ fn lines_naming(text: &str, herd: &str) -> Option<(&'static str, String)> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    const NO_STEPS: Steps = Steps {
+        moving: &|| Ok(()),
+        moved: &|| Ok(()),
+    };
+
     use std::fs;
 
     use super::*;
@@ -336,7 +350,7 @@ mod tests {
                 &stores,
                 old,
                 new,
-                &|| Ok(()),
+                &NO_STEPS,
             )
         }
 
@@ -699,7 +713,7 @@ mod tests {
             &stores,
             "old",
             "new",
-            &|| Ok(()),
+            &NO_STEPS,
         )
         .unwrap_err();
         assert_eq!(format!("{err:#}"), "nothing was renamed: ledger: disk full");
@@ -854,7 +868,7 @@ mod tests {
                     &stores,
                     "old",
                     "new",
-                    &|| Ok(()),
+                    &NO_STEPS,
                 )
             });
             assert!(std::panic::catch_unwind(run).is_err(), "{at:?}");
@@ -922,7 +936,7 @@ mod tests {
             &stores,
             "old",
             "new",
-            &|| Ok(()),
+            &NO_STEPS,
         )
         .unwrap_err();
 
@@ -992,6 +1006,44 @@ mod tests {
         }
     }
 
+    /// Deletes `old`'s file after a kill and writes an unrelated `new` by hand.
+    fn replace_by_hand(s: &Setup) {
+        fs::remove_file(s.path("herds/old.toml")).unwrap();
+        s.write("herds/new.toml", "repo = \"/private\"\n");
+    }
+
+    #[test]
+    fn a_herd_written_by_hand_under_the_new_name_isnt_taken_for_the_renamed_one() {
+        let s = finished();
+        s.killed(Killed::AtTheGateRuns);
+        replace_by_hand(&s);
+
+        refused(&s, "new", "no herd old");
+
+        let herds = s.authority();
+        assert_eq!(herds.herds().unfinished_rename("old").unwrap(), None);
+        // Nor does what is left of it hold up another.
+        s.write("herds/third.toml", "repo = \"/r\"\n");
+        s.rename("third", "fourth").unwrap();
+        assert_eq!(s.read("herds/new.toml"), "repo = \"/private\"\n");
+    }
+
+    #[test]
+    fn a_rename_killed_as_its_definition_moves_goes_by_what_that_read() {
+        let killed = |definition: &str| {
+            let s = Setup::new();
+            s.write("herds/new.toml", definition);
+            let note = serde_json::json!({
+                "old": "old", "new": "new", "prompts": [],
+                "definition": {"moving": "repo = \"/r\"\n"},
+            });
+            s.write("herds/.renaming.json", &note.to_string());
+            s
+        };
+        killed("repo = \"/r\"\n").rename("old", "new").unwrap();
+        refused(&killed("repo = \"/private\"\n"), "new", "no herd old");
+    }
+
     #[test]
     fn a_herd_with_no_members_or_lead_is_renamed() {
         let s = Setup::new();
@@ -1058,5 +1110,55 @@ mod tests {
             clone = clone.display()
         );
         assert_eq!(out, expected.lines().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn each_step_runs_once_its_files_are_where_it_says_and_the_last_again_in_a_rerun() {
+        let s = Setup::new();
+        s.write("herds/old.toml", "repo = \"/r\"\n");
+        let places = || {
+            ["herds/old.toml", "herds/new.toml", "herds/.renaming.json"]
+                .map(|file| s.path(file).exists())
+        };
+        let ran = std::cell::RefCell::new(vec![]);
+        let run = |fails: bool| {
+            let moving = || {
+                ran.borrow_mut().push(("moving", places()));
+                Ok(())
+            };
+            let moved = || {
+                ran.borrow_mut().push(("moved", places()));
+                match fails {
+                    true => bail!("killed"),
+                    false => Ok(()),
+                }
+            };
+            let steps = Steps {
+                moving: &moving,
+                moved: &moved,
+            };
+            let stores = s.authority();
+            let mut authority = stores.clone();
+            let paths = Paths::under(s.dir.path());
+            let ledger = authority.ledger_mut();
+            rename(&paths, &s.herdr, ledger, &stores, "old", "new", &steps)
+        };
+
+        let err = format!("{:#}", run(true).unwrap_err());
+        assert!(
+            err.contains("run loopherd herd rename old new again"),
+            "{err}"
+        );
+        run(false).unwrap();
+
+        assert_eq!(
+            *ran.borrow(),
+            [
+                ("moving", [true, false, false]),
+                ("moved", [false, true, true]),
+                ("moving", [false, true, true]),
+                ("moved", [false, true, true]),
+            ]
+        );
     }
 }
