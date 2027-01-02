@@ -640,7 +640,8 @@ fn refused(launch: &LiveLaunch) -> bool {
 /// the ledger names the old Claude, ended or still exiting, until the resumed
 /// one's hook claims it, so this waits for a claim that runs in the pane, out
 /// of `boot_wait_left`. A question holds that hook up, so it ends the wait.
-/// With no such claim, the one Claude in the pane's foreground is judged.
+/// With no such claim, the one Claude in the pane's foreground is judged; a
+/// lead with no claim at all is waited for only until a Claude shows there.
 fn judged_launch(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
@@ -652,7 +653,7 @@ fn judged_launch(
 ) -> LiveLaunch {
     let began = Instant::now();
     let mut record = record.clone();
-    let elsewhere = loop {
+    let (elsewhere, seen) = loop {
         if let Ok(mut entries) = ledger.entries()
             && let Some(current) = entries.remove(&record.name)
         {
@@ -669,16 +670,18 @@ fn judged_launch(
         });
         let stale = record.process.is_some() && (live.is_none() || elsewhere.is_some());
         let gone = matches!(&shell, Err(error) if error.is::<PaneNotFound>());
-        if !stale
+        let seen = (record.process.is_none()).then(|| foreground_claudes(herdr, procs, pane));
+        let starting = matches!(&seen, Some(Some(claudes)) if claudes.is_empty());
+        if !(stale || starting)
             || gone
             || began.elapsed() >= boot_wait_left.get()
             || at_question(herdr, &record.name)
         {
-            break elsewhere;
+            break (elsewhere, seen);
         }
         std::thread::sleep(req.poll_interval);
     };
-    boot_wait_left.set(boot_wait_left.get().saturating_sub(began.elapsed()));
+    let spend = || boot_wait_left.set(boot_wait_left.get().saturating_sub(began.elapsed()));
     let unclaimed = match elsewhere {
         Some(claude) => format!(
             "its claimed Claude, pid {}, doesn't run in pane {pane}",
@@ -686,41 +689,45 @@ fn judged_launch(
         ),
         None => match sandbox::live_launch(&req.paths, procs, &record) {
             LiveLaunch::Unread(why) if crate::process::live(procs, record.process).is_none() => why,
-            launch => return launch,
+            launch => {
+                spend();
+                return launch;
+            }
         },
     };
-    match foreground_claude(herdr, procs, pane) {
-        Ok(claude) => {
+    let claudes = seen.unwrap_or_else(|| foreground_claudes(herdr, procs, pane));
+    spend();
+    let why = match claudes.as_deref() {
+        Some(&[claude]) => {
             record.process = Some(claude);
-            sandbox::live_launch(&req.paths, procs, &record)
+            return sandbox::live_launch(&req.paths, procs, &record);
         }
-        Err(why) => LiveLaunch::Unread(format!("{unclaimed}, and {why}")),
-    }
+        Some([]) => format!("none is in pane {pane}'s foreground"),
+        Some(claudes) => format!("{} are in pane {pane}'s foreground", claudes.len()),
+        None => format!("what runs in pane {pane} can't be read"),
+    };
+    LiveLaunch::Unread(format!("{unclaimed}, and {why}"))
 }
 
 /// How long to wait for herdr to say what a pane runs.
 const PANE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The one Claude in `pane`'s foreground, or why it can't be told.
-fn foreground_claude(
-    herdr: &dyn Herdr,
-    procs: &dyn Procs,
-    pane: &str,
-) -> std::result::Result<Process, String> {
+/// The Claudes in `pane`'s foreground, but for those another of them started;
+/// `None` when it can't be read.
+fn foreground_claudes(herdr: &dyn Herdr, procs: &dyn Procs, pane: &str) -> Option<Vec<Process>> {
     let foreground = match PaneSight::of(herdr, procs, pane, PANE_TIMEOUT) {
         PaneSight::Shown(foreground) if !foreground.is_empty() => foreground,
-        _ => return Err(format!("what runs in pane {pane} can't be read")),
+        _ => return None,
     };
     let claudes: Vec<_> = foreground
         .into_iter()
         .filter(|&pid| crate::process::runs_claude(procs, pid))
         .filter_map(|pid| procs.start(pid).map(|start| Process { pid, start }))
         .collect();
-    match claudes[..] {
-        [claude] => Ok(claude),
-        [] => Err(format!("none is in pane {pane}'s foreground")),
-        _ => Err(format!("{} are in pane {pane}'s foreground", claudes.len())),
-    }
+    let nested = |claude: &Process| {
+        (claudes.iter()).any(|other| crate::process::is_ancestor(procs, other.pid, claude.pid))
+    };
+    Some(claudes.iter().copied().filter(|c| !nested(c)).collect())
 }
 
 /// Whether `name` waits on a question now, which it may have reached since
@@ -927,14 +934,25 @@ fn rearm_lead(
             Err(error) if req.dry_run => Rearm::Unchecked(error),
             Err(error) => Rearm::Failed(error),
             Ok(_) if req.dry_run => Rearm::WouldSend,
-            Ok(_) => match prompt_when_ready(herdr, req, name, boot_wait_left).and_then(|()| {
-                match pane {
-                    // A live lead's status before the re-arm isn't read, so it may be done.
-                    Some(pane) => ensure_submitted(herdr, name, pane, REARM_PROMPT, true),
-                    None => Ok(()),
+            Ok(_) => match prompt_when_ready(herdr, req, name, boot_wait_left, &mut || {
+                // Its Claude may have started, or been claimed, since it couldn't be judged.
+                if let (Some(LiveLaunch::Unread(_)), Some(pane)) = (&*launch, pane) {
+                    *launch = Some(judge(pane, &no_wait));
                 }
+                launch.as_ref().is_some_and(refused)
+            })
+            .and_then(|sent| {
+                // A live lead's status before the re-arm isn't read, so it may be done.
+                if let (true, Some(pane)) = (sent, pane) {
+                    ensure_submitted(herdr, name, pane, REARM_PROMPT, true)?;
+                }
+                Ok(sent)
             }) {
-                Ok(()) => Rearm::Sent,
+                Ok(true) => Rearm::Sent,
+                Ok(false) => match pane {
+                    Some(pane) if at_question(herdr, name) => Rearm::AtQuestion(pane.into()),
+                    _ => Rearm::Unsandboxed { would: false },
+                },
                 Err(error) => match pane {
                     Some(pane) if error.is::<AgentBlocked>() => Rearm::AtQuestion(pane.into()),
                     _ => Rearm::Failed(error),
@@ -986,21 +1004,26 @@ fn started_pane(
 
 /// Prompts `name`, retrying while herdr refuses it as not running, as while a
 /// resumed Claude boots in a pane herdr has just started. The time spent comes
-/// out of `boot_wait_left`; with none left it still tries once.
+/// out of `boot_wait_left`; with none left it still tries once. `held` is asked
+/// before each try, and ends them unsent, giving `false`, once it holds.
 fn prompt_when_ready(
     herdr: &dyn Herdr,
     req: &ReviveRequest,
     name: &str,
     boot_wait_left: &std::cell::Cell<Duration>,
-) -> Result<()> {
+    held: &mut dyn FnMut() -> bool,
+) -> Result<bool> {
     let began = Instant::now();
     let by = began + boot_wait_left.get();
     let sent = loop {
+        if held() {
+            break Ok(false);
+        }
         match herdr.prompt(name, REARM_PROMPT) {
             Err(error) if error.is::<AgentNotReady>() && Instant::now() < by => {
                 std::thread::sleep(req.poll_interval);
             }
-            sent => break sent,
+            sent => break sent.map(|()| true),
         }
     };
     boot_wait_left.set(boot_wait_left.get().saturating_sub(began.elapsed()));
@@ -5422,6 +5445,122 @@ mod tests {
             assert_eq!((out, code), (line, 0));
             assert_eq!(lead.herdr.prompts(), rearmed("lead-h"));
         }
+    }
+
+    /// [`unclaimed_lead`] whose pane shows `first` for `reads` reads, then its Claude.
+    fn starting_lead(
+        args: &[&str],
+        claimed: Option<Process>,
+        first: &[u32],
+        reads: u32,
+    ) -> LiveLead {
+        let lead = unclaimed_lead(Some(args), claimed);
+        lead.herdr.set_foreground_pids("w1:p1", first);
+        lead.herdr.set_foreground_pids_after("w1:p1", reads, &[30]);
+        lead
+    }
+
+    fn patient(req: ReviveRequest) -> ReviveRequest {
+        ReviveRequest {
+            settle_timeout: Duration::from_secs(60),
+            ..req
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_bare_lead_whose_claude_starts_during_the_revive_is_not_prompted() {
+        let held = format!(
+            "alive lead-h w1:p1 ({}; not prompted to re-arm its watch)",
+            outside()
+        );
+        // Its Claude shows in the wait, or only once that is over: after a stale
+        // claim's limit, or in a pane that couldn't be read, between two prompts.
+        for (claimed, first, reads, limit, refusals) in [
+            (None, &[20][..], 3, 60_000, 0),
+            (Some(ENDED), &[20], 1, 0, 0),
+            (Some(EXITING), &[20], 1, 0, 0),
+            (None, &[], 2, 60_000, 1),
+        ] {
+            let mut lead = starting_lead(BARE, claimed, first, reads);
+            lead.herdr.resume_pending("w1:p1", Some(0), 2);
+            let req = ReviveRequest {
+                settle_timeout: Duration::from_millis(limit),
+                ..startup(lead.state.path())
+            };
+
+            let (out, code) = lead.revive(&req);
+
+            assert_eq!((&out, code), (&held, 1), "{claimed:?} {first:?}");
+            assert!(lead.herdr.prompts().is_empty(), "{claimed:?} {first:?}");
+            assert_eq!(lead.herdr.boot_refusals(), [refusals]);
+            assert_eq!(lead.notes(), [format!("herdr's startup revive: {held}")]);
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_lead_that_may_run_is_prompted_once_its_claude_starts() {
+        let args = sandboxed_args("lead-h");
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        for (args, switch, says) in [
+            (&args[..], "", String::new()),
+            (BARE, "sandbox = \"prefer\"", format!("{}; ", outside())),
+        ] {
+            for (first, reads) in [(&[20][..], 3), (&[], 2)] {
+                let mut lead = starting_lead(args, None, first, reads);
+                lead.herdr.resume_pending("w1:p1", Some(0), 2);
+                let req = patient(lead.by_hand());
+                set_lead_switch(switch);
+
+                let (out, code) = lead.revive(&req);
+
+                let line = format!("alive lead-h w1:p1 ({says}prompted to re-arm its watch)");
+                assert_eq!((out, code), (line, 0));
+                assert_eq!(lead.herdr.prompts(), rearmed("lead-h"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_lead_whose_claude_hasnt_started_isnt_waited_for_in_a_dry_run_or_a_question() {
+        let unread = "its sandbox couldn't be checked: no Claude process is claimed for it, and \
+                      none is in pane w1:p1's foreground";
+        for dry_run in [true, false] {
+            let mut lead = unclaimed_lead(Some(BARE), None);
+            lead.herdr.set_foreground_pids("w1:p1", &[20]);
+            if !dry_run {
+                lead.herdr.set_status("lead-h", AgentStatus::Blocked);
+            }
+            let req = ReviveRequest {
+                dry_run,
+                ..patient(lead.by_hand())
+            };
+            let began = Instant::now();
+
+            let (out, code) = lead.revive(&req);
+
+            let held = match dry_run {
+                true => format!("would prompt: {REARM_PROMPT}"),
+                false => ASKS.to_string(),
+            };
+            let line = format!("alive lead-h w1:p1 ({held}; {unread})");
+            assert_eq!((out, code), (line, 0));
+            assert!(lead.herdr.prompts().is_empty());
+            assert!(began.elapsed() < req.settle_timeout);
+        }
+    }
+
+    #[test]
+    fn a_claude_the_leads_own_claude_started_is_not_taken_for_a_second_one() {
+        let mut lead = unclaimed_lead(Some(BARE), Some(ENDED));
+        lead.procs.add(31, CLAUDE, 30, 310);
+        lead.procs.set_cmdline(31, &[CLAUDE, "mcp", "serve"]);
+        lead.herdr.set_foreground_pids("w1:p1", &[31, 30]);
+
+        let (out, code) = lead.revive(&impatient(&lead));
+
+        assert!(out.contains(&outside()), "{out}");
+        assert_eq!(code, 1);
+        assert!(lead.herdr.prompts().is_empty());
     }
 
     const ASKS: &str = "blocked: its pane waits on a question of Claude's, so not prompted: \
