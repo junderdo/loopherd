@@ -1841,12 +1841,17 @@ mod tests {
             .unwrap();
 
         let (resolved, working) = (ProcFs.resolve(child.id(), "."), working_in(dir.path()));
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "cmd", "bobby", "");
+        let answered = crate::private_names::answering(&answer, || working_in(dir.path()));
 
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(resolved, Some(inside.canonicalize().unwrap()));
         let named = format!("cmd.exe (pid {})", child.id());
         assert!(working.named.contains(&named), "{:?}", working.named);
+        let cut = format!("[private].exe (pid {})", child.id());
+        assert!(answered.named.contains(&cut), "{:?}", answered.named);
     }
 
     #[cfg(windows)]

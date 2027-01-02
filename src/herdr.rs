@@ -1780,6 +1780,9 @@ case "$1 $2 $4" in
 "agent rename taken") code=agent_name_taken ;;
 "agent list "*) printf '{"result":{"agents":[{"name":"x","pane_id":7,"tab_id":"machine"}]}}'; exit 0 ;;
 "agent focus "*) [ "$3" = json ] || { printf 'no pane machine' >&2; exit 1; } ;;
+"pane read "* | "status server "*) printf 'no pane machine' >&2; exit 1 ;;
+"agent read "* | "pane report-metadata "*) [ "$3" = json ] || { printf 'no pane machine' >&2; exit 1; } ;;
+"plugin pane "*) [ "$7" = json ] || { printf 'no pane machine' >&2; exit 1; } ;;
 "pane process-info "*) code=pane_not_found ;;
 "pane get "*) printf 'not json'; exit 0 ;;
 esac
@@ -1817,7 +1820,16 @@ exit 1
                 &format!("said: herdr pane process-info: {quote}"),
                 "said: parse herdr pane get output",
                 "said: parse herdr agent list output",
+                "said: herdr pane read failed: no pane [private]",
+                &format!("said: herdr agent read: {quote} (unexpected)"),
+                "said: herdr agent read failed: no pane [private]",
+                &format!("said: herdr pane report-metadata: {quote} (unexpected)"),
+                "said: herdr pane report-metadata failed: no pane [private]",
+                &format!("said: herdr plugin pane open: {quote} (unexpected)"),
+                "said: herdr plugin pane open failed: no pane [private]",
+                "said: herdr status server --json failed: no pane [private]",
                 "said: run herdr agent focus",
+                "said: run herdr plugin list",
                 "said: run herdr pane read",
                 "said: run herdr agent read",
                 "said: run herdr pane report-metadata",
@@ -1856,8 +1868,26 @@ exit 1
             said(CliHerdr.shell_pid("w1:p1").map(drop).unwrap_err());
             said(CliHerdr.pane("w1:p1").map(drop).unwrap_err());
             println!("said: {:#}", CliHerdr.agents().map(drop).unwrap_err());
+            said(CliHerdr.visible_text("w1:p1").unwrap_err());
+            for pane in ["json", "w1:p1"] {
+                said(CliHerdr.recent_text(pane, 1).unwrap_err());
+            }
+            for pane in ["json", "w1:p1"] {
+                said(CliHerdr.label_pane(pane, None).unwrap_err());
+            }
+            for entrypoint in ["json", "view"] {
+                let opened = CliHerdr.open_plugin_pane(entrypoint, &Placement::Manifest, &[]);
+                said(opened.map(drop).unwrap_err());
+            }
+            said(
+                CliHerdr
+                    .server(Duration::from_secs(10))
+                    .map(drop)
+                    .unwrap_err(),
+            );
             std::fs::remove_file(Path::new(&root).join("herdr")).unwrap();
             said(CliHerdr.focus("machine").unwrap_err());
+            said(CliHerdr.plugin("machine", second).map(drop).unwrap_err());
             said(CliHerdr.visible_text("machine").unwrap_err());
             said(CliHerdr.recent_text("machine", 1).unwrap_err());
             said(CliHerdr.label_pane("machine", None).unwrap_err());

@@ -3105,6 +3105,48 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_cuts_a_private_folder_claudes_own_are_in_where_no_mark_does() {
+        let mut host = Host::new();
+        let (root, config) = (host.dir.path(), host.dir.path().join("config"));
+        let place = crate::joined::Place::of(&root.join("state"), &config, Some(&[3; 32]));
+        std::fs::create_dir_all(config.join("herds")).unwrap();
+        std::fs::write(config.join("herds/topsecret.toml"), "repo = \"/r\"\n").unwrap();
+        host.paths.home = "/srv/topsecret/me".into();
+        host.paths.claude_config_dir = Some("/srv/topsecret/moved".into());
+        host.paths.claude_json = "/srv/topsecret/claude.json".into();
+        let tell = json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": "x"});
+
+        let said = [
+            "/srv/topsecret/me/.claude",
+            "/srv/topsecret/moved",
+            "/srv/topsecret/claude.json",
+        ]
+        .map(|path| {
+            let run = || {
+                let done = Done {
+                    code: 1,
+                    message: format!("read {path}: denied"),
+                    unreached: false,
+                };
+                (done, None)
+            };
+            let desk = host.desk();
+            let (done, _) = desk.naming_nothing_private(&place, "alpha", &tell, run);
+            done.message
+        });
+
+        assert_eq!(
+            said,
+            [
+                "read /srv/[private]/me/.claude: denied",
+                "read /srv/[private]/moved: denied",
+                "read /srv/[private]/claude.json: denied",
+            ]
+        );
+    }
+
     fn tell_to(host: &str, text: &str) -> Value {
         json!({"kind": "request", "verb": "tell", "member": "lh-1", "text": text, "host": host})
     }

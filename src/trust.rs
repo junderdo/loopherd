@@ -292,14 +292,14 @@ impl Trust {
     /// [`Trust::grant`], running `between` after each write, as a concurrent
     /// writer would.
     fn grant_between(&self, dir: &Path, between: &dyn Fn()) -> Result<()> {
+        let shown = private_names::path(dir);
         let why = match self.write_until_held(dir, between) {
             Ok(true) => return Ok(()),
             Ok(false) => format!(
-                "its trust in {} didn't hold in {}: something rewrote it {WRITES} times",
-                dir.display(),
-                self.config.display()
+                "its trust in {shown} didn't hold in {}: something rewrote it {WRITES} times",
+                private_names::path(&self.config)
             ),
-            Err(e) => format!("its trust in {} can't be written: {e:#}", dir.display()),
+            Err(e) => format!("its trust in {shown} can't be written: {e:#}"),
         };
         Err(Untrusted(why).into())
     }
@@ -337,8 +337,8 @@ impl Trust {
         }
         for _ in 0..WRITES {
             let mut config = read_config(&self.config)?;
-            let projects = object_at(&mut config, "projects")?;
-            let entry = object_at(projects, &key)?;
+            let projects = object_at(&mut config, "projects", "projects")?;
+            let entry = object_at(projects, &key, &private_names::path(Path::new(&key)))?;
             entry["hasTrustDialogAccepted"] = Value::Bool(true);
             write_json(&self.config, &config)?;
             between();
@@ -761,7 +761,7 @@ fn key(dir: &Path, keys: Keys) -> Result<String> {
     let dir = real.unwrap_or(dir);
     let key = dir
         .to_str()
-        .with_context(|| format!("{} is not UTF-8", dir.display()))?;
+        .with_context(|| format!("{} is not UTF-8", private_names::path(&dir)))?;
     Ok(keys.spelled(key))
 }
 
@@ -832,16 +832,16 @@ fn lookup(config: &Value, dir: &str, home: Option<&str>, keys: Keys) -> Trusted 
         })
 }
 
-/// `value[key]` as an object, made one when missing.
-fn object_at<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Value> {
+/// `value[key]` as an object, made one when missing; an error calls it `shown`.
+fn object_at<'a>(value: &'a mut Value, key: &str, shown: &str) -> Result<&'a mut Value> {
     let object = value
         .as_object_mut()
-        .with_context(|| format!("expected an object holding {key:?}"))?;
+        .with_context(|| format!("expected an object holding {shown:?}"))?;
     let entry = object
         .entry(key)
         .or_insert_with(|| Value::Object(Map::new()));
     if !entry.is_object() {
-        bail!("{key:?} isn't an object");
+        bail!("{shown:?} isn't an object");
     }
     Ok(entry)
 }
@@ -926,6 +926,52 @@ mod tests {
             assert!(said.contains("/[private]/"), "{said}");
             assert!(!said.contains("topsecret"), "{said}");
         }
+    }
+
+    #[test]
+    fn an_answer_names_no_private_folder_a_clone_that_cant_be_trusted_is_in() {
+        let root = tempfile::tempdir().unwrap();
+        let answer = private_names::tests::answer(root.path(), "topsecret", "bobby", "");
+        let dir = root.path().join("topsecret/pr");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = root.path().join("topsecret/claude.json");
+        let trust = Trust {
+            config: config.clone(),
+            ..trust(root.path())
+        };
+        let here = format!("{} can't be written: ", dir.display());
+        let cut = here.replace("topsecret", "[private]");
+        let key = dir.to_str().unwrap();
+        let not_an_entry = serde_json::json!({"projects": {key: 1}}).to_string();
+
+        for broken in ["not json", "1", not_an_entry.as_str()] {
+            std::fs::write(&config, broken).unwrap();
+            let refused = || trust.grant(&dir).unwrap_err().to_string();
+            let answered = private_names::answering(&answer, refused);
+            assert!(answered.contains(&cut), "{answered}");
+            assert!(!answered.contains("topsecret"), "{answered}");
+            let said = refused();
+            assert!(said.contains(&here), "{said}");
+        }
+
+        use std::os::unix::ffi::OsStrExt;
+        let unspelled = dir.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        let said =
+            private_names::answering(&answer, || trust.grant(&unspelled).unwrap_err().to_string());
+        assert!(said.ends_with(" is not UTF-8"), "{said}");
+        assert!(!said.contains("topsecret"), "{said}");
+
+        std::fs::write(&config, "{}").unwrap();
+        let rewritten = || std::fs::write(&config, "{}").unwrap();
+        let lost = private_names::answering(&answer, || {
+            trust
+                .grant_between(&dir, &rewritten)
+                .unwrap_err()
+                .to_string()
+        });
+        assert!(lost.contains("/[private]/pr didn't hold in "), "{lost}");
+        assert!(lost.contains("/[private]/claude.json: "), "{lost}");
+        assert!(!lost.contains("topsecret"), "{lost}");
     }
 
     #[test]

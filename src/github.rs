@@ -691,6 +691,36 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_cuts_a_private_name_from_what_gh_and_git_say_of_a_failure() {
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
+        let (dir, gh) = fake_gh("git@github.com:o/r.git", "");
+        let script = "#!/bin/sh\necho 'no name on machine' >&2\nexit 1\n";
+        crate::test_fakes::executable(&gh.program, script.to_string());
+        let included = dir.path().join(".git/machine");
+        std::fs::write(&included, "[").unwrap();
+
+        let said = crate::private_names::answering(&answer, || {
+            let asked = gh.answer(dir.path(), &["pr", "view"]).unwrap_err();
+            let listed = lookup_from(&output(1, "", "no name on machine")).unwrap_err();
+            let include = ["config", "include.path", "machine"];
+            crate::worktree::testing::git(dir.path(), &include).unwrap();
+            let origin = origin_url(dir.path()).unwrap_err();
+            [asked, listed, origin].map(|e| format!("{e:#}"))
+        });
+
+        assert_eq!(said[0], "gh pr view: no [private] on [private]");
+        assert_eq!(said[1], "gh pr list: no [private] on [private]");
+        let origin = &said[2];
+        assert!(
+            origin.starts_with("git config --get remote.origin.url: "),
+            "{origin}"
+        );
+        assert!(origin.contains("/[private]"), "{origin}");
+        assert!(!origin.contains("machine"), "{origin}");
+    }
+
+    #[test]
     fn an_open_pr_is_named_by_number_and_url() {
         let out = output(
             0,

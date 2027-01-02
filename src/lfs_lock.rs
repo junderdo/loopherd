@@ -1792,6 +1792,110 @@ mod tests {
         assert!(!said.contains("machine"), "{said}");
     }
 
+    #[test]
+    fn an_answer_cuts_a_private_name_from_what_git_lfs_lists_and_git_config_says() {
+        let root = committed_repo(&[("a", "x")]);
+        let key = ["config", "lfs.machine.locksverify", "perhaps"];
+        crate::worktree::testing::git(root.path(), &key).unwrap();
+        let lfs = GitLfsAt {
+            repo: root.path().to_path_buf(),
+        };
+        let machine = tempfile::tempdir().unwrap();
+        let answer = crate::private_names::tests::answer(machine.path(), "machine", "name", "");
+
+        let said = crate::private_names::answering(&answer, || {
+            let listed = |line| listed_locks(line).map(drop).unwrap_err();
+            let unrun = lfs.lfs(&["locks", "machine\0"]).map(drop).unwrap_err();
+            [
+                listed("a\tmachine"),
+                listed("a\tmachine\t7"),
+                unrun,
+                lfs.verifies().unwrap_err(),
+            ]
+            .map(|e| e.to_string())
+        });
+
+        let unread = "can't read git lfs locks' line \"a\\t[private]";
+        assert_eq!(said[0], format!("{unread}\""));
+        assert_eq!(said[1], format!("{unread}\\t7\""));
+        assert_eq!(said[2], "run git lfs locks");
+        let verifies = &said[3];
+        assert!(
+            verifies.starts_with("git config lfs.locksverify: fatal: "),
+            "{verifies}"
+        );
+        assert!(
+            verifies.contains("'lfs.[private].locksverify'"),
+            "{verifies}"
+        );
+    }
+
+    #[cfg(unix)]
+    const FAKE_LFS: &str = "LOOPHERD_TEST_FAKE_GIT_LFS";
+
+    /// What `git lfs` prints as it fails, and one that hangs, in a child whose
+    /// PATH holds only git and a stand-in for git-lfs.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_cuts_a_private_name_from_what_git_lfs_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let git = crate::on_path("git").unwrap();
+        std::os::unix::fs::symlink(git, bin.join("git")).unwrap();
+        let script = "#!/bin/sh\ncase \"$1\" in\nlocks) exit 0 ;;\n\
+                      hang) exec /bin/sleep 20 ;;\nesac\n\
+                      echo 'no name on machine' >&2\nexit 1\n";
+        crate::test_fakes::executable(&bin.join("git-lfs"), script.to_string());
+
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "lfs_lock::tests::print_what_git_lfs_says_in_child",
+            ])
+            .env(FAKE_LFS, dir.path())
+            .env("PATH", &bin)
+            .env(crate::worktree::TIMEOUT_VAR, "1")
+            .output()
+            .unwrap();
+
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let said: Vec<_> = (stdout.lines().filter(|l| l.starts_with("said: "))).collect();
+        assert_eq!(
+            said,
+            [
+                "said: git lfs unlock: no [private] on [private]",
+                "said: git lfs lock a: no [private] on [private]",
+                "said: git lfs hang timed out after 1s",
+            ],
+            "{out:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn print_what_git_lfs_says_in_child() {
+        let Some(root) = std::env::var_os(FAKE_LFS) else {
+            return;
+        };
+        let root = Path::new(&root);
+        let answer = crate::private_names::tests::answer(root, "machine", "name", "");
+        let repo = committed_repo(&[("a", "x")]);
+        let user = ["config", "user.name", "me"];
+        crate::worktree::testing::git(repo.path(), &user).unwrap();
+        let lfs = GitLfsAt {
+            repo: repo.path().to_path_buf(),
+        };
+        crate::private_names::answering(&answer, || {
+            let said = |e: anyhow::Error| println!("said: {e}");
+            said(lfs.unlock("7").unwrap_err());
+            said(lfs.lock("a").map(drop).unwrap_err());
+            said(lfs.lfs(&["hang", "machine"]).map(drop).unwrap_err());
+        });
+    }
+
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
     }
