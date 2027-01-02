@@ -6911,6 +6911,105 @@ mod tests {
         assert_eq!(setup.read("log").unwrap(), "ran\nran\n");
     }
 
+    /// A herd `prs` whose `merged` is `check`, run with a fake `gh` that answers
+    /// `--search` from the repo's `searched.json` and any other list from `listed.json`.
+    fn documented_merged_check(check: &str) -> Setup {
+        let setup = Setup::new("true", 1);
+        let bin = setup.repo.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        crate::test_fakes::executable(
+            &bin.join("gh"),
+            r#"#!/bin/sh
+[ "$1 $2" = "auth token" ] && { echo "tok-$4"; exit 0; }
+[ "$1 $2 $GH_TOKEN" = "pr list tok-snuedev" ] || { echo "unexpected $*" >&2; exit 1; }
+prs=listed.json
+for arg in "$@"; do
+  [ "$arg" = --search ] && prs=searched.json
+  [ "$prev" = --jq ] && filter=$arg
+  prev=$arg
+done
+jq -r "$filter" < "$prs"
+"#,
+        );
+        let merged = format!(
+            "PATH={}:\"$PATH\"; {}",
+            crate::shell::quote(&bin.display().to_string()),
+            check.replace("<gh-user>", "snuedev")
+        );
+        fs::write(
+            setup.config.path().join("herds/prs.toml"),
+            format!(
+                "repo = {:?}\nafter_merge = [\"echo ran >> log\"]\n\
+                 [template.card]\nparams = [\"card\", \"type\", \"slug\"]\nname = \"lh-{{card}}\"\n\
+                 branch = \"{{type}}/LH-{{card}}-{{slug}}\"\nprompt = \"go\"\n\
+                 done = \"true\"\nmerged = {}\n\
+                 [queue]\ntemplate = \"card\"\nsource = \"true\"\nmax = 1\n",
+                setup.repo.path().display().to_string(),
+                toml::Value::from(merged),
+            ),
+        )
+        .unwrap();
+        setup
+    }
+
+    /// Each `merged` line of the loopherd-cards examples, commented out or not.
+    fn documented_merged_checks() -> Vec<String> {
+        [
+            include_str!("../docs/examples/loopherd-cards-lead.toml"),
+            include_str!("../docs/examples/loopherd-cards-routed.toml"),
+            include_str!("../docs/examples/loopherd-cards-grill.toml"),
+        ]
+        .iter()
+        .flat_map(|example| example.lines())
+        .map(|line| line.trim_start_matches("# "))
+        .filter(|line| line.starts_with("merged = "))
+        .map(|line| {
+            let table: toml::Table = line.parse().unwrap();
+            table["merged"].as_str().unwrap().to_string()
+        })
+        .collect()
+    }
+
+    #[test]
+    fn the_documented_merged_checks_see_a_stacks_merges_before_or_without_githubs_search() {
+        const STACK: &str = r#"[{"number": 7, "headRefName": "fix/LH-12-base"},
+            {"number": 8, "headRefName": "fix/LH-12-top"}]"#;
+        const OTHERS: &str = r#"[{"number": 9, "headRefName": "fix/LH-123-other"},
+            {"number": 10, "headRefName": "feat/LH-12-other"}]"#;
+        let checks = documented_merged_checks();
+        assert_eq!(checks.len(), 4);
+        for check in checks {
+            for (listed, searched, merged) in [
+                (STACK, "[]", &[7, 8][..]),
+                (OTHERS, STACK, &[7, 8]),
+                (OTHERS, "[]", &[]),
+            ] {
+                let setup = documented_merged_check(&check);
+                fs::write(setup.repo.path().join("listed.json"), listed).unwrap();
+                fs::write(setup.repo.path().join("searched.json"), searched).unwrap();
+                let mut lh_12 = member("lh-12", Some("prs"), false);
+                lh_12.template = Some("card".into());
+                lh_12.branch = Some("fix/LH-12-base".into());
+                lh_12.params = Some(
+                    [("card", "12"), ("type", "fix"), ("slug", "base")]
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .into(),
+                );
+                let mut ledger = ledger(&[lh_12]);
+
+                let fed = setup.feed(&herdr(), &mut ledger, false).unwrap();
+
+                let case = format!("{check}\n{listed}\n{searched}\n{:?}", fed.lines);
+                assert_eq!(
+                    ledger.0["lh-12"].merged_prs,
+                    merged.iter().copied().collect(),
+                    "{case}"
+                );
+                assert_eq!(setup.read("log").is_some(), !merged.is_empty(), "{case}");
+            }
+        }
+    }
+
     #[test]
     fn a_member_whose_merged_check_stops_naming_its_merges_is_kept_with_a_warning() {
         let setup = naming_prs("exit 0");
