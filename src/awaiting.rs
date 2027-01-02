@@ -688,6 +688,7 @@ mod tests {
             format!("{handback}\nuse postgres"),
             format!("{handback}\n\nuse postgres"),
             format!("{handback}\nuse postgres\n{handback}"),
+            format!("{handback} use postgres\n{handback}"),
             // A `loopherd tell` arrives as its bare text.
             "use postgres".to_string(),
         ] {

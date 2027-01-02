@@ -1919,7 +1919,8 @@ mod tests {
         let handback = crate::pane_label::tests::captured_handback();
         assert_eq!(w.prompt(&handback), None);
         assert_eq!(w.saved()["self_restart"]["state"], "pending");
-        assert!(w.prompt(&format!("{handback}\nhold on")).is_some());
+        let between = format!("{handback} hold on\n{handback}");
+        assert!(w.prompt(&between).is_some());
         assert_eq!(w.saved()["self_restart"]["state"], "cancelled");
     }
 

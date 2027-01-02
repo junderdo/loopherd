@@ -231,9 +231,9 @@ fn is_one_line_block(line: &str) -> bool {
 /// gets the bare element; the transcript adds the opening line and note (D520).
 fn strip_subagent_message(prompt: &str) -> Option<&str> {
     const LEADS: [&str; 3] = [
-        "<agent-message ",
-        "Another Claude session sent a message:\n<agent-message ",
-        "Another Claude session sent a message while you were working:\n<agent-message ",
+        "",
+        "Another Claude session sent a message:\n",
+        "Another Claude session sent a message while you were working:\n",
     ];
     // Claude's note is one line, matched by its opening and its last sentence's end,
     // so text the human put after it on that line isn't taken for the note.
@@ -247,8 +247,10 @@ fn strip_subagent_message(prompt: &str) -> Option<&str> {
         " After completing your current task, decide whether/how to respond \
         (reply via SendMessage to the `from=` address).",
     ];
-    let body = LEADS.iter().find_map(|lead| prompt.strip_prefix(lead))?;
-    let rest = after_closing_line(body, "</agent-message>")?.trim_start();
+    let rest = LEADS
+        .iter()
+        .find_map(|lead| after_agent_message(prompt.strip_prefix(lead)?))?
+        .trim_start();
     let (line, after) = rest.split_at(rest.find('\n').unwrap_or(rest.len()));
     let ends_the_note = |tail: &&str| {
         line.trim_end()
@@ -259,18 +261,54 @@ fn strip_subagent_message(prompt: &str) -> Option<&str> {
     Some(if note { after } else { rest })
 }
 
-/// What follows the first line of `text` that is exactly `close`. Claude
-/// writes a closing tag on a line of its own, so one quoted mid-line, or
-/// in an indented report, isn't it.
-fn after_closing_line<'a>(text: &'a str, close: &str) -> Option<&'a str> {
+/// What follows the `<agent-message …>` element `text` starts with. Claude
+/// writes each tag on a line of its own and indents a hand-back's report, so a
+/// line that opens with either tag and holds more, or a second opening tag, is
+/// the human's text, which a later message's closing tag mustn't take in.
+fn after_agent_message(text: &str) -> Option<&str> {
+    const OPEN: &str = "<agent-message ";
+    const CLOSE: &str = "</agent-message>";
+    let (opening, body) = text.split_once('\n')?;
+    if !is_attributes(opening.strip_prefix(OPEN)?.strip_suffix('>')?) {
+        return None;
+    }
     let mut at = 0;
-    for line in text.split_inclusive('\n') {
+    for line in body.split_inclusive('\n') {
         at += line.len();
-        if line.trim_end_matches('\n') == close {
-            return Some(&text[at..]);
+        if line.starts_with(CLOSE) {
+            return (line.trim_end_matches('\n') == CLOSE).then(|| &body[at..]);
+        }
+        if line.starts_with(OPEN) {
+            return None;
         }
     }
     None
+}
+
+/// Whether `text` is only `name="value"` attributes, at least one.
+fn is_attributes(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        let Some((name, value)) = rest.split_once("=\"") else {
+            return false;
+        };
+        let simple = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let Some((_, after)) = value.split_once('"') else {
+            return false;
+        };
+        if name.is_empty() || !simple {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        let Some(next) = after.strip_prefix(' ') else {
+            return false;
+        };
+        rest = next;
+    }
 }
 
 /// Clears `pane`'s label for a SessionStart hook's `input` that starts a
@@ -913,6 +951,50 @@ pub(crate) mod tests {
         assert!(!kept(&format!("use postgres\n{handback}")));
         assert!(!kept(&format!("{handback} use postgres")));
         assert!(!kept(&format!("{handback}\nuse postgres")));
+        assert!(!kept(&format!("{handback} use postgres\n{handback}")));
+    }
+
+    #[test]
+    fn a_handback_takes_in_no_human_text_before_the_next_one() {
+        let bare = captured_handback();
+        for lead in [
+            "",
+            "Another Claude session sent a message:\n",
+            "Another Claude session sent a message while you were working:\n",
+        ] {
+            let handback = format!("{lead}{bare}");
+            assert!(is_background_event(&format!("{handback}\n{handback}")));
+            for prompt in [
+                format!("{handback} use postgres\n{handback}"),
+                format!("{handback}use postgres\n{handback}"),
+                format!("{handback} use postgres\nand drop mysql\n\n{handback}"),
+                format!("{lead}<agent-message is this yours? use postgres\n{handback}"),
+                format!("{lead}<agent-message is this yours? use postgres>\n{handback}"),
+                format!("{lead}<agent-message from=\"a\"> use postgres\n{handback}"),
+                format!("{lead}<agent-message from=\"a\" use postgres>\n{handback}"),
+                format!("{lead}<agent-message from=\"a\"/>\nuse postgres\n{handback}"),
+                format!("{lead}<agent-message from=\"a\">\nuse postgres\n{bare}"),
+            ] {
+                assert!(!is_background_event(&prompt), "{prompt}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_agent_message_may_carry_more_attributes() {
+        assert!(is_background_event(
+            "<agent-message from=\"a1\" summary=\"a > b, c = d\">\ndone\n</agent-message>"
+        ));
+    }
+
+    #[test]
+    fn claudes_note_after_a_bare_handback_is_part_of_it_but_human_text_after_the_note_isnt() {
+        let noted = format!("{}\n\n{CLAUDES_NOTE}", captured_handback());
+
+        assert!(is_background_event(&noted));
+        assert!(is_background_event(&format!("{noted}\n{noted}")));
+        assert!(!is_background_event(&format!("{noted} use postgres")));
+        assert!(!is_background_event(&format!("{noted}\nuse postgres")));
     }
 
     #[test]
