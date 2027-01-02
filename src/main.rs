@@ -5482,7 +5482,9 @@ fn own_pairing(config: &Path) -> Result<serve::Joined> {
 
 fn connection(pairing: serve::Joined) -> shepherd_inbox::Connection {
     let remote = pairing.log.clone();
+    let asked = pairing.clone();
     shepherd_inbox::Connection {
+        people: std::sync::Arc::new(move || keeper::Roster::asked(&asked)),
         log: std::sync::Arc::new(pairing.log),
         follows: std::sync::Arc::new(move |herd: &str, cursor: u64| {
             Box::new(remote.follow(herd, cursor)) as Box<dyn herd_log::Follow>
