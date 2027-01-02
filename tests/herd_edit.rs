@@ -1,6 +1,7 @@
 //! `loopherd herd get|set|unset` through the binary.
 
 mod fakes;
+mod no_herdr;
 
 use fakes::executable;
 use std::fs;

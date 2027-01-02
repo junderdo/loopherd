@@ -2,6 +2,7 @@
 //! records every call and runs three shepherds, each in its own pane.
 
 mod fakes;
+mod no_herdr;
 
 use std::fs;
 use std::path::PathBuf;

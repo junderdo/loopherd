@@ -2,6 +2,7 @@
 //! every call and lists no agents.
 
 mod fakes;
+mod no_herdr;
 
 use fakes::{executable, path_with, sh_path};
 use std::fs;

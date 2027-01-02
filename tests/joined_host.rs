@@ -4,6 +4,7 @@
 mod brokers;
 mod common;
 mod fakes;
+mod no_herdr;
 
 use std::collections::BTreeMap;
 use std::fs;

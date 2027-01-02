@@ -1,6 +1,7 @@
 //! `loopherd watch` through the binary, with herdr off PATH.
 
 mod fakes;
+mod no_herdr;
 
 use fakes::{executable, own_start, sh_path};
 use std::fs;

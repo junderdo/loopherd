@@ -3,6 +3,7 @@
 
 #[allow(dead_code)]
 mod fakes;
+mod no_herdr;
 
 use std::fs;
 #[cfg(unix)]

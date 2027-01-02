@@ -4,6 +4,7 @@
 mod brokers;
 mod common;
 mod fakes;
+mod no_herdr;
 #[allow(dead_code)]
 #[path = "../src/serve/tls.rs"]
 mod tls;

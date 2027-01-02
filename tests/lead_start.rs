@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 mod brokers;
 mod fakes;
+mod no_herdr;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};

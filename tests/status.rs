@@ -2,6 +2,7 @@
 
 mod common;
 mod fakes;
+mod no_herdr;
 
 use common::feed_stdin;
 use fakes::executable;

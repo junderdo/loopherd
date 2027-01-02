@@ -4,6 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+mod no_herdr;
+
 struct Member<'a> {
     name: &'a str,
     herd: Option<&'a str>,

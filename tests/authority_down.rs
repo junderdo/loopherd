@@ -2,6 +2,7 @@
 
 mod brokers;
 mod fakes;
+mod no_herdr;
 
 use std::fs;
 use std::path::PathBuf;

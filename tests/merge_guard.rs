@@ -2,6 +2,7 @@
 //! up through a stub `gh` that logs each call and what it read.
 
 mod fakes;
+mod no_herdr;
 
 use std::fs;
 use std::path::{Path, PathBuf};

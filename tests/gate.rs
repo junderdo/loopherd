@@ -6,6 +6,7 @@
 
 mod brokers;
 mod fakes;
+mod no_herdr;
 
 use brokers::{Broker, leashed};
 use fakes::executable;

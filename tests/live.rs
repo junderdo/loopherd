@@ -14,6 +14,7 @@ use serde_json::Value;
 #[allow(dead_code)]
 #[path = "../src/herdr/events.rs"]
 mod events;
+mod no_herdr;
 
 mod brokers;
 mod fakes;

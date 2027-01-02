@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 mod fakes;
+mod no_herdr;
 #[path = "common/programs.rs"]
 mod programs;
 

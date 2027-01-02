@@ -1,6 +1,7 @@
 //! `loopherd start` and the bare `loopherd` that points to it, through the binary.
 
 mod fakes;
+mod no_herdr;
 
 use fakes::executable;
 use std::fs;

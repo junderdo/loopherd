@@ -4,6 +4,7 @@
 
 #[path = "common/flat.rs"]
 mod flat;
+mod no_herdr;
 
 use flat::flat;
 use std::collections::BTreeSet;

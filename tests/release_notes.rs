@@ -2,6 +2,7 @@
 //! shipped notes the version-bump PR writes from.
 
 mod fakes;
+mod no_herdr;
 
 use std::fs;
 use std::path::Path;

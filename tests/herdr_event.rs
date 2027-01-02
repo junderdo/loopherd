@@ -2,6 +2,7 @@
 //! with herdr off PATH except a fake that answers a move's shell lookup.
 
 mod fakes;
+mod no_herdr;
 
 use std::fs;
 use std::path::Path;

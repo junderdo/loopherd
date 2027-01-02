@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 mod fakes;
+mod no_herdr;
 #[path = "common/terminal.rs"]
 mod terminal;
 

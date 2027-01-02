@@ -27,6 +27,8 @@
 //! `tests/authority.rs` runs the last two through the binary, joining an
 //! authority by its URL and a trusted root, but not under the suite.
 
+mod no_herdr;
+
 // The binary crate has no library target, so the log, its suite and the client are included whole.
 #[allow(dead_code)]
 #[path = "../src/herd_log.rs"]

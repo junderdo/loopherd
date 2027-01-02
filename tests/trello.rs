@@ -3,6 +3,7 @@
 //! board carries a stale duplicate `blocked` label ahead of the one cards use.
 
 mod fakes;
+mod no_herdr;
 
 use fakes::executable;
 use std::fs;

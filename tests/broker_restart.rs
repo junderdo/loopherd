@@ -6,6 +6,7 @@ mod brokers;
 #[cfg(windows)]
 mod ctrl_break;
 mod fakes;
+mod no_herdr;
 
 #[cfg(target_os = "linux")]
 use brokers::holders_of;

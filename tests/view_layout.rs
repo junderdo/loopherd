@@ -2,6 +2,7 @@
 //! each call and answers it, with a socket standing in for herdr's.
 
 mod fakes;
+mod no_herdr;
 
 use fakes::executable;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName, prelude::*};

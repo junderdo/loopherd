@@ -6,6 +6,7 @@
 mod fakes;
 #[path = "common/flat.rs"]
 mod flat;
+mod no_herdr;
 #[path = "common/pseudoconsole.rs"]
 mod pseudoconsole;
 
