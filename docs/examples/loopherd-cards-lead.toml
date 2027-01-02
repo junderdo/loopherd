@@ -17,8 +17,9 @@
 # under follow_ups_ready below; once the human approves, the
 # shepherd runs, per docs/agents/shepherd.md's Triage:
 #   scripts/trello label LH-<n> +ready-for-agent      # each ready card
-#   scripts/trello comment LH-<n> "<what's missing>"  # each needs-spec card
+#   scripts/trello comment LH-<n> '<what's missing>'  # each needs-spec card
 #   scripts/trello archive LH-<n>                     # each stale card the human confirms
+# with an apostrophe in the comment written as '\'' and nothing else escaped.
 [lead]
 prompt_file = "loopherd-core-lead.md"
 # args defaults to the herd's args. Every switch is off until the human turns it on.

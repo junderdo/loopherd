@@ -409,8 +409,10 @@ running the shell command held in the TOML string `loopherd herd get {herd} queu
 (the text inside its quotes, not the output as is), and read each with `GH_TOKEN=$(gh auth token --user acme) gh issue view <n> --repo acme/widgets --comments`.
 
 Write each batch line's command in one of these forms, text escaped as the Groom section says:
+Keep `<what's missing>` inside its single quotes, writing any `'` in it as `'\''` and escaping
+nothing else:
 - mark ready: `GH_TOKEN=$(gh auth token --user acme) gh issue edit <n> --repo acme/widgets --add-label ready-for-agent`
-- needs spec: `GH_TOKEN=$(gh auth token --user acme) gh issue comment <n> --repo acme/widgets --body "<what's missing>"`
+- needs spec: `GH_TOKEN=$(gh auth token --user acme) gh issue comment <n> --repo acme/widgets --body '<what's missing>'`
 - close: `GH_TOKEN=$(gh auth token --user acme) gh issue close <n> --repo acme/widgets --reason "not planned"  # <reason>`
 
 Never add ready-for-agent, close or move an issue, or add or remove needs-info or blocked.
