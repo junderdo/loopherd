@@ -47,8 +47,9 @@ and nothing moves until someone notices. loopherd gives that job to agents:
   pairs with it and runs members from the same queue, and a phone page
   steers it on the LAN, where an owner can message the shepherd and read its
   replies. Each machine's own herds, the host's too, stay private until
-  `loopherd herd share <herd>` publishes one, and `status`, `watch` and `view` there cover them
-  and the herds it follows together. The phone can't message the shepherd of a
+  `loopherd herd share <herd>` publishes one. A machine can share herds and
+  run members of herds it follows at once, and `status`, `watch` and `view`
+  there cover them all together. The phone can't message the shepherd of a
   herd a laptop shares on the desktop's `serve` yet.
 
 ## Is it for you?
@@ -96,8 +97,9 @@ Either installs the latest
 [release](https://github.com/junderdo/loopherd/releases), checked against
 its `SHA256SUMS`, adds loopherd's Claude hooks and skill (backing up
 Claude's `settings.json` first), runs `loopherd setup`, prints a summary of
-what it chose, and finishes with `loopherd doctor`. On a terminal it also
-asks about each optional extra: [agent types](docs/install.md#agent-types),
+what it chose, runs `loopherd doctor`, and ends on the next step,
+`Next: loopherd start`. On a terminal it asks in four titled sections, which
+also offer each optional extra: [agent types](docs/install.md#agent-types),
 the `mattpocock-skills` plugin, loopherd's
 [herdr plugin](docs/install.md#herdr-plugin) and its key bindings, and
 [allow rules](docs/install.md#allow-rules). The extras need `bash`, and the
