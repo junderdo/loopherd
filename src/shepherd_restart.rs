@@ -1912,6 +1912,19 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_captured_hand_back_doesnt_cancel_it_but_human_text_after_it_does() {
+        let w = World::new();
+        w.arm();
+        let handback = crate::pane_label::tests::captured_handback();
+        assert_eq!(w.prompt(&handback), None);
+        assert_eq!(w.saved()["self_restart"]["state"], "pending");
+        let between = format!("{handback} hold on\n{handback}");
+        assert!(w.prompt(&between).is_some());
+        assert_eq!(w.saved()["self_restart"]["state"], "cancelled");
+    }
+
+    #[test]
     fn a_cancelled_restart_can_be_re_armed_and_doesnt_count_toward_the_guard() {
         let w = World::new();
         w.arm();

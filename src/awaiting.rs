@@ -661,6 +661,42 @@ mod tests {
     }
 
     #[test]
+    fn a_captured_hand_back_answers_nothing_but_a_person_s_text_beside_it_or_a_tell_does() {
+        let handback = crate::pane_label::tests::captured_handback();
+        let answers = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            file(
+                dir.path(),
+                Kind::Question,
+                "which DB?",
+                "2026-12-24T17:38:00Z",
+            );
+            prompt(dir.path(), text, "2026-12-24T17:43:34Z");
+            let (entries, _) = FileMailboxes::at(dir.path()).history("lead-h").unwrap();
+            let answered = entries.iter().any(|e| e.body == Body::Answered {});
+            let waits = wait(&FileMailboxes::at(dir.path()), "lead-h").is_some();
+            assert_ne!(answered, waits, "{text}");
+            answered
+        };
+
+        assert!(!answers(&handback));
+        assert!(!answers(&format!("{handback}\n{handback}")));
+        for text in [
+            format!("use postgres\n{handback}"),
+            format!("use postgres {handback}"),
+            format!("{handback} use postgres"),
+            format!("{handback}\nuse postgres"),
+            format!("{handback}\n\nuse postgres"),
+            format!("{handback}\nuse postgres\n{handback}"),
+            format!("{handback} use postgres\n{handback}"),
+            // A `loopherd tell` arrives as its bare text.
+            "use postgres".to_string(),
+        ] {
+            assert!(answers(&text), "{text}");
+        }
+    }
+
+    #[test]
     fn a_moved_lead_s_own_process_answers_under_its_old_pane_id() {
         let dir = tempfile::tempdir().unwrap();
         file(
