@@ -106,7 +106,8 @@ write IDs. Clients act on the desktop through `request` events (below).
   fingerprint. `join` then sends the code on a new connection checked the
   same way: against the roots, or pinned. It keeps `{"url", "device"}` and,
   when pinned, the `"pin"` in the config dir's `authority/client.json`, and
-  `{"url", "device", "token"}` in `authority/private/token.json`, both
+  `{"url", "device", "token"}` in `authority/private/token.json`, each with the
+  `"key"` of an authority first kept in another spelling (D513), both
   owner-only, and sets `authority = "<url>"` in `config.toml` (D312). Every
   lead's and worker's sandbox hides `authority/private/` (D452, D499). A
   `token` in `client.json`, from an older `join`, is still used, before

@@ -2471,6 +2471,34 @@ fn a_join_that_cant_connect_says_443_was_assumed_only_when_no_port_was_given() {
 }
 
 #[test]
+fn a_join_given_no_port_whose_authority_answers_with_another_certificate_says_nothing_of_443() {
+    let dir = TempDir::new().unwrap();
+    let (_log, running) = served_log(dir.path());
+    let serving = running.addrs()[0];
+    let laptop = TempDir::new().unwrap();
+    let joined = join::join_reaching(
+        &join::Join {
+            url: "https://127.0.0.1",
+            device: Some("laptop-2"),
+            config_dir: laptop.path(),
+            state: laptop.path(),
+            members: &BTreeMap::new(),
+            members_now: &|| Ok(BTreeMap::new()),
+            follow: &[],
+            host: false,
+            pin: Some(&"00".repeat(32)),
+        },
+        &|url| Ok(Address::of_url(url)?.connecting_to(serving)),
+        &mut "".as_bytes(),
+        &mut Vec::new(),
+    );
+
+    let said = format!("{:#}", joined.unwrap_err());
+    assert!(said.contains("isn't the one --pin names"), "{said}");
+    assert!(!said.contains("no port was given"), "{said}");
+}
+
+#[test]
 fn a_shared_herd_clashes_with_one_of_that_name_on_another_url() {
     let dir = TempDir::new().unwrap();
     let (log, running) = served_log(dir.path());
