@@ -122,9 +122,11 @@ running the shell command held in the TOML string `loopherd herd get {herd} queu
 Edit a card's description with `scripts/trello desc LH-<n> -`, its whole new text on stdin
 through a quoted heredoc, keeping any `blocked-by:` line as it is.
 
-Write each batch line's command in one of these forms, text escaped as the Groom section says:
+Write each batch line's command in one of these forms. As the Groom section says, keep
+`<what's missing>` inside its single quotes, write an apostrophe in it as `'\\''` and escape
+nothing else:
 - mark ready: `scripts/trello label LH-<n> +ready-for-agent`
-- needs spec: `scripts/trello comment LH-<n> "<what's missing>"`
+- needs spec: `scripts/trello comment LH-<n> '<what's missing>'`
 - archive: `scripts/trello archive LH-<n>  # <reason>`
 
 Never add ready-for-agent, archive, move a card between lists, or touch need-human or blocked.

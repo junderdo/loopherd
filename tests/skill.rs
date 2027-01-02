@@ -1154,12 +1154,13 @@ fn the_groom_section_gives_the_groomers_rights_limits_and_report() {
         "Any task you file carries your herd's label",
         "Each line is `<n>. <command>`, and the command is complete on its own: it needs no setup line, variable or earlier command",
         "Give the reason after the command as a shell comment, `# <reason>`",
-        "Double-quote each text argument and escape any `\"`, `$`, `` ` `` or `\\` inside it with a backslash",
+        r"Single-quote each text you fill in, write an apostrophe in it as `'\''` and escape nothing else",
+        "Where the form you were given shows that text in double quotes, put single quotes in their place",
         "Send the report as one `loopherd report --kind done \"$(cat <<'EOF'`",
     ] {
         assert!(groom.contains(rule), "Groom misses {rule:?}: {groom}");
     }
-    assert!(!groom.contains("Single-quote"), "{groom}");
+    assert!(!groom.contains("Double-quote"), "{groom}");
 }
 
 #[test]

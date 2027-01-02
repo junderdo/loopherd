@@ -7647,7 +7647,8 @@ fn the_github_groom_prompt_defers_to_the_skill_and_writes_batch_lines_as_gh_comm
         "running the shell command held in the TOML string `loopherd herd get {herd} queue.backlog` prints\n(the text inside its quotes, not the output as is)".into(),
         format!("`{gh} issue view <n> --repo acme/widgets --comments`"),
         format!("- mark ready: `{gh} issue edit <n> --repo acme/widgets --add-label ready-for-agent`"),
-        format!("- needs spec: `{gh} issue comment <n> --repo acme/widgets --body \"<what's missing>\"`"),
+        "Keep `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping\nnothing else:".into(),
+        format!("- needs spec: `{gh} issue comment <n> --repo acme/widgets --body '<what's missing>'`"),
         format!("- close: `{gh} issue close <n> --repo acme/widgets --reason \"not planned\"  # <reason>`"),
         "Never add ready-for-agent, close or move an issue, or add or remove needs-info or blocked."
             .into(),
@@ -7681,7 +7682,7 @@ fn the_local_groom_prompt_writes_batch_lines_that_edit_and_push_the_issue_file()
         "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm 'Mark <path> ready' -- '<path>'`".into(),
         "- close: `(cp -p '<path>' '<path>.tmp' && awk -v BINMODE=3 -v value=' closed' -v replace=1 '{{".into(),
         "'<path>' > '<path>.tmp' && mv '<path>.tmp' '<path>' || {{ rm -f '<path>.tmp'; false; }}) && git commit -qm 'Close <path>' -- '<path>'  # <reason>`".into(),
-        "Keep each `<path>`\nand `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping nothing else,".into(),
+        "Keep each `<path>`\nand `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping nothing else:".into(),
         "- needs spec: `(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' '<what's missing>' >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'`".into(),
         "Never change a Status: line".into(),
     ] {
@@ -8316,6 +8317,40 @@ fn a_local_needs_spec_line_writes_its_comment_as_is_running_nothing() {
     assert!(after.ends_with(&format!("\n{comment}\n")), "{after}");
 }
 
+#[test]
+fn a_github_needs_spec_line_posts_its_comment_as_is_running_nothing() {
+    let comment = r#"It's unclear what $(touch PWNED) or `touch PWNED` does to "$HOME" \ {x}"#;
+    let fixture = Fixture::new(&["acme"]);
+    assert_ok(&fixture.init(&["--with", "groom"]));
+    executable(
+        &fixture.gh_dir().join("gh"),
+        "#!/bin/sh\ncase \"$1 $2\" in\n\
+         'auth token') echo tok ;;\n\
+         *) printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args\" ;;\nesac\n",
+    );
+    let prompt = groom(&fixture)["prompt"].as_str().unwrap().to_string();
+    let (_, form) = prompt.split_once("- needs spec: `").unwrap();
+    let (form, _) = form.split_once('`').unwrap();
+    let line = form
+        .replace("{gh_account}", "acme")
+        .replace("<n>", "7")
+        .replace("<what's missing>", &comment.replace('\'', r"'\''"));
+
+    let out = fakes::sh()
+        .args(["-c", &line])
+        .current_dir(fixture.root.path())
+        .env("PATH", fakes::path_before([fixture.gh_dir()]))
+        .output()
+        .unwrap();
+
+    assert_ok(&out);
+    assert!(!fixture.root.path().join("PWNED").exists(), "{line}");
+    assert_eq!(
+        fs::read_to_string(fixture.gh_dir().join("args")).unwrap(),
+        format!("issue\ncomment\n7\n--repo\nacme/widgets\n--body\n{comment}\n")
+    );
+}
+
 /// The local batch-line forms each release's init wrote until it single-quoted
 /// all of them, by the last release that wrote each, with `@CHECKOUT@` unfilled.
 const OLD_LOCAL_GROOM_FORMS: [(&str, &str); 7] = [
@@ -8478,8 +8513,32 @@ fn herd_upgrade_offers_no_groom_quotes_off_a_local_tracker_or_to_a_prompt_quoted
     let by_hand = forms.replace("\"<what's missing>\"", "'<what's missing>'");
     assert_ne!(by_hand, forms);
     let (local, _) = older_local_groom_herd(LOCAL_ISSUES, &by_hand);
+    // As v0.5.0's init wrote them: the Groom section's own rule covers the first.
+    let github_v0_5_0 = Fixture::new(&["acme"]);
+    assert_ok(&github_v0_5_0.init(&with));
+    let local_v0_5_0 = local_groom_fixture_with(LOCAL_ISSUES, &with[2..]);
+    for (fixture, now, then) in [
+        (
+            &github_v0_5_0,
+            "--body '<what's missing>'`",
+            "--body \"<what's missing>\"`",
+        ),
+        (
+            &local_v0_5_0,
+            "escaping nothing else:",
+            "escaping nothing else,\nwhatever the Groom section says of double quotes:",
+        ),
+    ] {
+        let current = fixture.herd_file();
+        assert_eq!(current.matches(now).count(), 1, "{now}");
+        fs::write(
+            fixture.herds().join("widgets.toml"),
+            current.replace(now, then),
+        )
+        .unwrap();
+    }
 
-    for fixture in [github, local] {
+    for fixture in [github, local, github_v0_5_0, local_v0_5_0] {
         let listed = fixture.loopherd(&["herd", "upgrade", "widgets"]);
         assert_eq!(text(&listed.stdout), "herd widgets is up to date\n");
     }

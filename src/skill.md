@@ -541,10 +541,11 @@ backlog`) so the human can approve them in one go.
      needs-spec card. Each line is
      `<n>. <command>`, and the command is complete on its own: it needs no
      setup line, variable or earlier command. Give the reason after the
-     command as a shell comment, `# <reason>`. Double-quote each text
-     argument and escape any `"`, `$`, `` ` `` or `\` inside it with a
-     backslash, so an apostrophe or quote in the text can't end it early.
-     Where your prompt's form single-quotes it, follow the prompt instead.
+     command as a shell comment, `# <reason>`. Single-quote each text you
+     fill in, write an apostrophe in it as `'\''` and escape nothing else:
+     in double quotes, a `$(...)` or backtick in it would run. Where the
+     form you were given shows that text in double quotes, put single
+     quotes in their place.
 
   Send the report as one `loopherd report --kind done "$(cat <<'EOF'`, the
   report, then `EOF` and `)"` on their own lines. The quoted heredoc keeps

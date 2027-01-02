@@ -292,15 +292,16 @@ const OTHER_GRILL_PUSH: &str = "When the human agrees the outcome, push the bran
 const GITHUB_GROOM_READ: &str =
     "with `@GH_TOKEN@ gh issue view <n> --repo @OWNER_REPO@ --comments`";
 const GITHUB_GROOM_FORMS: &str = "\
+Keep `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping
+nothing else:
 - mark ready: `@GH_TOKEN@ gh issue edit <n> --repo @OWNER_REPO@ --add-label @READY_FOR_AGENT@`
-- needs spec: `@GH_TOKEN@ gh issue comment <n> --repo @OWNER_REPO@ --body \"<what's missing>\"`
+- needs spec: `@GH_TOKEN@ gh issue comment <n> --repo @OWNER_REPO@ --body '<what's missing>'`
 - close: `@GH_TOKEN@ gh issue close <n> --repo @OWNER_REPO@ --reason \"not planned\"  # <reason>`";
 const GITHUB_GROOM_NEVER: &str = "Never add @READY_FOR_AGENT@, close or move an issue, or add or remove @NEEDS_INFO@ or blocked.";
 const LOCAL_GROOM_READ: &str = "issue file at the path it prints";
 pub(crate) const LOCAL_GROOM_QUOTES: &str = "\
 Keep each `<path>`
-and `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping nothing else,
-whatever the Groom section says of double quotes:";
+and `<what's missing>` inside its single quotes, writing any `'` in it as `'\\''` and escaping nothing else:";
 pub(crate) const LOCAL_GROOM_NEEDS_SPEC: &str = "(grep -q '^## Comments' '<path>' || printf '\\n## Comments\\n' >> '<path>') && printf '\\n%s\\n' '<what's missing>' >> '<path>' && git commit -qm 'Comment on <path>' -- '<path>'";
 const LOCAL_GROOM_FORMS: &str = "\
 Start each command with `cd @CHECKOUT@ && ([ \"$(git branch --show-current)\" = @BRANCH@ ] && git pull -q --ff-only origin @BRANCH@ && [ -z \"$(git rev-list origin/@BRANCH@..HEAD)\" ] && git diff --quiet HEAD -- '<path>' || (echo 'not run: check out @BRANCH@ with no unpushed commits or edits to <path>' >&2; false)) && `
