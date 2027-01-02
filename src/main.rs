@@ -1605,6 +1605,7 @@ fn run() -> ExitCode {
     if queues
         && let Ok(authority) = &authority
         && let Err(e) = queue_host_writes(authority)
+        && !(in_claudes_sandbox() && write_refused(&e))
     {
         eprintln!("loopherd {command}: warning: queue the writes for the authority: {e:#}");
     }
@@ -2258,6 +2259,23 @@ fn queue_host_writes(authority: &EmbeddedAuthority) -> Result<()> {
     let outbox =
         host_loop::outbox::Outbox::following(joined::Place::from_env()?, own.local_paths().state);
     outbox.queue(&own, &home, None)
+}
+
+/// Whether this runs inside Claude Code's sandbox, where a member isn't meant
+/// to write the outbox: its next hook, which runs outside, or `loopherd host`
+/// queues its writes (D500).
+fn in_claudes_sandbox() -> bool {
+    std::env::var_os("SANDBOX_RUNTIME").is_some_and(|v| !v.is_empty())
+}
+
+/// Whether `err` is a write the system refused, as a sandbox refuses it.
+fn write_refused(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| matches!(e.kind(), ReadOnlyFilesystem | PermissionDenied))
+    })
 }
 
 /// The commands only the herd's host runs (D277), named as they're typed.
@@ -7312,19 +7330,11 @@ fn run_install_hook(
 /// A write a lead's sandbox refuses only succeeds as a bare `scripts/install`,
 /// with `--remove` when that is what failed (D272).
 fn hint_a_bare_install(err: anyhow::Error, remove: bool) -> anyhow::Error {
-    let refused = err.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
-            matches!(
-                e.kind(),
-                std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::PermissionDenied
-            )
-        })
-    });
     let install = match remove {
         true => "scripts/install --remove",
         false => "scripts/install",
     };
-    match refused {
+    match write_refused(&err) {
         true => anyhow::anyhow!(
             "{err:#}; if this runs inside a lead's sandbox, run `{install}` bare, as its own Bash call"
         ),
