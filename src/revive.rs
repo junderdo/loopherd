@@ -1287,25 +1287,33 @@ impl Rearm {
 
 /// Why `record`, started in a clone, can't resume under `trust`: its session
 /// isn't in the config dir its tab would get. Where the session is beats the
-/// record, since a pane may inherit the herdr server's `CLAUDE_CONFIG_DIR`.
+/// record, since a pane may inherit the herdr server's `CLAUDE_CONFIG_DIR` and
+/// a symlink spelled the same may have been repointed since spawn (D470).
 fn elsewhere_sessions(record: &AgentRecord, trust: &crate::trust::Trust) -> Option<anyhow::Error> {
     let started = record.claude_config_dir.as_ref()?;
     let here = trust.session_dir()?;
     let session = record.session_id.as_deref()?;
     let resolved = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let kept_in = |dir: &Path| crate::continuation::transcript_of(dir, session).is_some();
-    if *started == here || kept_in(&here) {
+    if kept_in(&here) {
         return None;
     }
     let name = &record.name;
     if resolved(started) == resolved(&here) {
+        let recorded = match *started == here {
+            true => "that dir, also recorded at spawn,".to_string(),
+            false => format!(
+                "{}, recorded at spawn, leads there now but",
+                started.display()
+            ),
+        };
         return Some(anyhow!(
             "{name}'s session {session} isn't in {}, which this loopherd would start it \
-             with; {}, recorded at spawn, leads there now but may have led elsewhere then, \
-             so revive it with CLAUDE_CONFIG_DIR set to the dir whose projects/ holds that \
-             session",
-            here.display(),
-            started.display()
+             with; {recorded} may have led elsewhere then, so revive it with \
+             CLAUDE_CONFIG_DIR set to the dir whose projects/ holds that session; if no dir \
+             does, its transcript is gone and it can't be resumed, so run loopherd retire \
+             {name}",
+            here.display()
         ));
     }
     if kept_in(started) {
@@ -2484,6 +2492,30 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_worker_whose_symlink_spelled_the_same_was_repointed_since_spawn_is_refused_untouched()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let account_a = root.path().join("account-a");
+        let account_b = root.path().join("account-b");
+        config_dir_with_sessions(&account_a, &["sess-w1"]);
+        config_dir_with_sessions(&account_b, &[]);
+        let active = root.path().join("claude-active");
+        std::os::unix::fs::symlink(&account_b, &active).unwrap();
+
+        let revived = revive_clone_worker(root.path(), &active, &active);
+
+        let out = &revived.out;
+        assert_ne!(revived.code, 0, "{out}");
+        let missing = format!("w1's session sess-w1 isn't in {}", active.display());
+        assert!(out.contains(&missing), "{out}");
+        assert!(out.contains("led elsewhere"), "{out}");
+        assert!(out.contains("CLAUDE_CONFIG_DIR set to the dir"), "{out}");
+        assert!(out.contains("transcript is gone"), "{out}");
+        assert!(out.contains("loopherd retire w1"), "{out}");
+        assert!(!revived.touched, "{out}");
+    }
+
+    #[test]
     fn another_sessions_transcript_in_loopherds_config_dir_does_not_clear_the_refusal() {
         let root = tempfile::tempdir().unwrap();
         let recorded = root.path().join("recorded");
@@ -2540,6 +2572,7 @@ mod tests {
         let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
         let herdr = herdr();
         let config_dir = root.path().join("claude-config");
+        config_dir_with_sessions(&config_dir, &["sess-w1"]);
         let mut req = request();
         req.paths.claude_json = config_dir.join(".claude.json");
         req.paths.claude_config_dir = Some(config_dir.clone());
@@ -2555,6 +2588,41 @@ mod tests {
 
         assert_eq!(code, 0, "{out}");
         assert_eq!(herdr.tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_clone_worker_with_no_recorded_dir_or_session_is_not_checked_for_a_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::worktree::testing::repo_with_origin(root.path());
+        let clone = crate::worktree::ensure_worktree(&repo, "feat/x", None).unwrap();
+        let config_dir = root.path().join("claude-config");
+        config_dir_with_sessions(&config_dir, &[]);
+        let unrecorded_dir = AgentRecord {
+            repo: repo.clone(),
+            worktree: Some(clone.clone()),
+            claude_config_dir: None,
+            ..record("w1", &clone)
+        };
+        let unrecorded_session = AgentRecord {
+            claude_config_dir: Some(config_dir.clone()),
+            session_id: None,
+            ..unrecorded_dir.clone()
+        };
+        for (worker, tabs, said) in [
+            (unrecorded_dir, 1, "resumed w1"),
+            (unrecorded_session, 0, NO_SESSION),
+        ] {
+            let herdr = herdr();
+            let mut req = request();
+            req.paths.claude_json = config_dir.join(".claude.json");
+            req.paths.claude_config_dir = Some(config_dir.clone());
+
+            let (out, _) = run(&herdr, &mut ledger([worker]), &req);
+
+            assert!(out.contains(said), "{out}");
+            assert!(!out.contains("isn't in"), "{out}");
+            assert_eq!(herdr.tabs().len(), tabs, "{out}");
+        }
     }
 
     #[test]
