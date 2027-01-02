@@ -209,10 +209,12 @@ fn herds_accepts_the_documented_routed_queue_and_its_groom_template() {
 #[test]
 fn the_documented_groom_prompt_gives_self_contained_batch_lines_and_a_heredoc_report() {
     let example = include_str!("../docs/examples/loopherd-cards-routed.toml");
-    let (_, groom) = example.split_once("[template.groom]").unwrap();
+    let example: toml::Table = example.parse().unwrap();
+    let groom = example["template"]["groom"]["prompt"].as_str().unwrap();
     for form in [
         "`scripts/trello label LH-<n> +ready-for-agent`",
-        r#"`scripts/trello comment LH-<n> "<what's missing>"`"#,
+        "`scripts/trello comment LH-<n> '<what's missing>'`",
+        "write an apostrophe in it as `'\\''` and escape\nnothing else",
         "`scripts/trello archive LH-<n>  # <reason>`",
         "loopherd report --kind done \"$(cat <<'EOF'",
     ] {
