@@ -594,7 +594,7 @@ impl Pairing {
     pub fn connect(address: Address, pin: Option<[u8; 32]>) -> Result<Self> {
         // Any certificate passes this config, so it can't prove a newly found address.
         let mut stream = tls_stream(&address, &client_config(None)?, &Round::without_lookup())?;
-        shake_hands(&mut stream)?;
+        shake_hands(&mut stream, address.io_timeout)?;
         let Some([leaf, intermediates @ ..]) = stream.conn.peer_certificates() else {
             anyhow::bail!("the authority showed no certificate");
         };
@@ -716,18 +716,22 @@ fn trusted_roots() -> Option<Arc<WebPkiServerVerifier>> {
 /// Connects to the first kept address that answers. When none does, looks the
 /// host up again, once a `round`, and keeps the first new address whose
 /// handshake shows the certificate `tls` asks for; until one does, the kept ones stay.
+/// The new addresses share the time one read may wait, so that however many a
+/// lookup names, the kept ones are soon tried again.
 fn tls_stream(
     address: &Address,
     tls: &Arc<ClientConfig>,
     round: &Round,
 ) -> Result<Stream, LogError> {
     let kept = address.sockets();
-    let mut failed = match connect_to_any(&kept) {
+    let mut failed = match connect_to_any(&kept, CONNECT_TIMEOUT) {
         Ok(tcp) => return tls_over(tcp, address, tls),
         Err(e) => transport(e),
     };
-    for socket in address.found_beside(&kept, round) {
-        match proven_stream(socket, address, tls) {
+    let found = address.found_beside(&kept, round);
+    let share = address.io_timeout / u32::try_from(found.len().max(1)).unwrap_or(u32::MAX);
+    for socket in found {
+        match proven_stream(socket, address, tls, share) {
             Ok(stream) => {
                 address.keep(socket);
                 return Ok(stream);
@@ -738,15 +742,16 @@ fn tls_stream(
     Err(failed)
 }
 
-/// A stream to `socket` whose handshake is done, so its certificate passed `tls`.
+/// A stream to `socket` whose handshake is done `within` that time, so its certificate passed `tls`.
 fn proven_stream(
     socket: SocketAddr,
     address: &Address,
     tls: &Arc<ClientConfig>,
+    within: Duration,
 ) -> Result<Stream, LogError> {
-    let tcp = connect_to_any(&[socket]).map_err(transport)?;
+    let tcp = connect_to_any(&[socket], within.min(CONNECT_TIMEOUT)).map_err(transport)?;
     let mut stream = tls_over(tcp, address, tls)?;
-    shake_hands(&mut stream).map_err(|e| e.downcast().unwrap_or_else(transport))?;
+    shake_hands(&mut stream, within).map_err(|e| e.downcast().unwrap_or_else(transport))?;
     Ok(stream)
 }
 
@@ -763,12 +768,12 @@ fn tls_over(
     Ok(StreamOwned::new(conn, tcp))
 }
 
-/// Connects to the first of `sockets` that answers, or fails with the last one's error.
-fn connect_to_any(sockets: &[SocketAddr]) -> std::io::Result<TcpStream> {
+/// Connects to the first of `sockets` that answers within `timeout`, or fails with the last one's error.
+fn connect_to_any(sockets: &[SocketAddr], timeout: Duration) -> std::io::Result<TcpStream> {
     let mut outcome = Err(std::io::ErrorKind::AddrNotAvailable.into());
     for socket in sockets {
         outcome = retry_port_clashes(
-            || TcpStream::connect_timeout(socket, CONNECT_TIMEOUT),
+            || TcpStream::connect_timeout(socket, timeout),
             CONNECT_BACKOFF,
         );
         if outcome.is_ok() {
@@ -778,13 +783,87 @@ fn connect_to_any(sockets: &[SocketAddr]) -> std::io::Result<TcpStream> {
     outcome
 }
 
-fn shake_hands(stream: &mut Stream) -> Result<()> {
-    match stream.conn.complete_io(&mut stream.sock) {
-        Ok(_) => Ok(()),
+/// Finishes the handshake, all of it within `bound`. Success means the
+/// certificate passed the stream's config.
+fn shake_hands(stream: &mut Stream, bound: Duration) -> Result<()> {
+    let (read_timeout, write_timeout) = (stream.sock.read_timeout()?, stream.sock.write_timeout()?);
+    let mut bounded = Bounded {
+        sock: &mut stream.sock,
+        until: Instant::now() + bound,
+        heard: false,
+    };
+    let outcome = stream.conn.complete_io(&mut bounded);
+    let heard = bounded.heard;
+    match outcome {
+        // `complete_io` doesn't promise that `Ok` means a finished handshake.
+        Ok(_) if stream.conn.is_handshaking() => Err(closed_during_handshake().into()),
+        Ok(_) => {
+            stream.sock.set_read_timeout(read_timeout)?;
+            stream.sock.set_write_timeout(write_timeout)?;
+            Ok(())
+        }
+        Err(e) if is_timeout(&e) && heard => Err(transport(format!(
+            "it didn't finish the TLS handshake within {bound:?}"
+        ))
+        .into()),
         Err(e) if is_timeout(&e) => {
             Err(transport("it accepted the connection but never answered").into())
         }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(closed_during_handshake().into())
+        }
         Err(e) => Err(e.into()),
+    }
+}
+
+fn closed_during_handshake() -> LogError {
+    transport("it closed the connection during the TLS handshake")
+}
+
+/// A socket whose reads and writes all end by `until`, however little each one
+/// brings. Out of time is always `TimedOut`: rustls's `complete_io` takes a
+/// `WouldBlock` after some bytes as `Ok`, with the handshake unfinished.
+struct Bounded<'a> {
+    sock: &'a mut TcpStream,
+    until: Instant,
+    /// Whether the peer sent anything.
+    heard: bool,
+}
+
+impl Bounded<'_> {
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        match self.until.saturating_duration_since(Instant::now()) {
+            Duration::ZERO => Err(std::io::ErrorKind::TimedOut.into()),
+            left => Ok(Some(left)),
+        }
+    }
+}
+
+fn as_timed_out(error: std::io::Error) -> std::io::Error {
+    match is_timeout(&error) {
+        true => std::io::ErrorKind::TimedOut.into(),
+        false => error,
+    }
+}
+
+impl Read for Bounded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // macOS refuses a timeout on a socket the peer reset; the read itself then says so.
+        let _ = self.sock.set_read_timeout(self.left()?);
+        let read = self.sock.read(buf).map_err(as_timed_out)?;
+        self.heard |= read > 0;
+        Ok(read)
+    }
+}
+
+impl Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.sock.set_write_timeout(self.left()?);
+        self.sock.write(buf).map_err(as_timed_out)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
     }
 }
 
@@ -1217,12 +1296,10 @@ mod tests {
         let address = silent.local_addr().unwrap().into();
         let mut stream =
             tls_stream(&address, &client_config(None).unwrap(), &Round::default()).unwrap();
-        stream
-            .sock
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
         assert_eq!(
-            shake_hands(&mut stream).unwrap_err().to_string(),
+            shake_hands(&mut stream, Duration::from_millis(50))
+                .unwrap_err()
+                .to_string(),
             "the authority is unreachable: it accepted the connection but never answered"
         );
     }
