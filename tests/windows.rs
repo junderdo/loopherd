@@ -1273,6 +1273,90 @@ fn install_ps1_whose_hooks_fail_on_an_update_keeps_bin_on_the_release_before() {
     );
 }
 
+/// A release whose `loopherd.exe` is no program, so Windows refuses to start it.
+fn unstartable_release(base: &Path, tag: &str) {
+    std::fs::create_dir_all(base).unwrap();
+    let exe = base.join("not-a-program.exe");
+    std::fs::write(&exe, "not a program\n").unwrap();
+    release_of(&exe, base, tag, None);
+}
+
+#[test]
+fn install_ps1_whose_loopherd_exe_cant_start_on_a_first_install_leaves_no_bin_and_no_path_entry() {
+    for shell in powershells() {
+        let profile = tempfile::tempdir().unwrap();
+        let releases = profile.path().join("releases");
+        unstartable_release(&releases, "v0.0.7");
+        let key = PathKey::new();
+
+        let out = install_ps1_in(
+            shell,
+            profile.path(),
+            &releases,
+            &key,
+            &[("LOOPHERD_VERSION", "v0.0.7")],
+        );
+
+        let stderr = flat(&out.stderr);
+        assert!(!succeeded(&out), "{shell}: {stderr}");
+        let root = programs(profile.path());
+        assert!(
+            std::fs::symlink_metadata(root.join("bin")).is_err(),
+            "{shell}: {stderr}"
+        );
+        assert_eq!(key.path(), "", "{shell}");
+        assert!(
+            stderr.contains("loopherd.exe couldn't start"),
+            "{shell}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn install_ps1_whose_loopherd_exe_cant_start_on_an_update_keeps_bin_on_the_release_before() {
+    for shell in powershells() {
+        let profile = tempfile::tempdir().unwrap();
+        let releases = profile.path().join("releases");
+        release(&releases, "v0.0.7", None);
+        unstartable_release(&releases, "v0.0.8");
+        let key = PathKey::new();
+        let first = install_ps1_in(
+            shell,
+            profile.path(),
+            &releases,
+            &key,
+            &[("LOOPHERD_VERSION", "v0.0.7")],
+        );
+        assert!(
+            succeeded(&first),
+            "{shell}: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+
+        let out = install_ps1_in(
+            shell,
+            profile.path(),
+            &releases,
+            &key,
+            &[("LOOPHERD_VERSION", "v0.0.8")],
+        );
+
+        let stderr = flat(&out.stderr);
+        assert!(!succeeded(&out), "{shell}: {stderr}");
+        let root = programs(profile.path());
+        assert!(root.join("v0.0.7/loopherd.exe").is_file(), "{shell}");
+        assert_eq!(
+            std::fs::canonicalize(root.join("bin")).unwrap(),
+            std::fs::canonicalize(root.join("v0.0.7")).unwrap(),
+            "{shell}: {stderr}"
+        );
+        assert!(
+            stderr.contains("loopherd.exe couldn't start"),
+            "{shell}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn install_ps1_reinstalls_a_release_whose_loopherd_exe_is_only_read_only() {
     let profile = tempfile::tempdir().unwrap();
