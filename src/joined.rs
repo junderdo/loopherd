@@ -2822,6 +2822,9 @@ pub struct Watcher<'a> {
     pub look_every: Duration,
     /// What the watch this one goes on from left, and where it leaves its own.
     pub handover: Option<&'a RefCell<Handover>>,
+    /// Told of each worker of a led herd that waits on the human here: the
+    /// watch leaves it to the lead, so it prints no line for it and waits on.
+    pub left_waiting: Option<&'a TellLeft<'a>>,
 }
 
 /// A herd's `request.done` that doesn't count so far: it does once its writer
@@ -2881,6 +2884,9 @@ pub type OwnRestarts<'a> = dyn FnMut() -> Option<NoStarts> + 'a;
 
 /// Claims the messages an owner's phone sent this machine's shepherd (D409), asked as `OwnRestarts` is.
 pub type ClaimMessages<'a> = dyn FnMut() -> Option<Claimed> + 'a;
+
+/// Told what waits on the human here and is left to a lead, as `Watcher::left_waiting` is.
+pub type TellLeft<'a> = dyn Fn(&[Waiting]) + 'a;
 
 /// How often a watch stops waiting on the log to ask `OwnRestarts` and
 /// `ClaimMessages`, save what it read, and see which herds are its own.
@@ -2994,6 +3000,14 @@ pub fn watch(
     let mut followed: BTreeMap<(String, u64), Option<String>> = BTreeMap::new();
     let mut lines = vec![];
     let mut waiting = vec![];
+    let mut left_waiting = vec![];
+    // Called before the cursor passes them or a wake ends the watch, so none is lost.
+    let tell_left = |left: &mut Vec<Waiting>| {
+        let left = std::mem::take(left);
+        if let Some(tell) = watcher.left_waiting.filter(|_| !left.is_empty()) {
+            tell(&left);
+        }
+    };
     let keepers = Following {
         roster: watcher.roster,
         published_by_you: authority.published_by_you.clone(),
@@ -3041,6 +3055,7 @@ pub fn watch(
             if scope.moved(&folds) {
                 return Ok(Ended::Rescoped);
             }
+            tell_left(&mut left_waiting);
             let wake = Wake::of(
                 lines, waiting, told, read, cursors, no_starts, messages, scope, folds,
             );
@@ -3050,6 +3065,7 @@ pub fn watch(
         if !woken && checked.elapsed() >= IDLE_POLL {
             checked = Instant::now();
             if saved != read {
+                tell_left(&mut left_waiting);
                 cursors.save_all(&read)?;
                 saved = read.clone();
             }
@@ -3081,6 +3097,7 @@ pub fn watch(
                 continue;
             }
             Err(_) if !woken => {
+                tell_left(&mut left_waiting);
                 cursors.save_all(&read)?;
                 return Ok(Ended::TimedOut);
             }
@@ -3088,6 +3105,7 @@ pub fn watch(
                 if scope.moved(&folds) {
                     return Ok(Ended::Rescoped);
                 }
+                tell_left(&mut left_waiting);
                 return Ok(Ended::Woke(Wake::of(
                     lines, waiting, told, read, cursors, no_starts, messages, scope, folds,
                 )));
@@ -3155,10 +3173,14 @@ pub fn watch(
                 }
                 if counts {
                     if watcher.lead.is_none()
-                        && !left_to_lead
                         && let Some(waits) = waits_on_a_human(&*log, &herd, &event, state)
                         && keepers.acts(&herd, keeper_in_file(state).as_deref()) == Acts::Here
                     {
+                        // Its lead handles it, but the lead's own watch notifies nobody of it (D323).
+                        let waiting = match left_to_lead {
+                            true => &mut left_waiting,
+                            false => &mut waiting,
+                        };
                         // Blocks read at one go are one wait.
                         if waits.kind == notify::Kind::Blocked {
                             waiting.retain(|w: &Waiting| {
@@ -3172,6 +3194,7 @@ pub fn watch(
                 read.insert(herd, event.seq);
                 // Its new shepherd's watch reads what follows, from this one's cursor.
                 if new && scope.among(&folds) != scope.herds {
+                    tell_left(&mut left_waiting);
                     if lines.is_empty() && told.is_empty() {
                         cursors.save_all(&read)?;
                         return Ok(Ended::Rescoped);
@@ -3221,6 +3244,7 @@ pub fn watch(
             }
             Err(e) => {
                 if !woken {
+                    tell_left(&mut left_waiting);
                     cursors.save_all(&read)?;
                 }
                 return Err(anyhow::Error::new(e).context(format!("follow {herd}")));
@@ -4791,6 +4815,7 @@ mod watch_tests {
         own_lines: None,
         look_every: Duration::from_millis(10),
         handover: None,
+        left_waiting: None,
     };
 
     #[test]
@@ -6153,13 +6178,25 @@ mod watch_tests {
         desktop.append(herd, body);
     }
 
+    /// The lines a watch printed, with what among them waits on the human.
+    type Woke = (Vec<String>, Vec<Waiting>);
+
     /// What bob's watch on the laptop, which follows `desktop`, prints and
     /// notifies of; `by_you` is what the authority says bob publishes.
-    fn bobs_watch(
+    fn bobs_watch(desktop: &Desktop, state: &Path, by_you: Option<&[&str]>) -> Option<Woke> {
+        let (woke, left) = bobs_watch_of_a_led_herd(desktop, state, by_you);
+        assert_eq!(left, [], "notified of with no line");
+        woke
+    }
+
+    /// As [`bobs_watch`], with what it notifies of and leaves to a lead, printing nothing.
+    fn bobs_watch_of_a_led_herd(
         desktop: &Desktop,
         state: &Path,
         by_you: Option<&[&str]>,
-    ) -> Option<(Vec<String>, Vec<Waiting>)> {
+    ) -> (Option<Woke>, Vec<Waiting>) {
+        let left = RefCell::new(vec![]);
+        let leave = |waiting: &[Waiting]| left.borrow_mut().extend_from_slice(waiting);
         let log = Saying {
             log: desktop.log.clone(),
             published_by_you: by_you.map(|by| by.iter().map(|h| h.to_string()).collect()),
@@ -6167,14 +6204,17 @@ mod watch_tests {
         let bob = Roster::of_cloud_people(Some("p-bob"));
         let watcher = Watcher {
             roster: Some(&bob),
+            left_waiting: Some(&leave),
             ..ON_THE_LAPTOP
         };
         let mut joined = JoinedAuthority::new(Arc::new(log), state, &PIN);
         let follows = desktop.follows();
         let wake = watch(&mut joined, follows, &[], Some(QUIET), &watcher, None, None);
-        let wake = wake.unwrap()?;
-        wake.mark_read(&mut |w| panic!("{w}")).unwrap();
-        Some((wake.lines, wake.waiting))
+        let woke = wake.unwrap().map(|wake| {
+            wake.mark_read(&mut |w| panic!("{w}")).unwrap();
+            (wake.lines, wake.waiting)
+        });
+        (woke, left.take())
     }
 
     fn out_of_work_since(desktop: &Desktop, newest: &str, refused: u64) {
@@ -6484,7 +6524,201 @@ mod watch_tests {
         let (desktop, state) = news_of_a_herd_keeping("keeper = \"bob\"");
         set_member(&desktop, "alpha", lead_record("lead-alpha", None));
 
+        let (woke, _) = bobs_watch_of_a_led_herd(&desktop, state.path(), Some(&[]));
+        assert_eq!(woke, None);
+    }
+
+    /// alpha with an open lead and lh-1, and `keeper` in its file, which bob's watch has read.
+    fn led_herd_keeping(keeper: &str) -> (Desktop, TempDir) {
+        let desktop = Desktop::new();
+        defined_keeping(&desktop, "alpha", keeper);
+        set_member(&desktop, "alpha", lead_record("lead-alpha", None));
+        set_member(&desktop, "alpha", worker_record("lh-1"));
+        let state = TempDir::new().unwrap();
         assert_eq!(bobs_watch(&desktop, state.path(), Some(&[])), None);
+        (desktop, state)
+    }
+
+    #[test]
+    fn a_led_herds_keeper_is_notified_once_of_a_workers_question_and_block_and_the_watch_waits_on()
+    {
+        let (desktop, state) = led_herd_keeping("keeper = \"bob\"");
+        let waits = |body: Body, n: u64| {
+            desktop.mailbox("alpha", "lh-1", n, entry(body));
+            let (woke, left) = bobs_watch_of_a_led_herd(&desktop, state.path(), Some(&[]));
+            assert_eq!(woke, None, "it is the lead's to handle");
+            let again = bobs_watch_of_a_led_herd(&desktop, state.path(), Some(&[]));
+            assert_eq!(again, (None, vec![]), "the next watch");
+            let told = left.into_iter().map(|w| (w.herd, w.member, w.kind, w.text));
+            told.collect::<Vec<_>>()
+        };
+        let of_lh_1 = |kind, text: &str| {
+            let (herd, text) = (Some("alpha".to_string()), text.to_string());
+            vec![(herd, "lh-1".to_string(), kind, text)]
+        };
+
+        assert_eq!(
+            waits(Body::report(Kind::Question, "which base?"), 0),
+            of_lh_1(notify::Kind::Question, "which base?")
+        );
+        desktop.pane("alpha", "lh-1", "blocked");
+        let reason = Some("Bash".to_string());
+        assert_eq!(
+            waits(Body::Blocked { reason }, 1),
+            of_lh_1(notify::Kind::Blocked, "Bash")
+        );
+    }
+
+    #[test]
+    fn a_led_herds_worker_notifies_only_from_the_machine_that_acts_on_the_herd() {
+        let cases = [
+            ("keeper = \"p-bob\"", Some(&["beta"][..]), 1),
+            ("keeper = \"bob\"", Some(&["alpha"][..]), 0),
+            ("keeper = \"bob\"", None, 0),
+            ("keeper = \"alice\"", Some(&[][..]), 0),
+            ("", Some(&[][..]), 0),
+        ];
+        for (keeper, by_you, notified) in cases {
+            let (desktop, state) = led_herd_keeping(keeper);
+            let question = entry(Body::report(Kind::Question, "which base?"));
+            desktop.mailbox("alpha", "lh-1", 0, question);
+
+            let (woke, left) = bobs_watch_of_a_led_herd(&desktop, state.path(), by_you);
+
+            let case = format!("{keeper:?}, published by bob: {by_you:?}");
+            assert_eq!((woke, left.len()), (None, notified), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_led_herds_dialog_recorded_bare_then_with_its_reason_is_one_notification() {
+        let (desktop, state) = led_herd_keeping("keeper = \"bob\"");
+        let blocked = |n: u64, reason: Option<&str>| {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + n);
+            let reason = reason.map(str::to_string);
+            let entry = Entry::new(at, Body::Blocked { reason });
+            desktop.mailbox("alpha", "lh-1", n, serde_json::to_value(entry).unwrap());
+            let (_, left) = bobs_watch_of_a_led_herd(&desktop, state.path(), Some(&[]));
+            assert_eq!(left.len(), 1, "{left:?}");
+            left[0].at.clone()
+        };
+
+        assert_eq!(blocked(0, None), blocked(1, Some("Bash")));
+    }
+
+    /// Never catches up with its herd's log.
+    struct Behind(Box<dyn Follow>);
+
+    impl Follow for Behind {
+        fn next(&mut self) -> Result<Followed, LogError> {
+            match self.0.next()? {
+                Followed::CaughtUp(_) => loop {
+                    thread::park();
+                },
+                followed => Ok(followed),
+            }
+        }
+    }
+
+    #[test]
+    fn a_led_herds_waiting_worker_is_notified_of_however_the_watch_that_read_it_ends() {
+        type Ending = fn(&Desktop);
+        let relayed: Ending = |desktop| {
+            let question = entry(Body::report(Kind::Question, "which base?"));
+            desktop.mailbox("alpha", "lead-alpha", 0, question);
+        };
+        let moved: Ending =
+            |desktop| defined_keeping(desktop, "alpha", "keeper = \"bob\"\nshepherd = \"ann\"");
+        let broken: Ending = |desktop| desktop.append("alpha", json!({"kind": "broken"}));
+        let cases = [
+            ("woke", relayed, 60),
+            ("woke still behind", relayed, 2),
+            ("rescoped", moved, 60),
+            ("failed", broken, 60),
+        ];
+        for (how, ending, timeout) in cases {
+            let (desktop, state) = led_herd_keeping("keeper = \"bob\"");
+            let desktop = Arc::new(desktop);
+            let writing = desktop.clone();
+            let follows: Arc<Follows> = Arc::new(move |herd: &str, cursor: u64| {
+                let question = entry(Body::report(Kind::Question, "which base?"));
+                writing.mailbox("alpha", "lh-1", 0, question);
+                ending(&writing);
+                let follow = Box::new(Breaking(writing.follows()(herd, cursor)));
+                match how {
+                    "woke still behind" => Box::new(Behind(follow)) as Box<dyn Follow>,
+                    _ => follow,
+                }
+            });
+            let log = Saying {
+                log: desktop.log.clone(),
+                published_by_you: Some(BTreeSet::new()),
+            };
+            let bob = Roster::of_cloud_people(Some("p-bob"));
+            let left = RefCell::new(vec![]);
+            let leave = |waiting: &[Waiting]| left.borrow_mut().extend_from_slice(waiting);
+            let watcher = Watcher {
+                roster: Some(&bob),
+                shepherd: Some("shepherd"),
+                left_waiting: Some(&leave),
+                ..ON_THE_LAPTOP
+            };
+            let mut joined = JoinedAuthority::new(Arc::new(log), state.path(), &PIN);
+
+            let timeout = Some(Duration::from_secs(timeout));
+            let ended = super::watch(&mut joined, follows, &[], timeout, &watcher, None, None);
+
+            let ended = match ended {
+                Ok(Ended::Woke(_)) => "woke",
+                Ok(Ended::Rescoped) => "rescoped",
+                Ok(Ended::TimedOut) => "timed out",
+                Err(_) => "failed",
+            };
+            assert!(how.starts_with(ended), "{how}: {ended}");
+            let left: Vec<String> = left.take().into_iter().map(|w| w.member).collect();
+            assert_eq!(left, ["lh-1"], "{how}");
+        }
+    }
+
+    #[test]
+    fn a_waiting_watch_notifies_of_a_led_herds_worker_then_wakes_on_its_lead_relaying_it() {
+        let (desktop, state) = led_herd_keeping("keeper = \"bob\"");
+        let log = Saying {
+            log: desktop.log.clone(),
+            published_by_you: Some(BTreeSet::new()),
+        };
+        let (send, told) = mpsc::channel();
+        let (follows, state) = (desktop.follows(), state.path().to_path_buf());
+        let watching = std::thread::spawn(move || {
+            let bob = Roster::of_cloud_people(Some("p-bob"));
+            let tell = |left: &[Waiting]| send.send(left.to_vec()).unwrap();
+            let watcher = Watcher {
+                roster: Some(&bob),
+                left_waiting: Some(&tell),
+                ..ON_THE_LAPTOP
+            };
+            let mut joined = JoinedAuthority::new(Arc::new(log), &state, &PIN);
+            let timeout = Some(Duration::from_secs(60));
+            let wake = watch(&mut joined, follows, &[], timeout, &watcher, None, None);
+            wake.unwrap().map(|wake| (wake.lines, wake.waiting))
+        });
+        let members = |waiting: &[Waiting]| -> Vec<String> {
+            waiting.iter().map(|w| w.member.clone()).collect()
+        };
+        let question = || entry(Body::report(Kind::Question, "which base?"));
+
+        desktop.mailbox("alpha", "lh-1", 0, question());
+        let left = told.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(members(&left), ["lh-1"]);
+        desktop.mailbox("alpha", "lead-alpha", 0, question());
+
+        let (lines, waiting) = watching.join().unwrap().expect("the lead's own wakes it");
+        assert!(
+            matches!(&lines[..], [line] if line.starts_with("lead-alpha question")),
+            "{lines:?}"
+        );
+        assert_eq!(members(&waiting), ["lead-alpha"]);
+        assert!(told.try_recv().is_err(), "each is told once");
     }
 
     #[test]

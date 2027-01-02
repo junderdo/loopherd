@@ -357,8 +357,13 @@ fn report(desktop: &Machine, kind: &str, text: &str) {
 }
 
 fn report_of(machine: &Machine, member: &str, kind: &str, text: &str) {
-    use std::io::Write;
     let line = serde_json::json!({"at": "2026-12-17T10:00:00Z", "kind": kind, "text": text});
+    mailed(machine, member, line);
+}
+
+/// Appends `line` to `member`'s mailbox on `machine`.
+fn mailed(machine: &Machine, member: &str, line: Value) {
+    use std::io::Write;
     let folder = machine.state().join("reports").join(member);
     std::fs::create_dir_all(&folder).unwrap();
     let mailbox = folder.join("mailbox.jsonl");
@@ -1283,6 +1288,16 @@ fn log_of(desktop: &Machine, herd: &str) -> PathBuf {
     desktop
         .state()
         .join(format!("authority/log/{herd}.journal"))
+}
+
+/// Waits until `desktop`'s log of `herd` holds `text`, within ten seconds.
+#[cfg(unix)]
+fn once_logged(desktop: &Machine, herd: &str, text: &str) {
+    let start = Instant::now();
+    while !std::fs::read_to_string(log_of(desktop, herd)).is_ok_and(|log| log.contains(text)) {
+        assert!(start.elapsed() < Duration::from_secs(10), "no {text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn config_of(machine: &Machine) -> String {
@@ -3922,6 +3937,42 @@ fn a_shepherd_replies_to_a_claimed_phone_message_from_the_host_and_a_joined_mach
     );
 }
 
+/// A machine of `person`'s that follows `desktop` at `url` as `device` and has watched it
+/// once, with the file its notify command writes to before it exits with `code`.
+#[cfg(unix)]
+fn notified_machine(
+    desktop: &Machine,
+    url: &str,
+    person: &str,
+    device: &str,
+    code: i32,
+) -> (Machine, PathBuf) {
+    let laptop = Machine::new();
+    let told = laptop.0.path().join("told");
+    let command = laptop.bin().join("tell-human");
+    fakes::executable(
+        &command,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nexit {code}\n",
+            told.display()
+        ),
+    );
+    let pair = ["pair", "--person", person];
+    joined_as(device, desktop, &laptop, url, true, &pair);
+    let config = laptop.config().join("config.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+    text.push_str(&format!(
+        "\n[notify]\nenabled = true\nherdr = false\n\
+         command = \"{} {{kind}} {{herd}} {{member}} {{text}}\"\n",
+        command.display()
+    ));
+    std::fs::write(&config, text).unwrap();
+    status_once(&laptop, "working");
+    let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!(code, Some(2), "{out}{err}");
+    (laptop, told)
+}
+
 #[cfg(unix)]
 #[test]
 fn a_keepers_joined_machine_prints_a_merge_untagged_and_notifies_of_a_question_from_there() {
@@ -3941,32 +3992,8 @@ fn a_keepers_joined_machine_prints_a_merge_untagged_and_notifies_of_a_question_f
     members["lh-1"]["params"] = serde_json::json!({"n": "1"});
     std::fs::write(&ledger, members.to_string()).unwrap();
     let (served, url) = serve(&desktop);
-    let machine_of = |person: &str| {
-        let laptop = Machine::new();
-        let told = laptop.0.path().join("told");
-        let command = laptop.bin().join("tell-human");
-        std::fs::create_dir_all(laptop.bin()).unwrap();
-        fakes::executable(
-            &command,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 3\n", told.display()),
-        );
-        let pair = ["pair", "--person", person];
-        joined_as(&format!("{person}s"), &desktop, &laptop, &url, true, &pair);
-        let config = laptop.config().join("config.toml");
-        let mut text = std::fs::read_to_string(&config).unwrap_or_default();
-        text.push_str(&format!(
-            "\n[notify]\nenabled = true\nherdr = false\n\
-             command = \"{} {{kind}} {{herd}} {{member}} {{text}}\"\n",
-            command.display()
-        ));
-        std::fs::write(&config, text).unwrap();
-        status_once(&laptop, "working");
-        let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
-        assert_eq!(code, Some(2), "{out}{err}");
-        (laptop, told)
-    };
-    let (alices, alice_told) = machine_of("alice");
-    let (bobs, bob_told) = machine_of("bob");
+    let (alices, alice_told) = notified_machine(&desktop, &url, "alice", "alices", 3);
+    let (bobs, bob_told) = notified_machine(&desktop, &url, "bob", "bobs", 3);
     drop(served);
 
     std::fs::write(&prs, "7\n").unwrap();
@@ -4014,6 +4041,68 @@ fn a_keepers_joined_machine_prints_a_merge_untagged_and_notifies_of_a_question_f
     assert_eq!((said.as_str(), code), ("lh-1 merged\n", Some(0)), "{err}");
     let (said, _, code) = late.run_loopherd(&["watch", "--timeout", "1"], "");
     assert_eq!((said.as_str(), code), ("", Some(2)), "it is said once");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_led_herds_worker_notifies_its_keeper_on_another_machine_once_and_wakes_no_shepherd() {
+    let desktop = desktop_with_a_herd();
+    let definition = "repo = \"/r\"\nkeeper = \"alice\"\n";
+    std::fs::write(desktop.config().join("herds/alpha.toml"), definition).unwrap();
+    let (_served, url) = serve(&desktop);
+    let (alices, alice_told) = notified_machine(&desktop, &url, "alice", "alices", 0);
+    let (failing, _) = notified_machine(&desktop, &url, "alice", "alices-2", 3);
+    let (bobs, bob_told) = notified_machine(&desktop, &url, "bob", "bobs", 0);
+    let ledger = desktop.state().join("ledger.json");
+    let mut members = read_json(&ledger);
+    members["lead-alpha"] = serde_json::json!({
+        "name": "lead-alpha", "pane_id": "w1:p-lead", "session_id": null, "repo": "/",
+        "worktree": null, "workspace": "w1", "prompt": "lead", "prompt_sent": true,
+        "created": "2026-12-19T09:00:00Z", "role": "lead", "herd": "alpha",
+    });
+    std::fs::write(&ledger, members.to_string()).unwrap();
+    once_logged(&desktop, "alpha", "lead-alpha");
+
+    let printed = alices.0.path().join("printed");
+    let watch = alices
+        .loopherd(&["watch"])
+        .stdout(std::fs::File::create(&printed).unwrap())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut watch = Served(watch.unwrap());
+    report(&desktop, "question", "which base?");
+    let blocked =
+        serde_json::json!({"at": "2026-12-17T10:01:00Z", "kind": "blocked", "reason": "Bash"});
+    mailed(&desktop, "lh-1", blocked);
+
+    let told = || {
+        let text = once_written(&alice_told, 2);
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        lines.sort();
+        lines
+    };
+    let once = [
+        "blocked alpha lh-1 blocked: Bash",
+        "question alpha lh-1 which base?",
+    ];
+    assert_eq!(told(), once);
+    assert!(watch.0.try_wait().unwrap().is_none(), "the watch ended");
+    drop(watch);
+    assert_eq!(std::fs::read_to_string(&printed).unwrap(), "");
+    for laptop in [&alices, &bobs] {
+        let (out, err, code) = laptop.run_loopherd(&["watch", "--timeout", "1"], "");
+        assert_eq!((out.as_str(), code), ("", Some(2)), "{err}");
+    }
+    assert_eq!(told(), once, "the next watch sends neither again");
+    assert!(!bob_told.exists(), "only the keeper is notified");
+
+    let (said, err, code) = failing.run_loopherd(&["watch", "--timeout", "30"], "");
+    assert_eq!(code, Some(0), "{said}{err}");
+    assert!(said.starts_with("shepherd note"), "{said}");
+    assert!(said.contains("notify command failed (exit 3)"), "{said}");
+    assert!(!said.contains("lh-1"), "{said}");
+    let (said, err, code) = failing.run_loopherd(&["watch", "--timeout", "1"], "");
+    assert_eq!((said.as_str(), code), ("", Some(2)), "said once: {err}");
 }
 
 #[cfg(unix)]

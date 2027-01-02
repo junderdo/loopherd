@@ -2803,6 +2803,13 @@ fn watch_followed(
         failure.replace(Some(note.at));
         lines
     };
+    let mailboxes = authority.mailboxes().shared();
+    let shepherds_name = name.clone().unwrap_or_else(|| context::SHEPHERD.into());
+    let notify_left = |waiting: &[notify::Waiting]| {
+        if let Err(e) = notify_followed(waiting, &*mailboxes, &shepherds_name) {
+            eprintln!("loopherd watch: warning: sent no notification: {e:#}");
+        }
+    };
     let watcher = joined::Watcher {
         own_lines: Some(&failures),
         roster: roster.as_ref(),
@@ -2814,6 +2821,7 @@ fn watch_followed(
         open: beside.map(|beside| beside.open),
         look_every: joined::LOOK_EVERY,
         handover: Some(handover),
+        left_waiting: Some(&notify_left),
     };
     // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
     let hosting = hosting.filter(|_| lead.is_none());
@@ -2921,9 +2929,9 @@ fn watch_followed(
     Ok(match woke {
         joined::Ended::Woke(wake) => FollowedEnd::Woke(Box::new(FollowedWake {
             wake: *wake,
-            mailboxes: authority.mailboxes().shared(),
+            mailboxes: mailboxes.clone(),
             failure: failure.take(),
-            shepherd: name.unwrap_or_else(|| context::SHEPHERD.to_string()),
+            shepherd: shepherds_name.clone(),
             _held: held,
         })),
         joined::Ended::TimedOut => FollowedEnd::TimedOut,

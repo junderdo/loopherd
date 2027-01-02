@@ -11750,6 +11750,38 @@ mod tests {
     }
 
     #[test]
+    fn a_leads_watch_sends_no_notification_for_a_herd_someone_else_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ledger, herdr) = quiet_led_world();
+        send(&ledger, dir.path(), "lh-1", Kind::Question, "which way?");
+        let waiting = |kept_by: &KeptBy<'_>| {
+            let req = Request {
+                kept_by: Some(kept_by),
+                ..from_pane("w9:p0")
+            };
+            let wake = watch(
+                &herdr,
+                &ledger,
+                &FileMailboxes::at(dir.path()),
+                &WatchLocks::in_dir(dir.path()),
+                &req,
+                &mut steps(|_| {}),
+                &mut |_| {},
+            );
+            let wake = wake.unwrap().unwrap();
+            assert!(
+                wake.lines[0].starts_with("lh-1 question"),
+                "{:?}",
+                wake.lines
+            );
+            wake.waiting.len()
+        };
+
+        assert_eq!(waiting(&kept_by_bob), 0);
+        assert_eq!(waiting(&|_| None), 1);
+    }
+
+    #[test]
     fn a_shepherd_not_the_keepers_sends_no_notification_for_the_herd() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger(vec![
