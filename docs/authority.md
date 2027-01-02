@@ -158,6 +158,16 @@ If the certificate isn't the pinned one, something else answered at that
 address: `join` refuses before asking for the code, so the code isn't
 sent. `--pin` takes exactly 64 hex digits, in either case.
 
+Then it says which of the authority's herds this machine now follows:
+
+```text
+this machine follows alpha, beta; to leave one out, run `loopherd authority unfollow <herd>`
+```
+
+Herds this machine publishes aren't among them. Add `--follow <herd>`, once
+for each herd, to follow only those ([Follow only the herds you
+keep](#follow-only-the-herds-you-keep)).
+
 `join` then keeps the URL, the device name and the pin in the config dir's
 `authority/client.json`, and this machine's token in
 `authority/private/token.json`, which
@@ -231,9 +241,11 @@ https://192.168.1.20:7443 was trusted through the roots; now pinned to fd730deaâ
   - while it has unretired members of herds it follows on another authority,
     naming them. Its own herds' members don't count, nor members in no herd;
   - when a herd on the authority has the name of a herd file here. Rename
-    this machine's with `loopherd herd rename`, or leave the other out of
-    [`follow`](#your-own-herds-stay-private). The code is spent by then, so
+    this machine's with `loopherd herd rename`, or pick the herds to follow
+    with [`--follow`](#follow-only-the-herds-you-keep). The code is spent by then, so
     `revoke` the device on the host and `pair` again;
+  - when `--follow` names a herd with a herd file here, or leaves out one this
+    machine still runs members of;
   - on a machine that serves an authority, whose `config.toml` has
     `[authority] listen`. A host started with only `serve --listen` and no
     such setting isn't caught, so don't run `join` there.
@@ -291,12 +303,38 @@ followed ones as last synced, each with `stale since <T>`. `status` and
 shared herds, warns once that the followed ones go unwatched, and takes them
 up again when the authority answers.
 
-`follow` in `config.toml` says which of the authority's herds this machine
-follows. Without it, it follows every one; `[]` follows none:
+#### Follow only the herds you keep
+
+A machine follows every herd on the authority unless told otherwise, other
+people's included. Follow the herds you keep or run members of, and leave out
+the rest:
+
+```bash
+loopherd authority unfollow beta
+loopherd authority follow beta
+```
+
+An unfollowed herd is out of `herds`, `status`, `reports`, `watch` and `view`.
+None of its members or leads start here, and `loopherd host` lets go of it
+within seconds, so a request another machine addresses here for it is refused
+`host_not_connected`. Nothing changes for the herd itself or on other machines.
+
+`follow` in `config.toml` lists the herds followed. Without it, this machine
+follows every one; `[]` follows none:
 
 ```toml
 follow = ["alpha"]
 ```
+
+- **The first `unfollow`**, with no `follow` yet, lists every other followed
+  herd there. From then on a herd published later isn't followed until you
+  `follow` it.
+- **`follow` refuses** a name a herd file here has: this machine's own herds
+  are never followed.
+- **`unfollow` refuses** while this machine has unretired members of the herd,
+  naming them, and until `loopherd host` has sent the authority all they did.
+  Nothing would send it afterwards.
+- Neither runs in a lead's pane: `config.toml` is the human's to change.
 
 #### Which shepherd watches a herd
 
@@ -531,8 +569,8 @@ when this machine becomes the one that acts. When a `[notify]` command fails
 there, the shepherd's next watch prints `<shepherd> note` with why.
 
 A keeper who follows the herd from two machines and publishes it from neither
-sees the lines, and gets the notifications, on both. Leave the herd out of one
-machine's `follow`, or give it a shepherd's name you don't run there under
+sees the lines, and gets the notifications, on both. `loopherd authority
+unfollow` the herd on one machine, or give it a shepherd's name you don't run there under
 `[shepherds]` in its `config.toml`.
 
 A lead's `handoff` and `no

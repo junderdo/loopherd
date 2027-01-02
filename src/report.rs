@@ -460,6 +460,11 @@ impl FileMailboxes {
 }
 
 impl FileMailboxes {
+    /// Everyone with a mailbox here, sorted.
+    pub fn names(&self) -> Result<Vec<String>> {
+        mailboxes(&self.dir)
+    }
+
     /// [`Mailboxes::reports`] in a directory this process can't write: what
     /// it reads stays unread.
     pub fn reports_left_unread(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read> {

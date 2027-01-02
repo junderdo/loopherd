@@ -1314,6 +1314,11 @@ pub fn mailbox(herd: &str) -> String {
     format!("locks+{herd}")
 }
 
+/// The herd whose [`mailbox`] is `name`, if it is one.
+pub fn herd_of_mailbox(name: &str) -> Option<&str> {
+    name.strip_prefix("locks+")
+}
+
 fn said(mailboxes: &dyn Mailboxes, herd: &str, name: &str, freed: &Freed) -> Vec<String> {
     let mut lines = freed.lines(name);
     if let Some(text) = freed.question(name) {

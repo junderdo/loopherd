@@ -1,6 +1,6 @@
 //! `loopherd authority join`: pair this machine with an authority, trusting its certificate through this machine's roots or pinning it to `--pin`, and point `config.toml` at it (D277, D370).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, ErrorKind, Write};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ pub struct Join<'a> {
     pub state: &'a Path,
     /// This machine's ledger.
     pub members: &'a BTreeMap<String, AgentRecord>,
+    /// `--follow`: the only herds to follow there; none leaves `follow` as it is.
+    pub follow: &'a [String],
     /// Print how to share this machine's herds too.
     pub host: bool,
     /// `--pin`: the SHA-256 the authority's certificate must have, as 64 hex digits; without it the certificate must chain to a trusted root.
@@ -87,6 +89,23 @@ pub(super) fn join_reaching(
     let place = Place::of(join.state, join.config_dir, Some(&key));
     if earlier.is_none() && paired.is_none() {
         refuse_left_members(join, &place, &url)?;
+    }
+    let follow: BTreeSet<String> = join.follow.iter().cloned().collect();
+    if !follow.is_empty() {
+        for herd in &follow {
+            crate::follow::refuse_own(&place, herd)?;
+        }
+        if hosted.as_ref() == Some(&url) {
+            bail!(
+                "{} still has the old `[authority] url` form, which follows no herd; start \
+                 `loopherd host` to convert it, then run `loopherd authority follow <herd>`",
+                config.display()
+            );
+        }
+        let followed = place.followed_herds().into_iter();
+        for herd in followed.filter(|herd| !follow.contains(herd)) {
+            crate::follow::refuse_in_use(&place, join.state, join.members, &herd)?;
+        }
     }
     if let Some(crate::config::AuthoritySetting::Serves(_)) = file.authority {
         bail!(
@@ -173,6 +192,10 @@ pub(super) fn join_reaching(
         &join.config_dir.join("authority").join("client.json"),
         &serde_json::to_string_pretty(&client)?,
     )?;
+    if !follow.is_empty() {
+        // First, so that it never follows the rest meanwhile.
+        crate::config::set_follow(&config, &follow)?;
+    }
     let unshared = crate::config::set_joined_authority(&config, &url)?;
     crate::config::set_host(&config, device)?;
     writeln!(out, "joined {url} as {device}")?;
@@ -250,6 +273,10 @@ fn refuse_clashes(
         true => place,
         false => place.sharing_nothing(),
     };
+    let place = match join.follow {
+        [] => place,
+        only => place.following_only(only.iter().cloned().collect()),
+    };
     let clashes = place.clashes(listed);
     let Some(first) = clashes.first() else {
         return Ok(());
@@ -266,10 +293,9 @@ fn refuse_clashes(
         .collect();
     bail!(
         "{}; nothing here was changed. Rename this machine's (`loopherd herd rename {first} <name>`), \
-         or name the herds to follow in `follow` in {}; then run `loopherd authority revoke {device}` \
+         or name the herds to follow with `--follow <herd>`; then run `loopherd authority revoke {device}` \
          where the authority runs, as the code is spent, and pair again",
-        named.join("; "),
-        join.config_dir.join("config.toml").display()
+        named.join("; ")
     )
 }
 

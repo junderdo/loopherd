@@ -22,7 +22,9 @@ use tungstenite::{HandshakeError, Message, WebSocket};
 
 use super::tls::{fingerprint_of, provider};
 use super::turned_away::{self, paused_wait_ms};
-use crate::herd_log::{Appended, Event, Follow, Followed, HerdLog, Listing, LogError, Snapshot};
+use crate::herd_log::{
+    Appended, Event, Follow, FollowStop, Followed, HerdLog, Listing, LogError, Snapshot,
+};
 
 /// The longest frame taken, as a snapshot is one (D516): the longest message tungstenite takes by default.
 const MAX_FRAME: usize = 64 << 20;
@@ -272,6 +274,7 @@ impl RemoteLog {
             hosting: false,
             ping_after: PING_AFTER,
             socket: None,
+            stop: FollowStop::default(),
         }
     }
 
@@ -296,6 +299,7 @@ pub struct Follower {
     hosting: bool,
     ping_after: Duration,
     socket: Option<FollowedSocket>,
+    stop: FollowStop,
 }
 
 /// An open follow, and whether it was ever pinged.
@@ -330,7 +334,12 @@ impl Follower {
         let socket = match &mut self.socket {
             Some(socket) => socket,
             None => {
+                if self.stop.is_stopped() {
+                    return Err(LogError::Transport("the follow was stopped".into()));
+                }
                 let mut socket = self.log.socket(&self.herd)?;
+                let connection = socket.get_ref().sock.try_clone().map_err(transport)?;
+                self.stop.closes(connection);
                 let mut follow = json!({"type": "follow", "cursor": self.cursor});
                 if self.hosting {
                     follow["host"] = json!(true);
@@ -408,7 +417,7 @@ impl Follow for Follower {
         loop {
             match self.read_frame_or_restart() {
                 Err(LogError::Transport(_) | LogError::Undecodable(_))
-                    if tries < RECONNECT_TRIES =>
+                    if tries < RECONNECT_TRIES && !self.stop.is_stopped() =>
                 {
                     self.socket = None;
                     tries += 1;
@@ -421,6 +430,10 @@ impl Follow for Follower {
                 Ok(followed) => return Ok(followed),
             }
         }
+    }
+
+    fn stopped_by(&mut self, stop: &FollowStop) {
+        self.stop = stop.clone();
     }
 }
 

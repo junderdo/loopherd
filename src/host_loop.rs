@@ -25,7 +25,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd::Paths;
-use crate::herd_log::HerdLog;
+use crate::herd_log::{FollowStop, HerdLog};
 use crate::herdr::Agent;
 use crate::joined::{Dirs, Follows, JoinedAuthority, Members};
 use crate::lock::{self, Lock};
@@ -91,7 +91,7 @@ impl HostLoop<'_> {
                 return;
             }
             if let Some(shared) = &pass.shared {
-                followed.close_all_but(shared);
+                followed.close_all_but(|herd| shared.contains(herd));
                 if shared.is_empty() {
                     stop.store(true, Ordering::SeqCst);
                 }
@@ -271,6 +271,7 @@ impl MembersHost<'_> {
                 applied,
                 failed,
             } = self.pass(&mut fold, &mut requests, agents.as_deref(), &mut rebased);
+            followed.close_all_but(|herd| fold.place().follows(herd));
             let synced = |herd: &str| fold.states().get(herd).map_or(0, |s| s.cursor);
             let herds = self.log.herds().unwrap_or_default().into_iter();
             let herds = herds.filter(|herd| fold.place().follows(herd));
@@ -381,7 +382,7 @@ struct Passed {
 #[derive(Default)]
 struct Following {
     /// Each herd's own stop.
-    herds: std::cell::RefCell<BTreeMap<String, Arc<AtomicBool>>>,
+    herds: std::cell::RefCell<BTreeMap<String, FollowStop>>,
 }
 
 impl Following {
@@ -394,16 +395,17 @@ impl Following {
         poll: Duration,
     ) {
         for Published { herd, cursor } in herds {
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = FollowStop::default();
             match self.herds.borrow_mut().entry(herd.clone()) {
                 Entry::Occupied(_) => continue,
                 Entry::Vacant(free) => free.insert(stop.clone()),
             };
             let hosting = hosting.clone();
-            // Detached: a follow blocks until its next frame, which mustn't hold up a stop.
+            // Detached: one that is connecting mustn't hold up a stop.
             std::thread::spawn(move || {
                 let mut follow = hosting(&herd, cursor);
-                while !stop.load(Ordering::SeqCst) {
+                follow.stopped_by(&stop);
+                while !stop.is_stopped() {
                     if follow.next().is_err() {
                         std::thread::sleep(poll);
                     }
@@ -412,11 +414,13 @@ impl Following {
         }
     }
 
-    /// Stops following each herd not in `herds`, so the authority refuses requests to it.
-    fn close_all_but(&self, herds: &BTreeSet<String>) {
+    /// Stops following each herd not `kept`, so the authority refuses requests to it.
+    fn close_all_but(&self, kept: impl Fn(&str) -> bool) {
         self.herds.borrow_mut().retain(|herd, stop| {
-            let kept = herds.contains(herd);
-            stop.store(!kept, Ordering::SeqCst);
+            let kept = kept(herd);
+            if !kept {
+                stop.stop();
+            }
             kept
         });
     }
@@ -425,7 +429,7 @@ impl Following {
         struct Stop<'a>(&'a Following);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
-                self.0.close_all_but(&BTreeSet::new());
+                self.0.close_all_but(|_| false);
             }
         }
         Stop(self)

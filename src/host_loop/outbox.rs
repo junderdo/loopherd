@@ -399,6 +399,16 @@ impl Outbox {
         Ok(said)
     }
 
+    /// Whether a write of `herd`'s is queued that the authority hasn't taken and answered.
+    pub fn holds_writes(&self, herd: &str) -> Result<bool> {
+        let path = self.dir.join(format!("{herd}.jsonl"));
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(!complete_lines(&text).is_empty()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
     /// Each herd's next write while the authority refuses it for now, one line each.
     pub fn held(&self) -> Vec<String> {
         let herds = self.herds_with(".sent").unwrap_or_default();

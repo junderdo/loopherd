@@ -280,6 +280,19 @@ impl Place {
         }
     }
 
+    /// `config.toml`'s `follow`, `None` where it follows every herd.
+    pub fn follow_list(&self) -> Option<&BTreeSet<String>> {
+        self.follow.as_deref()
+    }
+
+    /// This place with `herds` as its `follow`.
+    pub fn following_only(self, herds: BTreeSet<String>) -> Self {
+        Place {
+            follow: Some(Arc::new(herds)),
+            ..self
+        }
+    }
+
     /// Whether `config.toml` lets this machine follow `herd`: `follow` names
     /// it, or is unset, and it isn't one this machine shares.
     pub fn may_follow(&self, herd: &str) -> bool {
@@ -434,6 +447,11 @@ impl Place {
     pub fn followed_herds(&self) -> Vec<String> {
         self.saved()
             .map_or(vec![], |saved| saved.into_keys().collect())
+    }
+
+    /// The herds followed that their publishers haven't removed, as last synced.
+    pub fn live_herds(&self) -> BTreeSet<String> {
+        self.shepherds().into_keys().collect()
     }
 
     /// The shepherd over each followed herd, as last synced.
@@ -822,6 +840,7 @@ impl JoinedAuthority {
             mailboxes: CopiedMailboxes {
                 files: FileMailboxes::at(&place.mailboxes),
                 marks_read: log.is_ok(),
+                unfollowed: BTreeSet::new(),
             },
             definitions: FoldHerds::default(),
             place,
@@ -1093,6 +1112,9 @@ impl JoinedAuthority {
             entries: folded.ledger,
             panes: folded.panes,
         };
+        self.mailboxes.unfollowed = self.place.unfollowed_members()?;
+        let followed = &self.ledger.entries;
+        (self.mailboxes.unfollowed).retain(|name| !followed.contains_key(name));
         self.paused = folded.paused;
         self.definitions = folded.definitions;
         self.gates = folded.gates;
@@ -1364,22 +1386,43 @@ pub struct Fold {
 }
 
 impl Place {
+    /// Each herd this machine holds a copy of, followed or not.
+    fn synced_herds(&self) -> Result<Vec<String>> {
+        let listed = match fs::read_dir(&self.cursors) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            listed => listed.with_context(|| format!("read {}", self.cursors.display()))?,
+        };
+        let names = listed.map(|entry| Ok(entry?.file_name().to_string_lossy().to_string()));
+        names.collect()
+    }
+
     /// Each herd's fold as this machine last saved it.
     fn saved(&self) -> Result<BTreeMap<String, Synced>> {
         let mut herds = BTreeMap::new();
-        let listed = match fs::read_dir(&self.cursors) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            listed => listed
-                .with_context(|| format!("read {}", self.cursors.display()))?
-                .collect::<std::io::Result<Vec<_>>>()?,
-        };
-        for entry in listed {
-            let herd = entry.file_name().to_string_lossy().to_string();
+        for herd in self.synced_herds()? {
             if let Some(synced) = self.follows(&herd).then(|| self.load(&herd)).flatten() {
                 herds.insert(herd, synced);
             }
         }
         Ok(herds)
+    }
+
+    /// The members whose mailboxes were copied from herds `follow` now leaves
+    /// out, as last synced, and the mailbox of each such herd's locks.
+    fn unfollowed_members(&self) -> Result<BTreeSet<String>> {
+        let mut members = BTreeSet::new();
+        for herd in self.synced_herds()? {
+            if self.may_follow(&herd) {
+                continue;
+            }
+            let state = self.load(&herd).map(|synced| synced.state);
+            for kept in ["ledger", "mailboxes"] {
+                let named = state.as_ref().and_then(|state| state[kept].as_object());
+                members.extend(named.into_iter().flatten().map(|(name, _)| name.clone()));
+            }
+            members.insert(crate::lfs_lock::mailbox(&herd));
+        }
+        Ok(members)
     }
 
     /// Each herd's fold as this machine last saved it, read without the
@@ -1627,6 +1670,20 @@ pub struct CopiedMailboxes {
     files: FileMailboxes,
     /// Whether `reports` marks what it reads, which a sandbox keeps a member from.
     marks_read: bool,
+    /// The members of herds this machine no longer follows, whose copies it still holds.
+    unfollowed: BTreeSet<String>,
+}
+
+impl CopiedMailboxes {
+    /// Whose copies `filter` selects, without those of unfollowed herds.
+    fn selected(&self, filter: &Filter) -> Result<Vec<String>> {
+        let mut names = match filter.names {
+            [] => self.files.names()?,
+            named => named.to_vec(),
+        };
+        names.retain(|name| !self.unfollowed.contains(name));
+        Ok(names)
+    }
 }
 
 impl Mailboxes for CopiedMailboxes {
@@ -1655,6 +1712,15 @@ impl Mailboxes for CopiedMailboxes {
     }
 
     fn reports(&self, ledger: &dyn Ledger, filter: &Filter) -> Result<Read> {
+        let names = self.selected(filter)?;
+        // No name at all would select everyone.
+        if names.is_empty() {
+            return Ok(Read::default());
+        }
+        let filter = &Filter {
+            names: &names,
+            ..*filter
+        };
         match self.marks_read {
             true => self.files.reports(ledger, filter),
             false => self.files.reports_left_unread(ledger, filter),

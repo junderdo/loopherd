@@ -2198,3 +2198,108 @@ fn view_shows_followed_herds_beside_this_machines_own_and_with_none() {
         &["alpha", "followed", "desk", "stale", "pr-1"],
     );
 }
+
+/// `laptop`'s `config.toml`.
+fn config_text(laptop: &Laptop) -> String {
+    fs::read_to_string(laptop.config().join("config.toml")).unwrap()
+}
+
+/// Drops what waits in herd `alpha`'s outbox, as once `loopherd host` sent it all.
+fn sent(laptop: &Laptop) {
+    fs::write(laptop.state().join("authority/outbox/alpha.jsonl"), "").unwrap();
+}
+
+#[test]
+fn unfollow_refuses_while_members_of_the_herd_run_here_or_their_writes_wait() {
+    let laptop = with_a_private_herd(json!({})).synced();
+    succeeded(&laptop.run(&["add", "mine", "pr", "1"], ""));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "8"], ""));
+    let before = config_text(&laptop);
+
+    let (_, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("runs members of alpha: pr-7, pr-8;"), "{err}");
+
+    succeeded(&laptop.run(&["retire", "pr-7"], ""));
+    succeeded(&laptop.run(&["retire", "pr-8"], ""));
+    let (_, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("once `loopherd host` has sent it"), "{err}");
+    assert_eq!(config_text(&laptop), before);
+
+    sent(&laptop);
+    // `.invalid` resolves nowhere, so it goes by the herds last synced.
+    let (out, err, code) = said(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("this machine follows no herd"), "{out}");
+    assert!(config_text(&laptop).contains("follow = []\n"));
+    assert_eq!(laptop.ledger()["pr-1"]["retired"], false);
+}
+
+#[test]
+fn an_unfollowed_herds_members_that_ran_here_are_in_no_listing() {
+    for own_herd in [true, false] {
+        let laptop = Laptop::new(json!({})).synced();
+        if own_herd {
+            laptop.define("mine", "");
+        }
+        succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+        let report = ["report", "--as", "pr-7", "--kind", "done", "their-words"];
+        succeeded(&laptop.run(&report, ""));
+        succeeded(&laptop.run(&["retire", "pr-7"], ""));
+        sent(&laptop);
+        succeeded(&laptop.run(&["authority", "unfollow", "alpha"], ""));
+
+        for args in [
+            &["herds"][..],
+            &["status", "--all"],
+            &["reports"],
+            &["reports", "--all"],
+            &["stats"],
+            &["watch", "--timeout", "1"],
+        ] {
+            let (out, err, _) = said(&laptop.run(args, ""));
+            for word in ["alpha", "pr-7", "their-words"] {
+                assert!(!out.contains(word), "{own_herd} {args:?}: {out}{err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn follow_refuses_a_name_of_this_machines_own_and_says_when_it_changes_nothing() {
+    let laptop = with_a_private_herd(json!({})).synced();
+    let before = config_text(&laptop);
+
+    let (_, err, code) = said(&laptop.run(&["authority", "follow", "mine"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("has a herd mine of its own"), "{err}");
+    let (out, err, code) = said(&laptop.run(&["authority", "follow", "alpha"], ""));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("follows every herd on"), "{out}");
+    assert_eq!(config_text(&laptop), before);
+
+    let (_, err, code) = said(&laptop.run(&["authority", "unfollow", "mine"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("doesn't follow a herd mine"), "{err}");
+
+    let lead = json!({"lead-alpha-laptop": laptop_lead(Value::Null)});
+    fs::write(laptop.state().join("ledger.json"), lead.to_string()).unwrap();
+    let in_lead = [("HERDR_PANE_ID", "w1:p-lead")];
+    for verb in ["follow", "unfollow"] {
+        let (_, err, code) = said(&laptop.run_in(&in_lead, &["authority", verb, "alpha"], ""));
+        assert_eq!(code, Some(1), "{err}");
+        assert!(
+            err.contains("config.toml is the human's to change"),
+            "{err}"
+        );
+    }
+    assert_eq!(config_text(&laptop), before);
+
+    // An embedded machine follows nothing.
+    let embedded = embedded_with_the_herd();
+    let (_, err, code) = said(&embedded.run(&["authority", "follow", "alpha"], ""));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("joined no authority"), "{err}");
+}
