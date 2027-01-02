@@ -77,9 +77,12 @@ command line and says so, exiting 1 and not prompting it (D511):
   the line only tells you.
 - On native Windows, which has no sandbox, the line reads `running without
   its settings`, or says why the herd can't run a lead there.
+- When no hook has claimed the lead's new Claude in time, revive judges the one
+  Claude in its pane's foreground.
 - `its sandbox couldn't be checked: …` means revive couldn't read its
-  Claude's command line, no live Claude is claimed for it in its pane, or
-  herdr hasn't started that pane. That alone doesn't stop the prompt: the
+  Claude's command line, herdr hasn't started its pane, or no live Claude is
+  claimed for it there and the pane's foreground shows none, more than one, or
+  nothing revive can read. That alone doesn't stop the prompt: the
   rest of the line says whether it was prompted. `loopherd doctor` checks it
   again.
 

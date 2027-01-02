@@ -14,8 +14,9 @@ use crate::herdr::{
     Agent, AgentBlocked, AgentNotReady, AgentStatus, Herdr, NoSession, Pane, StartOutcome,
     Workspace, session_limit, wait_for_session, wait_for_shell_prompt,
 };
-use crate::ledger::{AgentRecord, Ledger};
+use crate::ledger::{AgentRecord, Ledger, Process};
 use crate::lock::Lock;
+use crate::pane_sight::PaneSight;
 use crate::process::{Procs, is_herdr};
 use crate::prompt::ensure_submitted;
 use crate::report::{Body, Entry, Mailboxes};
@@ -639,6 +640,7 @@ fn refused(launch: &LiveLaunch) -> bool {
 /// the ledger names the old Claude, ended or still exiting, until the resumed
 /// one's hook claims it, so this waits for a claim that runs in the pane, out
 /// of `boot_wait_left`. A question holds that hook up, so it ends the wait.
+/// With no such claim, the one Claude in the pane's foreground is judged.
 fn judged_launch(
     herdr: &dyn Herdr,
     procs: &dyn Procs,
@@ -677,12 +679,47 @@ fn judged_launch(
         std::thread::sleep(req.poll_interval);
     };
     boot_wait_left.set(boot_wait_left.get().saturating_sub(began.elapsed()));
-    match elsewhere {
-        Some(claude) => LiveLaunch::Unread(format!(
+    let unclaimed = match elsewhere {
+        Some(claude) => format!(
             "its claimed Claude, pid {}, doesn't run in pane {pane}",
             claude.pid
-        )),
-        None => sandbox::live_launch(&req.paths, procs, &record),
+        ),
+        None => match sandbox::live_launch(&req.paths, procs, &record) {
+            LiveLaunch::Unread(why) if crate::process::live(procs, record.process).is_none() => why,
+            launch => return launch,
+        },
+    };
+    match foreground_claude(herdr, procs, pane) {
+        Ok(claude) => {
+            record.process = Some(claude);
+            sandbox::live_launch(&req.paths, procs, &record)
+        }
+        Err(why) => LiveLaunch::Unread(format!("{unclaimed}, and {why}")),
+    }
+}
+
+/// How long to wait for herdr to say what a pane runs.
+const PANE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The one Claude in `pane`'s foreground, or why it can't be told.
+fn foreground_claude(
+    herdr: &dyn Herdr,
+    procs: &dyn Procs,
+    pane: &str,
+) -> std::result::Result<Process, String> {
+    let foreground = match PaneSight::of(herdr, procs, pane, PANE_TIMEOUT) {
+        PaneSight::Shown(foreground) if !foreground.is_empty() => foreground,
+        _ => return Err(format!("what runs in pane {pane} can't be read")),
+    };
+    let claudes: Vec<_> = foreground
+        .into_iter()
+        .filter(|&pid| crate::process::runs_claude(procs, pid))
+        .filter_map(|pid| procs.start(pid).map(|start| Process { pid, start }))
+        .collect();
+    match claudes[..] {
+        [claude] => Ok(claude),
+        [] => Err(format!("none is in pane {pane}'s foreground")),
+        _ => Err(format!("{} are in pane {pane}'s foreground", claudes.len())),
     }
 }
 
@@ -1982,7 +2019,7 @@ mod tests {
 
     use super::*;
     use crate::herdr::fake::{FakeHerdr, Startup};
-    use crate::ledger::{AgentRecord, MemLedger, Process};
+    use crate::ledger::{AgentRecord, MemLedger};
     use crate::lock::Lock;
     use crate::process::{CLAUDE, FakeProcs};
     use crate::sandbox::Unavailable;
@@ -5038,7 +5075,11 @@ mod tests {
             (None, Some(CLAIMED), unreadable),
             // As an exited process not yet reaped reads.
             (Some(&[][..]), Some(CLAIMED), unreadable),
-            (None, None, "no Claude process is claimed for it"),
+            (
+                None,
+                None,
+                "no Claude process is claimed for it, and none is in pane w1:p1's foreground",
+            ),
         ] {
             let mut lead = live_lead(args);
             lead.ledger.0.get_mut("lead-h").unwrap().process = process;
@@ -5072,7 +5113,8 @@ mod tests {
             (out.as_str(), code),
             (
                 "alive lead-h w1:p1 (prompted to re-arm its watch; its sandbox couldn't be \
-                 checked: its claimed Claude, pid 30, has ended)",
+                 checked: its claimed Claude, pid 30, has ended, and none is in pane w1:p1's \
+                 foreground)",
                 0
             )
         );
@@ -5252,10 +5294,134 @@ mod tests {
             (out.as_str(), code),
             (
                 "alive lead-h w1:p1 (prompted to re-arm its watch; its sandbox couldn't be \
-                 checked: its claimed Claude, pid 77, doesn't run in pane w1:p1)",
+                 checked: its claimed Claude, pid 77, doesn't run in pane w1:p1, and none is in \
+                 pane w1:p1's foreground)",
                 0
             )
         );
+    }
+
+    /// The Claude from before herdr's restart, which [`unclaimed_lead`] leaves exiting.
+    const EXITING: Process = Process { pid: 77, start: 50 };
+
+    /// [`live_lead`] whose pane runs Claude 30 with `args`, which no hook has
+    /// claimed: the ledger names `claimed`.
+    fn unclaimed_lead(args: Option<&[&str]>, claimed: Option<Process>) -> LiveLead {
+        let mut lead = live_lead(args);
+        // Orphaned by herdr's restart, and launched with its settings.
+        lead.procs.add(EXITING.pid, CLAUDE, 1, EXITING.start);
+        let old = sandboxed_args("lead-h");
+        let old: Vec<_> = old.iter().map(String::as_str).collect();
+        lead.procs.set_cmdline(EXITING.pid, &old);
+        lead.ledger.0.get_mut("lead-h").unwrap().process = claimed;
+        lead.herdr.set_foreground_pids("w1:p1", &[30]);
+        lead
+    }
+
+    /// A revive by hand that waits only briefly for a claim.
+    fn impatient(lead: &LiveLead) -> ReviveRequest {
+        ReviveRequest {
+            settle_timeout: Duration::from_millis(20),
+            ..lead.by_hand()
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_bare_lead_whose_old_claude_is_still_exiting_is_not_prompted() {
+        let mut lead = unclaimed_lead(Some(BARE), Some(EXITING));
+
+        let (out, code) = lead.revive(&impatient(&lead));
+
+        let line = format!(
+            "alive lead-h w1:p1 ({}; not prompted to re-arm its watch)",
+            outside()
+        );
+        assert_eq!((out, code), (line, 1));
+        assert!(lead.herdr.prompts().is_empty());
+    }
+
+    #[test]
+    fn an_unclaimed_bare_lead_whose_hook_never_claims_is_not_prompted() {
+        for claimed in [Some(ENDED), None] {
+            let mut lead = unclaimed_lead(Some(BARE), claimed);
+
+            let (out, code) = lead.revive(&impatient(&lead));
+
+            let line = format!(
+                "alive lead-h w1:p1 ({}; not prompted to re-arm its watch)",
+                outside()
+            );
+            assert_eq!((out, code), (line, 1), "{claimed:?}");
+            assert!(lead.herdr.prompts().is_empty(), "{claimed:?}");
+        }
+    }
+
+    #[test]
+    fn an_unclaimed_lead_with_its_settings_is_prompted_with_nothing_said_of_its_sandbox() {
+        let args = sandboxed_args("lead-h");
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let mut lead = unclaimed_lead(Some(&args), Some(ENDED));
+
+        let (out, code) = lead.revive(&impatient(&lead));
+
+        assert_eq!(
+            (out.as_str(), code),
+            ("alive lead-h w1:p1 (prompted to re-arm its watch)", 0)
+        );
+        assert_eq!(lead.herdr.prompts(), rearmed("lead-h"));
+    }
+
+    #[test]
+    fn an_unclaimed_lead_whose_claude_cant_be_told_is_prompted_and_its_line_says_so() {
+        let ended = "its claimed Claude, pid 30, has ended, and";
+        let unread = format!("{ended} what runs in pane w1:p1 can't be read");
+        type Arrange = fn(&mut LiveLead);
+        let cases: [(Arrange, String); 6] = [
+            (
+                |lead| lead.herdr.set_foreground_pids("w1:p1", &[20]),
+                format!("{ended} none is in pane w1:p1's foreground"),
+            ),
+            (
+                |lead| {
+                    lead.procs.add(31, CLAUDE, 20, 310);
+                    lead.procs.set_cmdline(31, BARE);
+                    lead.herdr.set_foreground_pids("w1:p1", &[30, 31]);
+                },
+                format!("{ended} 2 are in pane w1:p1's foreground"),
+            ),
+            // A pane at its prompt lists its shell, so an empty list wasn't read.
+            (
+                |lead| lead.herdr.set_foreground_pids("w1:p1", &[]),
+                unread.clone(),
+            ),
+            (|lead| lead.herdr.hang_pane_pids = true, unread.clone()),
+            // As from a sandbox's own pid namespace.
+            (
+                |lead| {
+                    lead.procs.0.remove(&20);
+                },
+                unread,
+            ),
+            (
+                |lead| {
+                    lead.procs.1.remove(&30);
+                },
+                "can't read the command line of its Claude, pid 30".into(),
+            ),
+        ];
+        for (arrange, why) in cases {
+            let mut lead = unclaimed_lead(Some(BARE), Some(ENDED));
+            arrange(&mut lead);
+
+            let (out, code) = lead.revive(&impatient(&lead));
+
+            let line = format!(
+                "alive lead-h w1:p1 (prompted to re-arm its watch; its sandbox couldn't be \
+                 checked: {why})"
+            );
+            assert_eq!((out, code), (line, 0));
+            assert_eq!(lead.herdr.prompts(), rearmed("lead-h"));
+        }
     }
 
     const ASKS: &str = "blocked: its pane waits on a question of Claude's, so not prompted: \
@@ -5335,7 +5501,7 @@ mod tests {
 
             let line = format!(
                 "alive lead-h w1:p1 ({ASKS}; its sandbox couldn't be checked: its claimed \
-                 Claude, pid 30, has ended)"
+                 Claude, pid 30, has ended, and none is in pane w1:p1's foreground)"
             );
             assert_eq!((out, code), (line, 0));
             assert!(lead.herdr.prompts().is_empty());
