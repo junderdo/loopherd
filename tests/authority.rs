@@ -9,7 +9,7 @@ mod no_herdr;
 #[path = "../src/serve/tls.rs"]
 mod tls;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -5536,4 +5536,106 @@ fn a_conversion_leaves_out_a_herd_another_device_publishes_and_says_to_rename_it
     assert_eq!(code, Some(1), "{out}{err}");
     assert!(err.contains("tower publishes a herd gamma"), "{err}");
     assert!(laptop.config().join("herds/alpha.toml").exists());
+}
+
+/// Herds `beta` and `gamma` of `desktop`'s, private so far, each with a member
+/// whose mailbox holds a report from before.
+fn with_two_private_herds(desktop: &Machine) {
+    let path = desktop.state().join("ledger.json");
+    let mut ledger = read_json(&path);
+    for (herd, member) in [("beta", "b-1"), ("gamma", "g-1")] {
+        define(desktop, herd);
+        let mut record = ledger["lh-1"].clone();
+        for (key, value) in [("name", member), ("herd", herd), ("session_id", member)] {
+            record[key] = value.into();
+        }
+        record["pane_id"] = format!("w1:p-{member}").into();
+        ledger[member] = record;
+        report_of(desktop, member, "question", "from before the share?");
+    }
+    std::fs::write(&path, ledger.to_string()).unwrap();
+}
+
+/// Whether a watch on `machine` holds `herd`'s lock, asked with a shared lock,
+/// which a watch taking it then waits out.
+fn herd_watched(machine: &Machine, herd: &str) -> bool {
+    let lock = format!("reports/herd-watch-{herd}.lock");
+    let held = |file: std::fs::File| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    };
+    std::fs::File::open(machine.state().join(lock)).is_ok_and(held)
+}
+
+/// Waits until `done`, for the minute a watch has to take up a herd.
+fn within_a_minute(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `laptop`'s watch, which follows `alpha` and `beta` of `desktop`'s, as
+/// `gamma` and `beta` are shared while it waits.
+fn takes_up_beta_alone(desktop: &Machine, laptop: &Machine) {
+    let config = config_of(laptop);
+    let follow = format!("follow = [\"alpha\", \"beta\"]\n{config}");
+    std::fs::write(laptop.config().join("config.toml"), follow).unwrap();
+    let watching = laptop
+        .loopherd(&["watch", "--timeout", "150"])
+        .env("HERDR_PANE_ID", "w1:p-shepherd")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut watching = Served(watching);
+    within_a_minute("alpha unwatched", || herd_watched(laptop, "alpha"));
+    assert!(!herd_watched(laptop, "beta"));
+
+    share(desktop, "gamma");
+    share(desktop, "beta");
+    within_a_minute("beta unwatched", || herd_watched(laptop, "beta"));
+
+    assert!(herd_watched(laptop, "alpha"));
+    assert!(!herd_watched(laptop, "gamma"));
+    report_of(desktop, "g-1", "question", "gamma's?");
+    within_a_minute("g-1 unpublished", || {
+        logged(desktop, "gamma").contains("gamma's?")
+    });
+    report_of(desktop, "b-1", "question", "which base?");
+    let (mut out, mut err) = (String::new(), String::new());
+    let (stdout, stderr) = (watching.0.stdout.take(), watching.0.stderr.take());
+    stdout.unwrap().read_to_string(&mut out).unwrap();
+    stderr.unwrap().read_to_string(&mut err).unwrap();
+    assert_eq!(watching.0.wait().unwrap().code(), Some(0), "{out}{err}");
+    assert!(
+        out.contains("b-1 question") && out.contains("which base?"),
+        "{out}{err}"
+    );
+    assert_eq!(out.matches("question").count(), 1, "{out}{err}");
+}
+
+#[test]
+fn a_waiting_joined_watch_takes_up_a_herd_shared_since_and_none_outside_follow() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    with_two_private_herds(&desktop);
+    let laptop = Machine::new();
+    join_from(&laptop, &desktop, &url);
+
+    takes_up_beta_alone(&desktop, &laptop);
+}
+
+#[test]
+fn a_waiting_watch_of_a_machine_with_its_own_herds_takes_up_a_followed_one_shared_since() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    with_two_private_herds(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+
+    takes_up_beta_alone(&desktop, &laptop);
 }

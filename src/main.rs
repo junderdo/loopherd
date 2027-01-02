@@ -2618,12 +2618,13 @@ fn run_joined_status(options: Options, json: bool) -> Result<i32> {
 
 fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> {
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let mut early = vec![];
     let mut woke = loop {
         let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
-        match watch_followed(herds, left, None, &|| {})? {
+        match watch_followed(herds, left, None, &early, &|| {})? {
             FollowedEnd::Woke(wake) => break wake,
             FollowedEnd::TimedOut => return Ok(2),
-            FollowedEnd::Rescoped => {}
+            FollowedEnd::Rescoped(unsettled) => early = unsettled,
         }
     };
     let (lines, messages) = woke.wake.take_lines();
@@ -2640,7 +2641,8 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
 enum FollowedEnd {
     Woke(Box<FollowedWake>),
     TimedOut,
-    Rescoped,
+    /// As [`joined::Ended::Rescoped`].
+    Rescoped(Vec<joined::EarlyAnswer>),
 }
 
 /// What woke a watch of followed herds, and their locks, held until it is marked read.
@@ -2715,12 +2717,14 @@ impl Heard {
 }
 
 /// Watches the followed `herds`, every one when empty, that are the calling
-/// lead's or shepherd's, or with `beside` that watch's shepherd's. Calls
-/// `reached` once the authority has answered.
+/// lead's or shepherd's, or with `beside` that watch's shepherd's. Goes on with
+/// what the watch before it left `early`. Calls `reached` once the authority
+/// has answered.
 fn watch_followed(
     herds: &[String],
     timeout: Option<Duration>,
     beside: Option<&Alongside>,
+    early: &[joined::EarlyAnswer],
     reached: &dyn Fn(),
 ) -> Result<FollowedEnd> {
     let (mut authority, pairing) = joined_authority()?;
@@ -2801,6 +2805,8 @@ fn watch_followed(
         shepherd: name.as_deref(),
         config: config.as_deref(),
         open: beside.map(|beside| beside.open),
+        look_every: joined::LOOK_EVERY,
+        early,
     };
     // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
     let hosting = hosting.filter(|_| lead.is_none());
@@ -2914,7 +2920,7 @@ fn watch_followed(
             _held: held,
         })),
         joined::Ended::TimedOut => FollowedEnd::TimedOut,
-        joined::Ended::Rescoped => FollowedEnd::Rescoped,
+        joined::Ended::Rescoped(early) => FollowedEnd::Rescoped(early),
     })
 }
 
@@ -2988,8 +2994,9 @@ impl FollowedWatch {
                 heard: &still_heard,
             };
             let reached = || drop(send.send(FollowedNews::Reached));
+            let mut early = vec![];
             loop {
-                let news = match watch_followed(&herds, None, Some(&beside), &reached) {
+                let news = match watch_followed(&herds, None, Some(&beside), &early, &reached) {
                     // The watch prints it and ends, and the next one reads on
                     // from there, unless it drops it as no longer its own.
                     Ok(FollowedEnd::Woke(wake)) => {
@@ -2999,7 +3006,11 @@ impl FollowedWatch {
                         }
                         continue;
                     }
-                    Ok(FollowedEnd::TimedOut | FollowedEnd::Rescoped) => continue,
+                    Ok(FollowedEnd::TimedOut) => continue,
+                    Ok(FollowedEnd::Rescoped(unsettled)) => {
+                        early = unsettled;
+                        continue;
+                    }
                     Err(e) => {
                         still_heard.tell(still_heard.get().asked());
                         FollowedNews::Unread(format!("{e:#}"))

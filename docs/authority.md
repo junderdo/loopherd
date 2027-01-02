@@ -405,8 +405,10 @@ for followed herds only: `doctor` warns of one for any other herd, whose
 shepherd its own file names. A running watch lets go of a followed herd that is
 moved to another shepherd. The other shepherd's watch takes up one moved in
 `config.toml` within seconds, and one moved in the herd's own file once that
-watch is next started. While `config.toml` can't be read, each followed herd
-stays with the shepherd a watch here last read it gives it, and the watch warns.
+watch is next started. Its shepherd's watch also takes up a herd first shared
+while it waits ([below](#8-read-the-hosts-herds-from-the-joined-machine)), but
+none while `config.toml` can't be read. Each followed herd then stays with the
+shepherd a watch here last read it gives it, and the watch warns.
 
 The machine that publishes the herd knows only the shepherd its file names, so
 a phone message to `alpha` is claimed and answered under that name, whichever
@@ -688,13 +690,15 @@ live ([D322](decisions/D322.md)):
   gone, or a request finishes on the host, prints what woke it, and exits.
   Like `reports`, it keeps its place on this machine only, so the host's
   watch and this one each see everything. The first `watch` here starts
-  from now. For a herd with a lead, on any machine, it wakes on the lead's
-  news and on finished requests, and leaves the other members to the lead,
-  as the host's own watch does. Run in this machine's lead, it wakes on
-  every member, one such watch at a time: a second is refused, naming the
-  first. Its first run starts from where this machine's
-  shepherd's `watch` left off, so a report from before the lead started
-  still wakes it. If the new lead is on another machine, such a report wakes
+  from now. A shepherd's `watch` that names no herd takes up a followed herd
+  first shared while it waits, within a minute of the share's end, and reads
+  it from then on ([D563](decisions/D563.md)). For a herd with a lead, on any
+  machine, it wakes on the lead's news and on finished requests, and leaves
+  the other members to the lead, as the host's own watch does. Run in this
+  machine's lead, it wakes on every member, one such watch at a time: a
+  second is refused, naming the first. Its first run starts from where this
+  machine's shepherd's `watch` left off, so a report from before the lead
+  started still wakes it. If the new lead is on another machine, such a report wakes
   no `watch` here; `loopherd reports` still shows it. A `watch` that was
   away for longer than the authority keeps the herd's events wakes to print
   the same `missing` lines as `reports`.
