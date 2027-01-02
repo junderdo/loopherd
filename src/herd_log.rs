@@ -60,6 +60,41 @@ pub enum Appended {
     Duplicate(u64),
 }
 
+/// An event to append, under the write ID it keeps however often it is sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Write {
+    pub id: String,
+    pub body: Value,
+}
+
+/// One herd's log, appended to several events at a time.
+pub trait Batches {
+    /// Sends `writes` together, without waiting for an answer in between, and
+    /// returns what became of each, in order. One that got no answer, and so
+    /// may have landed, has the error that ended the connection. Any past the
+    /// last one returned weren't sent.
+    fn append(&mut self, writes: &[Write]) -> Vec<Result<Appended, LogError>>;
+}
+
+/// [`Batches`] of a log that takes one event at a time, each once the one before landed.
+struct OneByOne<'a, L: HerdLog + ?Sized> {
+    log: &'a L,
+    herd: &'a str,
+}
+
+impl<L: HerdLog + ?Sized> Batches for OneByOne<'_, L> {
+    fn append(&mut self, writes: &[Write]) -> Vec<Result<Appended, LogError>> {
+        let mut answers = vec![];
+        for write in writes {
+            answers.push(self.log.append(self.herd, &write.id, write.body.clone()));
+            if answers.last().is_some_and(Result::is_err) {
+                break;
+            }
+        }
+        answers
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogError {
     BadHerdName(String),
@@ -249,6 +284,10 @@ pub trait HerdLog: Send + Sync {
     /// order) is a [`Appended::Duplicate`] and a different one is
     /// [`LogError::WriteIdReused`].
     fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError>;
+    /// What appends many events to `herd`'s log, each as [`Self::append`] does.
+    fn batches<'a>(&'a self, herd: &'a str) -> Box<dyn Batches + 'a> {
+        Box::new(OneByOne { log: self, herd })
+    }
     /// `herd`'s events after `cursor`, in order; cursor 0 reads from the start.
     /// A cursor before the last compaction is [`LogError::CursorCompacted`].
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError>;
@@ -501,7 +540,7 @@ pub mod conformance {
     use serde_json::{Value, json};
 
     use super::{
-        Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID, Snapshot, bodies, is_name,
+        Appended, Event, Fold, HerdLog, LogError, MAX_WRITE_ID, Snapshot, Write, bodies, is_name,
     };
 
     pub type Make<'a> = &'a dyn Fn(Fold) -> Box<dyn HerdLog>;
@@ -539,6 +578,28 @@ pub mod conformance {
         let bodies: Vec<_> = read.iter().map(|e| e.body.clone()).collect();
         assert_eq!(bodies, [json!(1), json!(2), json!(4)]);
         assert_eq!(read[1].write_id, "a2");
+    }
+
+    pub fn writes_sent_together_land_in_their_order_and_once(make: Make) {
+        let log = new(make);
+        let write = |n: u64| Write {
+            id: format!("w{n}"),
+            body: json!(n),
+        };
+        let writes: Vec<Write> = (1..=30).map(write).collect();
+        let mut batches = log.batches("alpha");
+        let first: Vec<_> = (1..=20).map(|seq| Ok(Appended::New(seq))).collect();
+        assert_eq!(batches.append(&writes[..1]), first[..1]);
+        assert_eq!(batches.append(&writes[1..20]), first[1..]);
+        // As by a client that got no answer to some of them.
+        let again = (11..=30).map(|seq| match seq {
+            ..=20 => Ok(Appended::Duplicate(seq)),
+            _ => Ok(Appended::New(seq)),
+        });
+        assert_eq!(batches.append(&writes[10..]), again.collect::<Vec<_>>());
+        let read = log.read_after("alpha", 0).unwrap();
+        let bodies: Vec<_> = read.into_iter().map(|event| event.body).collect();
+        assert_eq!(bodies, (1..=30).map(|n| json!(n)).collect::<Vec<_>>());
     }
 
     pub fn a_read_resumes_after_its_cursor(make: Make) {
@@ -1248,6 +1309,7 @@ macro_rules! herd_log_conformance {
         $crate::herd_log::herd_log_conformance!(
             @checks $make, $run;
             each_herd_numbers_its_events_from_1_with_no_gaps,
+            writes_sent_together_land_in_their_order_and_once,
             a_read_resumes_after_its_cursor,
             a_cursor_past_the_last_event_is_refused,
             a_repeated_write_id_applies_once,

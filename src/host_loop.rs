@@ -7,6 +7,7 @@
 mod both_jobs;
 pub mod mirror;
 pub mod outbox;
+pub mod pace;
 pub mod requests;
 #[cfg(all(test, unix))]
 mod shared_answers;

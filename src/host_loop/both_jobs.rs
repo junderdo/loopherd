@@ -9,11 +9,14 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::bail;
 use serde_json::{Value, json};
 
+use super::mirror::Mirror;
 use super::requests::{People, Requests, Writer};
 use super::{HostLoop, Job, MembersHost, run_jobs};
 use crate::authority::{Authority, EmbeddedAuthority};
 use crate::herd::Paths;
-use crate::herd_log::{Follow, Followed, HerdLog, InProcessLog, LogError};
+use crate::herd_log::{
+    Appended, Batches, Event, Follow, Followed, HerdLog, InProcessLog, LogError, Snapshot, Write,
+};
 use crate::herdr::events::Subscription;
 use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
 use crate::joined::{Dirs, Follows, Members};
@@ -41,6 +44,60 @@ struct Laptop {
     herdr: FakeHerdr,
     subscriber: FakeSubscriber,
     follows: Arc<Mutex<Opened>>,
+    hasty: Hasty,
+}
+
+/// Which writes sent in batches the log refuses as too fast, by how many of
+/// them came before, taking those behind them.
+#[derive(Default)]
+struct Hasty {
+    refuses: Mutex<BTreeSet<usize>>,
+    batched: AtomicUsize,
+}
+
+/// A [`Laptop`]'s log, as `loopherd host` sends to it.
+struct Sent<'a>(&'a InProcessLog, &'a Hasty);
+
+struct Batched<'a>(&'a Sent<'a>, &'a str);
+
+impl Batches for Batched<'_> {
+    fn append(&mut self, writes: &[Write]) -> Vec<Result<Appended, LogError>> {
+        let Batched(Sent(log, hasty), herd) = self;
+        let take = |write: &Write| {
+            let before = hasty.batched.fetch_add(1, Ordering::SeqCst);
+            match hasty.refuses.lock().unwrap().remove(&before) {
+                true => Err(crate::test_fakes::too_fast()),
+                false => log.append(herd, &write.id, write.body.clone()),
+            }
+        };
+        writes.iter().map(take).collect()
+    }
+}
+
+impl HerdLog for Sent<'_> {
+    fn append(&self, herd: &str, write_id: &str, body: Value) -> Result<Appended, LogError> {
+        self.0.append(herd, write_id, body)
+    }
+
+    fn batches<'a>(&'a self, herd: &'a str) -> Box<dyn Batches + 'a> {
+        Box::new(Batched(self, herd))
+    }
+
+    fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
+        self.0.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<Snapshot, LogError> {
+        self.0.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, LogError> {
+        self.0.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), LogError> {
+        self.0.compact(herd, through)
+    }
 }
 
 /// The follows both jobs opened, each as its job and herd.
@@ -97,6 +154,7 @@ impl Laptop {
             herdr,
             subscriber: FakeSubscriber::default(),
             follows: Arc::default(),
+            hasty: Hasty::default(),
         }
     }
 
@@ -161,9 +219,10 @@ impl Laptop {
         let paths = Paths::under(dir);
         let places = self.places();
         let watch = SharedWatch::new(self.subscriber.clone());
+        let sent = Sent(&self.log, &self.hasty);
         let publish = |stop: &Arc<AtomicBool>| {
             let host = HostLoop {
-                log: &*self.log,
+                log: &sent,
                 hosting: Some(self.follows_of("publishing")),
                 label: Writer::Device("laptop".into()),
                 desk: crate::test_fakes::desk(
@@ -561,4 +620,171 @@ fn a_herd_taken_off_the_list_is_let_go_of_while_another_goes_on_being_published(
             .ever
             .contains(&"publishing zeta".into())
     );
+}
+
+#[test]
+fn a_herd_a_command_is_sending_is_hosted_meanwhile_and_the_others_are_published_and_answered() {
+    let laptop = Laptop::new();
+    let config = laptop.root.path().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}mine = true\n")).unwrap();
+    // As `herd share` has it once the first event landed.
+    let sending = laptop.sharing().sending("mine").unwrap();
+    let defined = json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+    laptop
+        .log
+        .append("mine", "laptop-adopt-1", defined)
+        .unwrap();
+    laptop.host_until("both hosted, and the other published", || {
+        let follows = laptop.follows.lock().unwrap();
+        // A runner that kept no place yet skips what was asked before it came.
+        let hosted = |herd: &str| {
+            follows.now.contains(&format!("publishing {herd}"))
+                && laptop.places().join(format!("{herd}.json")).exists()
+        };
+        hosted("mine") && hosted("zeta") && laptop.count("zeta", "ledger.member_set", "z-1") == 1
+    });
+
+    let asked = [
+        ("zeta", laptop.ask("zeta", "z-1", "one", None)),
+        ("mine", laptop.ask("mine", "my-1", "two", None)),
+    ];
+    laptop.host_until("requests to both answered", || {
+        let answered = |(herd, seq): &(&str, u64)| !laptop.answers(herd, *seq).is_empty();
+        asked.iter().all(answered)
+    });
+    for (herd, seq) in asked {
+        assert_eq!(laptop.answers(herd, seq), [0], "{herd}");
+    }
+    let sent = laptop.count("mine", "ledger.member_set", "my-1");
+    assert_eq!(sent, 0, "the host sent what the command is to send");
+
+    drop(sending);
+    laptop.host_until("the rest sent once the command is done", || {
+        laptop.count("mine", "ledger.member_set", "my-1") == 1
+    });
+}
+
+/// Once an event refused partway through a batch has others land twice, the
+/// requests around them still run once each, and a member's entries that its
+/// own machine sends again, as the log seemed to lack them, are added once.
+#[test]
+fn nothing_is_acted_on_twice_for_what_lands_twice_behind_a_refused_event_of_the_hosts() {
+    assert_acted_on_once(false);
+}
+
+#[test]
+fn nothing_is_acted_on_twice_for_what_lands_twice_behind_a_refused_event_of_a_share() {
+    assert_acted_on_once(true);
+}
+
+/// With `zeta` sent by a command, or else by the host itself.
+fn assert_acted_on_once(by_command: bool) {
+    for shared in ["true", "\"2026-12-01T00:00:00Z\""] {
+        let laptop = Laptop::new();
+        let config = laptop.root.path().join("config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text.replace("true", shared)).unwrap();
+        let entry = |n: usize| {
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + n as u64);
+            let body = match n % 3 {
+                0 => Body::report(Kind::Question, &format!("which {n}?")),
+                1 => Body::Answered {},
+                _ => Body::report(Kind::Done, &format!("did {n}")),
+            };
+            Entry::new(at, body)
+        };
+        let stores = EmbeddedAuthority::at(laptop.root.path());
+        for n in 0..9 {
+            stores.mailboxes().append("z-1", &entry(n)).unwrap();
+        }
+        // The tower's member's, as the tower sends them.
+        let from_tower = |index: usize, id: &str| {
+            let body = json!({
+                "kind": "request", "verb": "mailbox_append", "member": "z-2", "index": index,
+                "entry": entry(index), "host": "laptop", "actor": {"device": "tower"},
+            });
+            laptop.log.append("zeta", id, body).unwrap()
+        };
+        let host_as_it_goes_up = |what: &str, holds: &dyn Fn() -> bool| {
+            let (root, sharing) = (laptop.root.path(), laptop.sharing());
+            let sent = Sent(&laptop.log, &laptop.hasty);
+            // Taken before the host looks, so that it leaves the herd to the command.
+            let sending = by_command.then(|| sharing.sending("zeta").unwrap());
+            std::thread::scope(|scope| {
+                let command = sending.map(|sending| {
+                    scope.spawn(move || {
+                        let share = sharing.now().unwrap()["zeta"];
+                        let stores = EmbeddedAuthority::at(root);
+                        let device = Writer::Device("laptop".into());
+                        let mirror = Mirror::new(&stores, &sent, root, device);
+                        let mirror = mirror.sharing(Some(sharing));
+                        mirror.publish("zeta", share, None, 6).unwrap();
+                        drop(sending);
+                    })
+                });
+                laptop.host_until(what, holds);
+                if let Some(command) = command {
+                    command.join().unwrap();
+                }
+            });
+        };
+        // The herd, z-1's record, and its entries: the fourth is refused.
+        laptop.hasty.refuses.lock().unwrap().insert(5);
+        host_as_it_goes_up("published, and its place kept", &|| {
+            laptop.count("zeta", "mailbox.appended", "z-1") >= 9
+                && laptop.places().join("zeta.json").exists()
+        });
+        let asked = laptop.ask("zeta", "z-1", "one", None);
+        let sent: Vec<Appended> = (0..9)
+            .map(|n| from_tower(n, &format!("tower-a-{n}")))
+            .collect();
+        let answered = |sent: &[Appended]| {
+            sent.iter().all(|sent| match sent {
+                Appended::New(seq) | Appended::Duplicate(seq) => {
+                    laptop.answers("zeta", *seq) == [0]
+                }
+            })
+        };
+        laptop.host_until("its entries taken", || {
+            answered(&sent) && !laptop.answers("zeta", asked).is_empty()
+        });
+        // And one of the tower's, as what it sent goes up.
+        for n in 9..18 {
+            stores.mailboxes().append("z-1", &entry(n)).unwrap();
+        }
+        let batched = laptop.hasty.batched.load(Ordering::SeqCst);
+        laptop.hasty.refuses.lock().unwrap().insert(batched + 3);
+        let asked_again = laptop.ask("zeta", "z-1", "two", None);
+        let again: Vec<Appended> = (3..9)
+            .map(|n| from_tower(n, &format!("tower-b-{n}")))
+            .collect();
+        let held = |member: &str| {
+            let state = laptop.log.snapshot("zeta").unwrap().state;
+            state["mailboxes"][member].as_array().map_or(0, Vec::len)
+        };
+        host_as_it_goes_up("all of it up", &|| {
+            answered(&again)
+                && !laptop.answers("zeta", asked_again).is_empty()
+                && held("z-1") == 18
+                && held("z-2") == 9
+        });
+
+        assert!(laptop.hasty.refuses.lock().unwrap().is_empty());
+        let twice = laptop.count("zeta", "mailbox.appended", "z-1") - 18;
+        assert!(twice > 0, "{shared}: nothing landed twice");
+        for seq in [asked, asked_again] {
+            assert_eq!(laptop.answers("zeta", seq), [0], "{shared}");
+        }
+        let told = ["one", "two"].map(|text| ("z-1".to_string(), text.to_string()));
+        assert_eq!(laptop.herdr.prompts(), told, "{shared}");
+        for (member, count) in [("z-1", 18), ("z-2", 9)] {
+            let (entries, _) = stores.mailboxes().history(member).unwrap();
+            let whole: Vec<Entry> = (0..count).map(entry).collect();
+            assert_eq!(entries, whole, "{shared}: {member}'s own mailbox");
+            let state = laptop.log.snapshot("zeta").unwrap().state;
+            let whole = serde_json::to_value(whole).unwrap();
+            assert_eq!(state["mailboxes"][member], whole, "{shared}: {member}'s");
+        }
+    }
 }

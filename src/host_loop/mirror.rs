@@ -13,9 +13,10 @@ use serde_json::{Value, json};
 
 use crate::authority::Authority;
 use crate::config::Share;
-use crate::herd_log::{HerdLog, LogError};
+use crate::herd_log::{Batches, HerdLog, LogError, Write};
 use crate::herd_state::{self, MailboxCache, Observer};
 use crate::herdr::{Agent, AgentStatus, Herdr};
+use crate::host_loop::pace::{Clock, LARGEST_BATCH, Pace, SystemClock, next_batch};
 use crate::host_loop::requests::{
     LastPublishers, Writer, cant_tell, may_not_have_landed, rate_limited_wait,
 };
@@ -69,7 +70,10 @@ pub(super) fn pass_with_pushes(
     }
     let agents = pushed.read(herdr, mirror.authority.ledger());
     let mut pass = mirror.pass(agents.as_deref());
-    let watched = pushed.passed(std::mem::take(&mut pass.panes), pass.failed.is_empty());
+    let mut watched = pushed.passed(std::mem::take(&mut pass.panes), pass.failed.is_empty());
+    if !pass.behind.is_empty() {
+        watched = pushed.failed(std::mem::take(&mut pass.behind));
+    }
     (pass, watched)
 }
 
@@ -175,8 +179,8 @@ impl PushedAgents {
         self.show(synced)
     }
 
-    /// Takes the panes in `found`, of herds a pass failed for: they are
-    /// subscribed to, but herdr's answer doesn't count as applied to them.
+    /// Takes the panes in `found`, of herds a pass failed for or sent only
+    /// some of: they are subscribed to, but herdr's answer doesn't count as applied to them.
     pub(super) fn failed(&mut self, found: BTreeMap<String, Vec<String>>) -> Vec<String> {
         self.show(found)
     }
@@ -203,12 +207,23 @@ pub struct Mirror<'a> {
     mailboxes: RefCell<MailboxCache>,
     /// The herds this machine shares, the only ones published; `None` publishes every one.
     sharing: Option<Sharing>,
-    /// How many events were sent, each landed or possibly landed.
-    sent: Cell<u64>,
+    /// How many events landed, and how many that is out of once those known of now have.
+    landed: Cell<usize>,
+    of: Cell<usize>,
+    /// Whether an event sent got no answer, so that it may have landed.
+    unsure: Cell<bool>,
+    unsettled: RefCell<BTreeMap<String, Unsettled>>,
+    /// The herds whose first publish began here and isn't over.
+    arriving: RefCell<BTreeSet<String>>,
     /// [`Sharing::publishing`], while a command publishes through this.
     held: RefCell<Option<Lock>>,
-    /// Whether that was let go of for a while, so `loopherd host` may have published meanwhile.
-    gave_way: Cell<bool>,
+    /// When a command that sends a whole herd may send more; `None` never waits.
+    pace: Option<RefCell<Pace>>,
+    clock: &'a dyn Clock,
+    /// Told how many events landed, of how many, at the start and after each batch.
+    progress: Option<&'a dyn Fn(usize, usize)>,
+    /// The herds a command here was seen sending, each with its log's cursor then.
+    sent_by_command: RefCell<BTreeMap<String, u64>>,
     loops: Arc<Loops>,
     loop_lines: LoopLines,
     pane_sessions: PaneSessions,
@@ -308,7 +323,9 @@ pub struct Published {
 pub struct Pass {
     /// The panes of each herd's unretired members, for the herds brought in step.
     pub panes: BTreeMap<String, Vec<String>>,
-    /// The herds brought in step that are this host's.
+    /// As `panes`, for the herds this pass sent as much of as one pass does, and not all.
+    pub behind: BTreeMap<String, Vec<String>>,
+    /// The herds brought in step, or on their way there, that are this host's.
     pub published: Vec<Published>,
     /// Each herd that couldn't be brought in step, and why.
     pub failed: Vec<String>,
@@ -333,9 +350,16 @@ impl<'a> Mirror<'a> {
             publishers: LastPublishers::default(),
             mailboxes: RefCell::default(),
             sharing: None,
-            sent: Cell::new(0),
+            landed: Cell::new(0),
+            of: Cell::new(0),
+            unsure: Cell::new(false),
+            unsettled: RefCell::default(),
+            arriving: RefCell::default(),
             held: RefCell::default(),
-            gave_way: Cell::new(false),
+            pace: None,
+            clock: &SystemClock,
+            progress: None,
+            sent_by_command: RefCell::default(),
             loops: Arc::default(),
             loop_lines: LoopLines::default(),
             pane_sessions: PaneSessions::default(),
@@ -346,6 +370,22 @@ impl<'a> Mirror<'a> {
     /// Reads who publishes each herd on from where `publishers` did.
     pub fn knowing(self, publishers: LastPublishers) -> Self {
         Mirror { publishers, ..self }
+    }
+
+    /// Waits between batches as `pace` says, by `clock`.
+    pub fn paced(self, pace: Pace, clock: &'a dyn Clock) -> Self {
+        let pace = Some(RefCell::new(pace));
+        Mirror {
+            pace,
+            clock,
+            ..self
+        }
+    }
+
+    /// Tells `progress` how many events landed, of how many.
+    pub fn reporting(self, progress: &'a dyn Fn(usize, usize)) -> Self {
+        let progress = Some(progress);
+        Mirror { progress, ..self }
     }
 
     /// Publishes what `shepherds` finds the herds' shepherds do.
@@ -489,18 +529,63 @@ impl<'a> Mirror<'a> {
             let share = shares.get(&herd).copied();
             pass.shared = listed(shares);
             let Some(share) = share else {
+                self.sent_by_command.borrow_mut().remove(&herd);
                 continue;
             };
-            match self.sync_shared(&observer, &herd, share, agents) {
-                Ok(Some(Synced { panes, cursor, .. })) => {
-                    pass.panes.insert(herd.clone(), panes);
-                    pass.published.push(Published { herd, cursor });
-                }
+            match self.pass_one(sharing, &observer, &herd, share, agents, pass) {
+                Ok(Some(cursor)) => pass.published.push(Published { herd, cursor }),
                 Ok(None) => {}
                 Err(e) => pass.failed.push(format!("{herd}: {e:#}")),
             }
         }
         Ok(())
+    }
+
+    /// Brings `herd` in step as far as one pass does, and returns its log's
+    /// cursor; `None` where there is nothing of it to host. One that a command
+    /// here is sending is left to that, and hosted once its log holds it.
+    fn pass_one(
+        &self,
+        sharing: &Sharing,
+        observer: &Observer,
+        herd: &str,
+        share: Share,
+        agents: Option<&[Agent]>,
+        pass: &mut Pass,
+    ) -> Result<Option<u64>> {
+        // No other process writes the log this machine's own `serve` holds.
+        let (_sending, most) = match sharing.serving {
+            Some(_) => (None, usize::MAX),
+            None => match sharing.try_sending(herd)? {
+                Some(sending) => (Some(sending), LARGEST_BATCH),
+                None => return self.hosted_meanwhile(herd),
+            },
+        };
+        self.sent_by_command.borrow_mut().remove(herd);
+        let Some(synced) = self.sync_shared(observer, herd, share, agents, most)? else {
+            return Ok(None);
+        };
+        let panes = match synced.left {
+            0 => &mut pass.panes,
+            _ => &mut pass.behind,
+        };
+        panes.insert(herd.into(), synced.panes);
+        Ok(Some(synced.cursor))
+    }
+
+    /// The cursor `herd`'s log had when a command here was first seen sending
+    /// it; `None` until it holds the herd, as this machine's.
+    fn hosted_meanwhile(&self, herd: &str) -> Result<Option<u64>> {
+        if let Some(cursor) = self.sent_by_command.borrow().get(herd) {
+            return Ok(Some(*cursor));
+        }
+        let (folded, cursor) = self.folded(herd)?;
+        if folded["herd"].is_null() || self.published_elsewhere(herd, &folded)?.is_some() {
+            return Ok(None);
+        }
+        let mut sent = self.sent_by_command.borrow_mut();
+        sent.insert(herd.into(), cursor);
+        Ok(Some(cursor))
     }
 
     /// Publishes that each herd of this machine's own `serve` that `defined`
@@ -521,7 +606,7 @@ impl<'a> Mirror<'a> {
     }
 
     /// Keeps `loopherd host` from publishing until this drops, but for the
-    /// waits of [`Mirror::publish`] and [`Mirror::publish_removed`].
+    /// waits of [`Mirror::publish_removed`].
     pub fn hold(&self) -> Result<()> {
         if let Some(sharing) = &self.sharing {
             *self.held.borrow_mut() = Some(sharing.publishing()?);
@@ -529,26 +614,20 @@ impl<'a> Mirror<'a> {
         Ok(())
     }
 
-    /// Whether `loopherd host` could publish since [`Mirror::hold`].
-    pub fn gave_way(&self) -> bool {
-        self.gave_way.get()
-    }
-
     /// Waits `wait`, letting `loopherd host` publish its other herds meanwhile.
     fn give_way(&self, wait: Duration) -> Result<()> {
         let held = self.held.take();
         let holds = held.is_some();
         drop(held);
-        std::thread::sleep(wait);
-        if holds {
-            self.gave_way.set(true);
-            self.hold()?;
+        self.clock.sleep(wait);
+        match holds {
+            true => self.hold(),
+            false => Ok(()),
         }
-        Ok(())
     }
 
     /// Publishes shared herd `herd` until its log holds it whole, waiting out
-    /// each `rate_limited`, for a caller that called [`Mirror::hold`].
+    /// each `rate_limited`, for a caller that holds [`Sharing::sending`].
     /// Gives up once `tries` tries in a row failed otherwise.
     pub fn publish(
         &self,
@@ -559,7 +638,7 @@ impl<'a> Mirror<'a> {
     ) -> Result<()> {
         self.retrying(tries, || {
             let observer = Observer::new(self.authority, self.home)?;
-            match self.sync_shared(&observer, herd, share, agents)? {
+            match self.sync_shared(&observer, herd, share, agents, usize::MAX)? {
                 None => Err(anyhow!("herd {herd} is no longer defined here")),
                 // What changed meanwhile goes with the next.
                 Some(synced) => Ok(synced.appended == 0),
@@ -568,11 +647,11 @@ impl<'a> Mirror<'a> {
     }
 
     /// Runs `step` until it is done, going on past a failure that may clear
-    /// until `tries` in a row sent nothing.
+    /// until `tries` in a row had nothing land.
     fn retrying(&self, tries: u32, step: impl Fn() -> Result<bool>) -> Result<()> {
         let mut failed = 0;
         loop {
-            let sent = self.sent.get();
+            let landed = self.landed.get();
             let error = match step() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
@@ -584,27 +663,26 @@ impl<'a> Mirror<'a> {
             if let Some(LogError::RateLimited { retry_after_ms, .. }) = error.downcast_ref()
                 && let Some(wait) = rate_limited_wait(*retry_after_ms)
             {
-                // The log is read again after it, as the host may have written there.
                 self.give_way(wait)?;
                 continue;
             }
             let clears = error.downcast_ref().is_some_and(|e: &LogError| {
                 may_not_have_landed(e) || matches!(e, LogError::WriteIdReused(_))
             });
-            if self.sent.get() > sent + 1 {
+            if self.landed.get() > landed {
                 failed = 0;
             }
             failed += 1;
             if !clears || failed >= tries {
                 return Err(error);
             }
-            std::thread::sleep(Duration::from_millis(250) * failed);
+            self.clock.sleep(Duration::from_millis(250) * failed);
         }
     }
 
-    /// How many events this mirror sent, counting one whose sending got no answer.
-    pub fn sent(&self) -> u64 {
-        self.sent.get()
+    /// Whether anything this mirror sent landed, or may have.
+    pub fn may_have_sent(&self) -> bool {
+        self.landed.get() > 0 || self.unsure.get()
     }
 
     /// The events that would bring `herd`'s log, holding `folded`, in step, as
@@ -641,16 +719,17 @@ impl<'a> Mirror<'a> {
         Ok((observed, panes, left))
     }
 
-    /// Brings shared herd `herd`'s log in step; `None` for one no longer
-    /// defined here, whose removal is the command's that removes it, or, on the
-    /// old `[authority] url`, for one its log says was removed. Fails on
-    /// a herd another publishes, unless that one removed it.
+    /// Brings shared herd `herd`'s log in step, or `most` events nearer to it;
+    /// `None` for one no longer defined here, whose removal is the command's
+    /// that removes it, or, on the old `[authority] url`, for one its log says
+    /// was removed. Fails on a herd another publishes, unless that one removed it.
     fn sync_shared(
         &self,
         observer: &Observer,
         herd: &str,
         share: Share,
         agents: Option<&[Agent]>,
+        most: usize,
     ) -> Result<Option<Synced>> {
         let (mut folded, head) = self.folded(herd)?;
         self.pane_sessions.recall(herd, &mut folded);
@@ -673,12 +752,14 @@ impl<'a> Mirror<'a> {
         if observed["herd"].is_null() {
             return Ok(None);
         }
-        let appended = self.append(herd, head, herd_state::diff(&folded, &observed))?;
+        let changes = herd_state::diff(&folded, &observed);
+        let (appended, left) = self.append(herd, head, &folded, changes, most)?;
         self.tell_shepherd(herd, &folded, agents, &mut panes)?;
         Ok(Some(Synced {
             panes,
             cursor: head,
             appended,
+            left,
         }))
     }
 
@@ -712,35 +793,142 @@ impl<'a> Mirror<'a> {
         }
     }
 
-    /// Appends `bodies` to `herd`'s log, whose last event is `head`; returns
-    /// how many there were. Stops once `config.toml` no longer publishes it.
-    fn append(&self, herd: &str, head: u64, bodies: Vec<Value>) -> Result<usize> {
-        let prefix = if head == 0 { "adopt" } else { "sync" };
+    /// Appends `bodies`, or the first `most` of them, to `herd`'s log, whose
+    /// last event is `head` and which holds `folded`; returns how many it
+    /// appended, and how many are left. Stops once `config.toml` no longer
+    /// publishes it. All of a first publish goes under `adopt-<n>`, however
+    /// many passes it takes, so that a reader can tell when it is over.
+    fn append(
+        &self,
+        herd: &str,
+        head: u64,
+        folded: &Value,
+        bodies: Vec<Value>,
+        most: usize,
+    ) -> Result<(usize, usize)> {
+        if head == 0 {
+            self.arriving.borrow_mut().insert(herd.into());
+        }
+        let prefix = match self.arriving.borrow().contains(herd) {
+            true => "adopt",
+            false => "sync",
+        };
+        let (appended, left) = self.append_as(prefix, herd, head, folded, bodies, most)?;
+        if left == 0 {
+            self.arriving.borrow_mut().remove(herd);
+        }
+        Ok((appended, left))
+    }
+
+    /// As [`Mirror::append`], under write IDs of `prefix`.
+    fn append_as(
+        &self,
+        prefix: &str,
+        herd: &str,
+        head: u64,
+        folded: &Value,
+        bodies: Vec<Value>,
+        most: usize,
+    ) -> Result<(usize, usize)> {
         let bodies = self.loop_lines.cut(herd, head == 0, bodies);
-        let count = bodies.len();
+        let left = bodies.len().saturating_sub(most);
+        self.of.set(self.landed.get() + bodies.len());
+        self.tell_progress();
+        if bodies.is_empty() {
+            return Ok((0, 0));
+        }
+        let bodies: Vec<Value> = bodies.into_iter().take(most).collect();
+        let mut order = herd_state::Order::of(folded);
+        let alone: Vec<bool> = bodies.iter().map(|body| order.alone(body)).collect();
         let lines: Vec<Value> = bodies.iter().filter(|b| is_loop_line(b)).cloned().collect();
-        for (n, body) in (head + 1..).zip(bodies) {
-            let id = self.writer.id(&format!("{prefix}-{n}"));
-            let body = as_host(body);
-            self.check(herd)?;
-            let appended = self.log.append(herd, &id, body.clone());
-            let landed = match &appended {
-                Ok(_) => true,
-                Err(e) => may_not_have_landed(e),
+        let name = |n: u64| self.writer.id(&format!("{prefix}-{n}"));
+        let (writes, numbered) = {
+            let mut unsettled = self.unsettled.borrow_mut();
+            let unsettled = unsettled.entry(herd.into()).or_default();
+            unsettled.forget_landed(folded);
+            unsettled.name(head, bodies.into_iter().map(as_host), name)
+        };
+        let mut batches = self.log.batches(herd);
+        let mut sent = 0;
+        while sent < writes.len() {
+            let together = match sent {
+                // Until the first landed, the herd may have no log, or be another's.
+                0 => 1,
+                _ => herd_state::together(&alone[sent..]).min(LARGEST_BATCH),
             };
-            self.sent.set(self.sent.get() + u64::from(landed));
-            match appended {
+            let batch = &writes[sent..][..next_batch(&writes[sent..], together)];
+            if !self.send(herd, &mut *batches, batch, &numbered[sent..])? {
                 // They come last, so nothing else is held back.
-                Err(e) if self.loop_lines.refuses(&body, &e) => return Ok(count - lines.len()),
-                appended => drop(appended.map_err(|e| anyhow!(e))?),
+                return Ok((writes.len() - lines.len(), left));
             }
-            self.pane_sessions.sent(herd, &body);
+            sent += batch.len();
         }
         if !lines.is_empty() {
             let mut sent = self.loop_lines.sent.borrow_mut();
             sent.entry(herd.to_string()).or_default().extend(lines);
         }
-        Ok(count)
+        Ok((writes.len(), left))
+    }
+
+    /// Sends `batch` together, once the pace allows it, its write IDs numbered
+    /// as [`Unsettled::name`] says; `false` when the authority doesn't know the
+    /// loop lines in it, which nothing follows.
+    fn send(
+        &self,
+        herd: &str,
+        batches: &mut dyn Batches,
+        batch: &[Write],
+        numbered: &[u64],
+    ) -> Result<bool> {
+        if let Some(pace) = &self.pace {
+            let wait = pace.borrow_mut().next(batch.len(), self.clock.now());
+            if !wait.is_zero() {
+                self.give_way(wait)?;
+            }
+        }
+        self.check(herd)?;
+        let answers = batches.append(batch);
+        let passed = numbered[..answers.len()].last().copied();
+        let (mut again, mut failed) = (vec![], None);
+        for (write, answer) in batch.iter().zip(answers) {
+            let Err(e) = answer else {
+                self.landed.set(self.landed.get() + 1);
+                self.pane_sessions.sent(herd, &write.body);
+                continue;
+            };
+            let unsure = may_not_have_landed(&e);
+            self.unsure.set(self.unsure.get() || unsure);
+            if unsure || matches!(e, LogError::RateLimited { .. }) {
+                again.push(write.clone());
+            }
+            failed = failed.or(Some((write, e)));
+        }
+        self.tell_progress();
+        let mut unsettled = self.unsettled.borrow_mut();
+        let unsettled = unsettled.entry(herd.into()).or_default();
+        unsettled.writes.retain(|write| !batch.contains(write));
+        unsettled.writes.extend(again);
+        unsettled.passed = passed.unwrap_or(unsettled.passed);
+        let Some((write, error)) = failed else {
+            return Ok(true);
+        };
+        if let LogError::WriteIdReused(_) = error {
+            // One before this took numbers past the log's last event, a batch's at most.
+            unsettled.passed += LARGEST_BATCH as u64;
+        }
+        if self.loop_lines.refuses(&write.body, &error) {
+            return Ok(false);
+        }
+        if let (LogError::RateLimited { .. }, Some(pace)) = (&error, &self.pace) {
+            pace.borrow_mut().refused(self.clock.now());
+        }
+        Err(anyhow!(error))
+    }
+
+    fn tell_progress(&self) {
+        if let Some(progress) = self.progress {
+            progress(self.landed.get(), self.of.get());
+        }
     }
 
     /// Publishes `herd` removed, with all it held, for a caller that called
@@ -763,7 +951,7 @@ impl<'a> Mirror<'a> {
             if self.publishers.may_have_moved(herd) {
                 return Err(cant_tell(herd));
             }
-            self.append(herd, head, left)?;
+            self.append(herd, head, &folded, left, usize::MAX)?;
             Ok(true)
         })
     }
@@ -783,9 +971,63 @@ impl<'a> Mirror<'a> {
         let mut panes = add_panes(&mut observed, &folded, agents, here);
         self.add_loop(herd, &mut observed, &folded);
         let changes = herd_state::diff(&folded, &observed);
-        self.append(herd, head, changes)?;
+        self.append(herd, head, &folded, changes, usize::MAX)?;
         self.tell_shepherd(herd, &folded, agents, &mut panes)?;
         Ok((panes, head))
+    }
+}
+
+/// What a herd's last writes leave open, so that the next neither repeat an
+/// event nor take a write ID that another has.
+#[derive(Default)]
+struct Unsettled {
+    /// Those that got no answer, which may have landed or do so yet, and those
+    /// refused for now.
+    writes: Vec<Write>,
+    /// The highest number a write ID was sent with, which may be past the log's last event.
+    passed: u64,
+}
+
+impl Unsettled {
+    /// Forgets the mailbox entries that `folded`, the log's state, holds: they
+    /// landed unanswered, and one put there again is another write.
+    fn forget_landed(&mut self, folded: &Value) {
+        self.writes.retain(|Write { body, .. }| {
+            let held = body["member"].as_str().map(|m| &folded["mailboxes"][m]);
+            let held = held.and_then(Value::as_array);
+            body["kind"] != "mailbox.appended"
+                || held.is_none_or(|held| !held.contains(&body["entry"]))
+        });
+    }
+
+    /// Gives each of `bodies`, what a log whose last event is `head` lacks, the
+    /// write ID it is to be sent again under, or the next that `name` makes of a
+    /// number. Also returns, for each, the highest number used up to it.
+    fn name(
+        &mut self,
+        head: u64,
+        bodies: impl Iterator<Item = Value>,
+        name: impl Fn(u64) -> String,
+    ) -> (Vec<Write>, Vec<u64>) {
+        let mut passed = head.max(self.passed);
+        // One the log no longer lacks landed, or is out of date.
+        let mut sent = std::mem::take(&mut self.writes);
+        let named = bodies.map(|body| {
+            let write = match sent.iter().position(|write| write.body == body) {
+                Some(at) => {
+                    let write = sent.remove(at);
+                    self.writes.push(write.clone());
+                    write
+                }
+                None => {
+                    passed += 1;
+                    let id = name(passed);
+                    Write { id, body }
+                }
+            };
+            (write, passed)
+        });
+        named.unzip()
     }
 }
 
@@ -795,6 +1037,8 @@ struct Synced {
     /// The log's last event before it.
     cursor: u64,
     appended: usize,
+    /// How many events it still lacks.
+    left: usize,
 }
 
 /// `body` as the publisher sends it, its actor the host.
@@ -2858,6 +3102,42 @@ mod tests {
         assert_eq!(log.tried_ids().first().unwrap(), "laptop-adopt-1");
     }
 
+    /// So a watch elsewhere can tell when it is over (D563).
+    #[test]
+    fn all_of_a_first_publish_is_named_so_however_many_passes_of_the_host_it_takes() {
+        for refused in [None, Some(0), Some(1), Some(33), Some(40)] {
+            let laptop = Laptop::sharing("alpha = true");
+            laptop.record(json!({"name": "live"}));
+            let say = |n: usize| laptop.say("live", &format!("2026-12-17T10:00:{n:02}Z"), "did it");
+            (0..50).for_each(say);
+            let far = crate::test_fakes::FarLog::refusing(refused, &crate::test_fakes::too_fast());
+            let host = laptop.mirror_to(&far);
+            let pass_until_up = || {
+                let count = || far.inner.inner.snapshot("alpha").map_or(0, |s| s.cursor);
+                let (mut passes, mut before) = (1, u64::MAX);
+                while !host.pass(None).failed.is_empty() || before != count() {
+                    (before, passes) = (count(), passes + 1);
+                    assert!(passes < 20, "{refused:?}");
+                }
+                passes
+            };
+
+            assert!(pass_until_up() > 3, "{refused:?}");
+            let first = events_in(&far.inner.inner);
+            assert!(first.len() >= 52, "{refused:?}");
+            for (id, _) in &first {
+                assert!(super::super::requests::adopts(id), "{refused:?}: {id}");
+            }
+
+            say(50);
+            pass_until_up();
+            let all = events_in(&far.inner.inner);
+            assert_eq!(all.len(), first.len() + 1, "{refused:?}");
+            let (id, _) = all.last().unwrap();
+            assert!(id.starts_with("laptop-sync-"), "{refused:?}: {id}");
+        }
+    }
+
     #[test]
     fn publishing_one_herd_gives_up_at_once_on_a_refusal_having_sent_nothing() {
         let laptop = Laptop::sharing("alpha = true");
@@ -2872,7 +3152,8 @@ mod tests {
         let error = mirror.publish("alpha", Share::Whole, None, 3).unwrap_err();
 
         assert!(format!("{error:#}").contains("20 herds"), "{error:#}");
-        assert_eq!((mirror.sent(), log.tried_ids().len()), (0, 1));
+        assert!(!mirror.may_have_sent());
+        assert_eq!(log.tried_ids().len(), 1);
     }
 
     #[test]
@@ -2997,5 +3278,111 @@ mod tests {
         laptop.say("x", "2026-12-21T12:00:00Z", "last");
         mirror.pass(None);
         assert_eq!(laptop.texts("x"), ["last"]);
+    }
+
+    #[test]
+    fn a_pass_sends_only_so_much_of_a_herd_far_behind_and_later_ones_send_the_rest_in_order() {
+        let laptop = Laptop::sharing("alpha = true\nbeta = true");
+        laptop.define("beta");
+        laptop.record(json!({"name": "live"}));
+        let said: Vec<String> = (0..45).map(|n| n.to_string()).collect();
+        for text in &said {
+            laptop.say("live", "2026-12-17T10:00:00Z", text);
+        }
+        let mirror = laptop.mirror();
+
+        for (sent, behind) in [(20, true), (40, true), (47, false), (47, false)] {
+            let pass = mirror.pass(None);
+            assert_eq!(pass.failed, Vec::<String>::new());
+            assert_eq!(events_in(&laptop.log).len(), sent);
+            assert_eq!(pass.behind.contains_key("alpha"), behind, "{sent}");
+            assert_eq!(pass.panes.contains_key("alpha"), !behind, "{sent}");
+            assert!(pass.panes.contains_key("beta"));
+            let published: Vec<&str> = pass.published.iter().map(|p| &*p.herd).collect();
+            assert_eq!(published, ["alpha", "beta"]);
+        }
+        assert_eq!(laptop.texts("live"), said);
+    }
+
+    #[test]
+    fn a_push_during_a_pass_that_sent_only_some_of_a_herd_is_applied_once_it_sent_the_rest() {
+        use crate::herdr::fake::FakeHerdr;
+        let laptop = Laptop::sharing("alpha = true");
+        laptop.record(json!({"name": "ann", "pane_id": "w1:p3"}));
+        for n in 0..25 {
+            laptop.say("ann", "2026-12-17T10:00:00Z", &n.to_string());
+        }
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), None, "w1:p3");
+        herdr.set_status("ann", AgentStatus::Working);
+        let mirror = laptop.mirror();
+        let mut pushed = PushedAgents::default();
+        for pass in 1..=3 {
+            let (_, watched) = pass_with_pushes(&mirror, &herdr, &mut pushed);
+            assert_eq!(watched, ["w1:p3"], "pass {pass}");
+        }
+        assert_eq!(laptop.state("alpha")["panes"]["ann"], "working");
+    }
+
+    #[test]
+    fn what_got_no_answer_is_sent_again_under_its_id_unless_another_sent_it_meanwhile() {
+        for sent_meanwhile in [false, true] {
+            let laptop = Laptop::sharing("alpha = true");
+            laptop.record(json!({"name": "live"}));
+            let log = crate::test_fakes::RefusingLog::folding(crate::herd_state::fold, []);
+            log.refuse_after(1, LogError::Transport("reset".into()));
+            let mirror = laptop.mirror_to(&log);
+            assert_eq!(mirror.pass(None).failed.len(), 1);
+            assert_eq!(log.tried_ids(), ["laptop-adopt-1", "laptop-adopt-2"]);
+
+            if sent_meanwhile {
+                laptop.mirror_to(&log).pass(None);
+            }
+            assert_eq!(mirror.pass(None).failed, Vec::<String>::new());
+
+            let again = match sent_meanwhile {
+                true => "laptop-sync-2",
+                false => "laptop-adopt-2",
+            };
+            assert_eq!(log.tried_ids()[2..], [again]);
+        }
+    }
+
+    #[test]
+    fn an_event_that_lands_past_a_refused_one_leaves_the_state_right_and_stops_nothing() {
+        for host_begun_again in [false, true] {
+            let laptop = Laptop::sharing("alpha = true");
+            laptop.record(json!({"name": "live"}));
+            let far = crate::test_fakes::FarLog::new(100.0);
+            let mut mirror = laptop.mirror_to(&far);
+            assert_eq!(mirror.pass(None).failed, Vec::<String>::new());
+            let said: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+            for text in &said {
+                laptop.say("live", "2026-12-17T10:00:00Z", text);
+            }
+            // The fifth event, with seven behind it.
+            far.refuse_later(4);
+
+            assert_eq!(mirror.pass(None).failed.len(), 1);
+            assert_eq!(far.inner.inner.snapshot("alpha").unwrap().cursor, 11);
+            if host_begun_again {
+                mirror = laptop.mirror_to(&far);
+                // The first write ID it tries is the last event's.
+                assert_eq!(mirror.pass(None).failed.len(), 1);
+            }
+            assert_eq!(mirror.pass(None).failed, Vec::<String>::new());
+
+            let held = far.inner.inner.snapshot("alpha").unwrap();
+            let entries = held.state["mailboxes"]["live"].as_array().unwrap();
+            let texts = entries.iter().map(|entry| entry["text"].as_str().unwrap());
+            assert_eq!(texts.collect::<Vec<_>>(), said);
+            assert_eq!(mirror.pass(None).failed, Vec::<String>::new());
+            let after = far.inner.inner.snapshot("alpha").unwrap().cursor;
+            assert_eq!(after, held.cursor, "more was sent with nothing new");
+
+            for n in 10..13 {
+                laptop.say("live", "2026-12-17T10:00:00Z", &n.to_string());
+                assert_eq!(mirror.pass(None).failed, Vec::<String>::new(), "{n}");
+            }
+        }
     }
 }

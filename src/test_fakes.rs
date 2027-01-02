@@ -247,6 +247,8 @@ pub(crate) struct RefusingLog {
     pub inner: crate::herd_log::InProcessLog,
     refusals: std::sync::Mutex<std::collections::VecDeque<crate::herd_log::LogError>>,
     later: std::sync::Mutex<Option<(usize, crate::herd_log::LogError)>>,
+    /// How many more appends are taken before the rest are refused for good.
+    pub full_after: std::sync::Mutex<Option<usize>>,
     pub tries: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
 }
 
@@ -263,6 +265,7 @@ impl RefusingLog {
             inner: crate::herd_log::InProcessLog::new(fold),
             refusals: std::sync::Mutex::new(refusals.into_iter().collect()),
             later: std::sync::Mutex::default(),
+            full_after: std::sync::Mutex::default(),
             tries: std::sync::Mutex::default(),
         }
     }
@@ -293,6 +296,15 @@ impl crate::herd_log::HerdLog for RefusingLog {
                 0 => return Err(refusal),
                 _ => *later = Some((takes - 1, refusal)),
             }
+        }
+        if let Some(takes) = &mut *self.full_after.lock().unwrap() {
+            if *takes == 0 {
+                return Err(crate::herd_log::LogError::QuotaExceeded {
+                    write_id: write_id.into(),
+                    message: "the history is full".into(),
+                });
+            }
+            *takes -= 1;
         }
         match self.refusals.lock().unwrap().pop_front() {
             Some(refusal) => Err(refusal),
@@ -507,5 +519,235 @@ impl crate::herd_log::HerdLog for Panicking {
 
     fn compact(&self, _: &str, _: u64) -> Result<(), crate::herd_log::LogError> {
         Ok(())
+    }
+}
+
+/// A herd's log on a cloud authority far away: `PER_SECOND` writes a second
+/// after the `burst` it still takes at once (D458), and [`FarLog::ROUND_TRIP`]
+/// to each answer. Its time is its own, and passes only as it is waited for.
+pub(crate) struct FarLog {
+    pub inner: RefusingLog,
+    start: std::time::Instant,
+    /// How many more events land before the connection is cut, with no answer
+    /// to any of the batch then on its way.
+    pub cut_after: std::sync::Mutex<Option<usize>>,
+    /// After how many events others write so much that it takes nothing more just then.
+    pub drained_after: std::sync::Mutex<Vec<usize>>,
+    /// The writes it refuses, by how many arrived before, each with why. It takes those behind them.
+    pub refuses: std::sync::Mutex<std::collections::BTreeMap<usize, crate::herd_log::LogError>>,
+    /// The write IDs it refused as used for another event, which stay so.
+    reused: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// How long it is over each write of a batch.
+    pub each_takes: std::time::Duration,
+    /// How many writes arrived, and how many of them landed.
+    arrived: std::sync::atomic::AtomicUsize,
+    landed: std::sync::atomic::AtomicUsize,
+    /// How many writes it refused as too fast.
+    pub refused: std::sync::atomic::AtomicUsize,
+    /// The events that landed behind one refused in their batch.
+    pub overtook: std::sync::Mutex<Vec<serde_json::Value>>,
+    /// The size of each batch it was sent.
+    pub batches: std::sync::Mutex<Vec<usize>>,
+    /// How long it has been running.
+    now: std::sync::Mutex<std::time::Duration>,
+    /// The writes it takes now, as of when it last looked.
+    tokens: std::sync::Mutex<(f64, std::time::Duration)>,
+}
+
+impl FarLog {
+    pub const PER_SECOND: f64 = 20.0;
+    pub const ROUND_TRIP: std::time::Duration = std::time::Duration::from_millis(300);
+
+    pub fn new(burst: f64) -> FarLog {
+        FarLog {
+            inner: RefusingLog::folding(crate::herd_state::fold, []),
+            start: std::time::Instant::now(),
+            cut_after: std::sync::Mutex::default(),
+            drained_after: std::sync::Mutex::default(),
+            refuses: std::sync::Mutex::default(),
+            reused: std::sync::Mutex::default(),
+            each_takes: std::time::Duration::ZERO,
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+            landed: std::sync::atomic::AtomicUsize::new(0),
+            refused: std::sync::atomic::AtomicUsize::new(0),
+            overtook: std::sync::Mutex::default(),
+            batches: std::sync::Mutex::default(),
+            now: std::sync::Mutex::default(),
+            tokens: std::sync::Mutex::new((burst, std::time::Duration::ZERO)),
+        }
+    }
+
+    /// One that takes everything at once but the writes `refused`, by how many arrived before.
+    pub fn refusing(
+        refused: impl IntoIterator<Item = usize>,
+        why: &crate::herd_log::LogError,
+    ) -> FarLog {
+        let refuses = refused.into_iter().map(|at| (at, why.clone())).collect();
+        FarLog {
+            refuses: std::sync::Mutex::new(refuses),
+            ..FarLog::new(f64::INFINITY)
+        }
+    }
+
+    /// Refuses as too fast the write after the next `takes`.
+    pub fn refuse_later(&self, takes: usize) {
+        let arrived = self.arrived.load(std::sync::atomic::Ordering::SeqCst);
+        let mut refuses = self.refuses.lock().unwrap();
+        refuses.insert(arrived + takes, too_fast());
+    }
+
+    pub fn elapsed(&self) -> std::time::Duration {
+        *self.now.lock().unwrap()
+    }
+
+    pub fn pass_time(&self, by: std::time::Duration) {
+        *self.now.lock().unwrap() += by;
+    }
+
+    /// One write as it arrives, refused when it comes too fast.
+    fn take(
+        &self,
+        herd: &str,
+        write_id: &str,
+        body: serde_json::Value,
+    ) -> Result<crate::herd_log::Appended, crate::herd_log::LogError> {
+        let now = self.elapsed();
+        let counted = std::sync::atomic::Ordering::SeqCst;
+        let arrived = self.arrived.fetch_add(1, counted);
+        let mut reused = self.reused.lock().unwrap();
+        let mut refused = self.refuses.lock().unwrap().remove(&arrived);
+        if let Some(crate::herd_log::LogError::WriteIdReused(_)) = refused {
+            reused.insert(write_id.into());
+        }
+        if reused.contains(write_id) {
+            refused = Some(crate::herd_log::LogError::WriteIdReused(write_id.into()));
+        }
+        drop(reused);
+        if let Some(why) = refused {
+            self.refused.fetch_add(1, counted);
+            return Err(why);
+        }
+        let mut tokens = self.tokens.lock().unwrap();
+        let (held, since) = *tokens;
+        let most = f64::max(held, 100.0);
+        let mut held = (held + (now - since).as_secs_f64() * FarLog::PER_SECOND).min(most);
+        let landed = self.landed.load(counted);
+        self.drained_after.lock().unwrap().retain(|after| {
+            let due = *after <= landed;
+            if due {
+                held = 0.0;
+            }
+            !due
+        });
+        if held < 1.0 {
+            self.refused.fetch_add(1, counted);
+            *tokens = (held, now);
+            let wait = (1.0 - held) / FarLog::PER_SECOND * 1000.0;
+            return Err(crate::herd_log::LogError::RateLimited {
+                write_id: write_id.into(),
+                retry_after_ms: wait.ceil() as u64,
+            });
+        }
+        *tokens = (held - 1.0, now);
+        drop(tokens);
+        let answer = crate::herd_log::HerdLog::append(&self.inner, herd, write_id, body);
+        self.landed.fetch_add(usize::from(answer.is_ok()), counted);
+        answer
+    }
+}
+
+/// The refusal of a write that came too fast, which may be sent again at once.
+pub(crate) fn too_fast() -> crate::herd_log::LogError {
+    crate::herd_log::LogError::RateLimited {
+        write_id: String::new(),
+        retry_after_ms: 0,
+    }
+}
+
+impl crate::host_loop::pace::Clock for FarLog {
+    fn now(&self) -> std::time::Instant {
+        self.start + self.elapsed()
+    }
+
+    fn sleep(&self, wait: std::time::Duration) {
+        self.pass_time(wait);
+    }
+}
+
+/// One connection to a [`FarLog`], and whether it is open.
+struct FarSocket<'a>(&'a FarLog, &'a str, bool);
+
+impl crate::herd_log::Batches for FarSocket<'_> {
+    fn append(
+        &mut self,
+        writes: &[crate::herd_log::Write],
+    ) -> Vec<Result<crate::herd_log::Appended, crate::herd_log::LogError>> {
+        let FarSocket(far, herd, open) = self;
+        if !std::mem::replace(open, true) {
+            far.pass_time(FarLog::ROUND_TRIP * 3);
+        }
+        far.batches.lock().unwrap().push(writes.len());
+        far.pass_time(FarLog::ROUND_TRIP / 2);
+        let mut answers = vec![];
+        for write in writes {
+            let mut cut_after = far.cut_after.lock().unwrap();
+            if *cut_after == Some(0) {
+                *cut_after = None;
+                *open = false;
+                let cut = crate::herd_log::LogError::Transport("connection reset".into());
+                return vec![Err(cut); writes.len()];
+            }
+            *cut_after = cut_after.map(|left| left - 1);
+            let answer = far.take(herd, &write.id, write.body.clone());
+            if answer.is_ok() && answers.iter().any(Result::is_err) {
+                far.overtook.lock().unwrap().push(write.body.clone());
+            }
+            answers.push(answer);
+            far.pass_time(far.each_takes);
+        }
+        far.pass_time(FarLog::ROUND_TRIP / 2);
+        answers
+    }
+}
+
+impl crate::herd_log::HerdLog for FarLog {
+    fn batches<'a>(&'a self, herd: &'a str) -> Box<dyn crate::herd_log::Batches + 'a> {
+        Box::new(FarSocket(self, herd, false))
+    }
+
+    /// Over a connection of its own, which takes three round trips to open.
+    fn append(
+        &self,
+        herd: &str,
+        write_id: &str,
+        body: serde_json::Value,
+    ) -> Result<crate::herd_log::Appended, crate::herd_log::LogError> {
+        self.pass_time(FarLog::ROUND_TRIP * 3 + FarLog::ROUND_TRIP / 2);
+        let taken = self.take(herd, write_id, body);
+        self.pass_time(FarLog::ROUND_TRIP / 2);
+        taken
+    }
+
+    fn read_after(
+        &self,
+        herd: &str,
+        cursor: u64,
+    ) -> Result<Vec<crate::herd_log::Event>, crate::herd_log::LogError> {
+        self.pass_time(FarLog::ROUND_TRIP * 4);
+        self.inner.read_after(herd, cursor)
+    }
+
+    fn snapshot(&self, herd: &str) -> Result<crate::herd_log::Snapshot, crate::herd_log::LogError> {
+        self.pass_time(FarLog::ROUND_TRIP * 4);
+        self.inner.snapshot(herd)
+    }
+
+    fn herds(&self) -> Result<Vec<String>, crate::herd_log::LogError> {
+        self.pass_time(FarLog::ROUND_TRIP * 4);
+        self.inner.herds()
+    }
+
+    fn compact(&self, herd: &str, through: u64) -> Result<(), crate::herd_log::LogError> {
+        self.inner.compact(herd, through)
     }
 }

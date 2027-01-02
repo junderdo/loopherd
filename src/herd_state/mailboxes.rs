@@ -1,6 +1,8 @@
 //! How a herd's fold keeps its members' mailboxes: only the newest entries of
 //! each, within the limits in `docs/protocol.md` ("Cut mailboxes").
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
 use super::{is_retired, remove};
@@ -26,6 +28,54 @@ pub const STORES: [&str; 3] = [MAILBOXES, CUTS, SIZES];
 /// `state` keeps of `member`'s.
 pub fn start(state: &Value, member: &str) -> usize {
     state[CUTS][member]["start"].as_u64().unwrap_or_default() as usize
+}
+
+/// The index, counted as [`start`] does, of the next entry of `member`'s to come to `state`.
+pub fn end(state: &Value, member: &str) -> usize {
+    let kept = state[MAILBOXES][member].as_array().map_or(0, Vec::len);
+    start(state, member) + kept
+}
+
+/// The most that a herd's mailboxes can weigh, as [`weigh`] counts them, as
+/// entries are sent to its log.
+pub struct Weight {
+    /// Each mailbox's size.
+    sizes: BTreeMap<String, usize>,
+    total: usize,
+}
+
+impl Weight {
+    pub fn of(state: &Value) -> Weight {
+        let mut weight = Weight {
+            sizes: BTreeMap::new(),
+            total: 2,
+        };
+        for (member, entries) in state[MAILBOXES].as_object().into_iter().flatten() {
+            let bytes = match state[SIZES][member][1].as_u64() {
+                Some(counted) => counted as usize,
+                None => size(entries.as_array().map_or(&[], Vec::as_slice)),
+            };
+            weight.total += bytes + member.len() + 4;
+            weight.sizes.insert(member.clone(), bytes);
+        }
+        weight
+    }
+
+    /// Counts in `entry`, sent to `member`'s mailbox, which is cut to its own limit.
+    pub fn add(&mut self, member: &str, entry: &Value) {
+        let bytes = self.sizes.entry(member.to_string()).or_insert_with(|| {
+            self.total += 2 + member.len() + 4;
+            2
+        });
+        let more = (length(entry) + 1).min(MEMBER_BYTES.saturating_sub(*bytes));
+        *bytes += more;
+        self.total += more;
+    }
+
+    /// Whether the herd's limit may have cut them, by the order they came in.
+    pub fn over_limit(&self) -> bool {
+        self.total > HERD_BYTES
+    }
 }
 
 /// The question still open where `member`'s mailbox was cut, with its index.

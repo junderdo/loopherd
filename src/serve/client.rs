@@ -24,7 +24,8 @@ use tungstenite::{HandshakeError, Message, WebSocket};
 use super::tls::{fingerprint_of, provider};
 use super::turned_away::{self, paused_wait_ms};
 use crate::herd_log::{
-    Appended, Event, Follow, FollowStop, Followed, HerdLog, Listing, LogError, Snapshot,
+    Appended, Batches, Event, Follow, FollowStop, Followed, HerdLog, Listing, LogError, Snapshot,
+    Write as Writes,
 };
 
 /// The longest frame taken, as a snapshot is one (D516): the longest message tungstenite takes by default.
@@ -520,6 +521,14 @@ impl HerdLog for RemoteLog {
         self.heeding(write_on(&mut socket, herd, write_id, body))
     }
 
+    fn batches<'a>(&'a self, herd: &'a str) -> Box<dyn Batches + 'a> {
+        Box::new(OneSocket {
+            log: self,
+            herd,
+            socket: None,
+        })
+    }
+
     fn read_after(&self, herd: &str, cursor: u64) -> Result<Vec<Event>, LogError> {
         let mut socket = self.socket(herd)?;
         send(&mut socket, &json!({"type": "follow", "cursor": cursor}))?;
@@ -576,6 +585,52 @@ impl HerdLog for RemoteLog {
     /// The socket doesn't carry compaction: a placement compacts its authority itself.
     fn compact(&self, _herd: &str, _through: u64) -> Result<(), LogError> {
         Err(LogError::Transport("compaction isn't on the socket".into()))
+    }
+}
+
+/// Appends to `herd`'s log over one socket, opened at the first write and again after one fails.
+struct OneSocket<'a> {
+    log: &'a RemoteLog,
+    herd: &'a str,
+    socket: Option<Socket>,
+}
+
+impl Batches for OneSocket<'_> {
+    fn append(&mut self, writes: &[Writes]) -> Vec<Result<Appended, LogError>> {
+        let mut answers = vec![None; writes.len()];
+        let ended = self.exchange(writes, &mut answers).err();
+        if ended.is_some() {
+            self.socket = None;
+        }
+        let unanswered = || Err(ended.clone().unwrap_or_else(|| transport("no answer")));
+        let answers = answers.into_iter();
+        answers.map(|a| a.unwrap_or_else(unanswered)).collect()
+    }
+}
+
+impl OneSocket<'_> {
+    /// Sends `writes` and fills in each one's answer, until all have one or the socket fails.
+    fn exchange(
+        &mut self,
+        writes: &[Writes],
+        answers: &mut [Option<Result<Appended, LogError>>],
+    ) -> Result<(), LogError> {
+        let socket = match &mut self.socket {
+            Some(socket) => socket,
+            None => {
+                let first = writes.first().map(|write| &*write.id);
+                let socket = self.log.open(self.herd, first)?;
+                // Else the end of a batch waits for the authority to have the start of it.
+                let tcp = &socket.get_ref().sock;
+                tcp.set_nodelay(true).map_err(transport)?;
+                self.socket.insert(socket)
+            }
+        };
+        let ended = write_all_on(socket, self.herd, writes, answers);
+        for answer in answers.iter().flatten() {
+            let _ = self.log.heeding(answer.clone());
+        }
+        self.log.heeding(ended)
     }
 }
 
@@ -953,15 +1008,53 @@ pub(super) fn write_on(
         &json!({"type": "write", "write_id": write_id, "body": body}),
     )?;
     loop {
-        let frame = expect(next(socket)?, herd, Some(write_id))?;
-        match frame["type"].as_str() {
-            Some("ack") if frame["duplicate"] == json!(true) => {
-                return Ok(Appended::Duplicate(seq_of(&frame)?));
-            }
-            Some("ack") => return Ok(Appended::New(seq_of(&frame)?)),
-            Some("event") => continue,
-            _ => return Err(unexpected(&frame)),
+        let frame = next(socket)?;
+        if frame["type"] != "event" {
+            return appended(frame, herd, write_id);
         }
+    }
+}
+
+/// Appends `writes` to `herd`'s log over `socket`, all sent before any answer is waited for.
+fn write_all_on(
+    socket: &mut Socket,
+    herd: &str,
+    writes: &[Writes],
+    answers: &mut [Option<Result<Appended, LogError>>],
+) -> Result<(), LogError> {
+    let bound = socket.get_ref().sock.write_timeout().map_err(transport)?;
+    let bound = bound.unwrap_or(IO_TIMEOUT);
+    for write in writes {
+        let frame = json!({"type": "write", "write_id": write.id, "body": write.body});
+        socket
+            .write(Message::text(frame.to_string()))
+            .map_err(|e| socket_error(e, bound))?;
+    }
+    socket.flush().map_err(|e| socket_error(e, bound))?;
+    while answers.iter().any(Option::is_none) {
+        let frame = next(socket)?;
+        if frame["type"] == "event" {
+            continue;
+        }
+        let id = frame["write_id"].as_str().unwrap_or_default();
+        let Some(at) = writes.iter().position(|write| write.id == id) else {
+            // An error that names no write is about the client or the socket.
+            return Err(expect(frame, herd, None).map_or_else(|e| e, |frame| unexpected(&frame)));
+        };
+        answers[at] = Some(appended(frame, herd, &writes[at].id));
+    }
+    Ok(())
+}
+
+/// What `frame`, the answer to the write `write_id`, says became of it.
+fn appended(frame: Value, herd: &str, write_id: &str) -> Result<Appended, LogError> {
+    let frame = expect(frame, herd, Some(write_id))?;
+    match frame["type"].as_str() {
+        Some("ack") if frame["duplicate"] == json!(true) => {
+            Ok(Appended::Duplicate(seq_of(&frame)?))
+        }
+        Some("ack") => Ok(Appended::New(seq_of(&frame)?)),
+        _ => Err(unexpected(&frame)),
     }
 }
 

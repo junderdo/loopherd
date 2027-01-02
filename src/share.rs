@@ -371,10 +371,30 @@ impl Sharing {
         }
     }
 
-    /// Held for each write of a shared herd's state, so `loopherd host` and a
-    /// command publishing one herd never number their events alike.
+    /// Held by `loopherd host` for each pass, and by a command while it changes
+    /// which herds are shared.
     pub fn publishing(&self) -> Result<Lock> {
         hold_publishing(&self.state)
+    }
+
+    /// Held by whoever sends `herd`'s state, so that `loopherd host` and a
+    /// command never number their events alike, and the host goes on with the
+    /// other herds while a command sends this one. Taken before
+    /// [`Sharing::publishing`] by one that waits for both.
+    pub fn sending(&self, herd: &str) -> Result<Lock> {
+        let (file, path) = self.sending_file(herd)?;
+        Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+    }
+
+    /// [`Sharing::sending`], or `None` while another process holds it.
+    pub fn try_sending(&self, herd: &str) -> Result<Option<Lock>> {
+        let (file, path) = self.sending_file(herd)?;
+        Lock::try_take(file).with_context(|| format!("lock {}", path.display()))
+    }
+
+    fn sending_file(&self, herd: &str) -> Result<(std::fs::File, PathBuf)> {
+        let locks = Path::new("sending").join(format!("{herd}.lock"));
+        lock_file(&self.state, &locks)
     }
 }
 
@@ -388,11 +408,17 @@ pub fn listed_now(paths: &crate::herd::Paths) -> Result<(Lock, BTreeMap<String, 
 
 /// [`Sharing::publishing`] of the machine whose state is in `state`.
 fn hold_publishing(state: &Path) -> Result<Lock> {
-    let path = state.join("authority").join("publish.lock");
+    let (file, path) = lock_file(state, Path::new("publish.lock"))?;
+    Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+}
+
+/// The lock file at `name` in `$STATE/authority`, and its path.
+fn lock_file(state: &Path, name: &Path) -> Result<(std::fs::File, PathBuf)> {
+    let path = state.join("authority").join(name);
     let dir = path.parent().unwrap_or(state);
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let file = crate::lock::open(&path).with_context(|| format!("open {}", path.display()))?;
-    Lock::wait(file, crate::lock::BRIEF).with_context(|| format!("lock {}", path.display()))
+    Ok((file, path))
 }
 
 /// `$STATE/authority/host.json`: what the running `loopherd host` shares
@@ -412,6 +438,10 @@ struct Told {
     /// some, which one before D526 doesn't.
     #[serde(default)]
     hosts_members: bool,
+    /// Whether it leaves a herd that a command sends to that command
+    /// ([`Sharing::sending`]), which one before D565 doesn't.
+    #[serde(default)]
+    leaves_sending: bool,
 }
 
 impl HostFile {
@@ -423,6 +453,7 @@ impl HostFile {
             device: sharing.device.clone(),
             records_grants: true,
             hosts_members: true,
+            leaves_sending: true,
         };
         crate::joined::write_replacing(&path, &serde_json::to_string(&told)?)?;
         Ok(HostFile(path))
@@ -492,6 +523,7 @@ pub fn refuse_without_host(sharing: &Sharing) -> Result<()> {
             && told.device == sharing.device
             && told.records_grants
             && told.hosts_members
+            && told.leaves_sending
     });
     if !shares {
         bail!(
@@ -732,18 +764,21 @@ fn entries_going(
     }
     let kept = |entry: &&Value| goes_up(entry) || sent.contains(entry);
     let kept: Vec<Value> = written.iter().filter(kept).cloned().collect();
-    if share == Share::Whole || holds(&kept) {
+    // What the log lacks between those it holds, it refused while it took later ones (D565).
+    if share == Share::Whole || start == 0 || holds(&kept) {
         return kept;
     }
-    // What stayed here lies between the entries the log holds, and some of
-    // those it dropped would stay here now, so the log's own count is what holds.
-    let mut rest = written.iter();
-    match sent.iter().all(|entry| rest.any(|other| other == entry)) {
-        true => (std::iter::repeat_n(Value::Null, start))
-            .chain(sent.iter().cloned())
-            .chain(rest.filter(|entry| goes_up(entry)).cloned())
+    // Some of those the log dropped would stay here now, so its own count of
+    // them is what holds. It never drops all there was before one it refused.
+    let alike = |from: usize| {
+        let pairs = kept[from..].iter().zip(sent);
+        pairs.take_while(|(a, b)| a == b).count()
+    };
+    match (0..kept.len()).max_by_key(|&from| alike(from)) {
+        Some(from) if alike(from) > 0 && from <= start => (std::iter::repeat_n(Value::Null, start))
+            .chain(kept[from..].iter().cloned())
             .collect(),
-        false => kept,
+        _ => kept,
     }
 }
 
@@ -774,6 +809,22 @@ mod tests {
     use crate::herd_log::InProcessLog;
 
     /// A config dir with herds `alpha` and `beta`, and a log that holds `alpha` as `serve`'s.
+    #[test]
+    fn a_log_that_dropped_old_entries_is_sent_all_from_the_first_it_lacks_between_others() {
+        let all: Vec<Value> = (0..12).map(|n| json!(n)).collect();
+        // The first three were left here. Of the nine that went up it refused
+        // the seventh, and dropped the first three of those it took.
+        let sent: Vec<Value> = [&all[6..9], &all[10..12]].concat();
+        let since = Share::Since(SystemTime::UNIX_EPOCH);
+        // By now some it dropped would stay here too.
+        for left_here in 3..6 {
+            let goes_up = |entry: &Value| entry.as_u64().unwrap() >= left_here;
+            let going = entries_going(&all, &sent, 3, since, &goes_up);
+            let want = [vec![Value::Null; 3], all[6..].to_vec()].concat();
+            assert_eq!(going, want, "{left_here}");
+        }
+    }
+
     fn desk() -> (tempfile::TempDir, InProcessLog) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("herds")).unwrap();

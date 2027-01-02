@@ -3396,6 +3396,7 @@ fn run_herd(action: HerdAction, authority: Result<EmbeddedAuthority>) -> Result<
                 yes,
                 dry_run,
                 terminal,
+                live: std::io::stdout().is_terminal(),
             };
             if share::serves(config) {
                 share_on_own_serve(&paths, &authority, &herd, how)?;
@@ -3509,6 +3510,7 @@ impl Here {
             places: &self.places,
             people: &*self.people,
             agents: self.agents.as_deref(),
+            clock: &host_loop::pace::SystemClock,
         }
     }
 }
