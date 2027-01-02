@@ -1770,6 +1770,9 @@ pub(crate) struct History {
     through: u64,
     /// The writer that published each event at which the publisher changed.
     changes: BTreeMap<u64, Writer>,
+    /// Whether compaction dropped events before they were read and none since
+    /// names a publisher, so that the last one may be another's by now.
+    unnamed: bool,
 }
 
 impl History {
@@ -1778,6 +1781,7 @@ impl History {
         History {
             through: cursor,
             changes: BTreeMap::from([(cursor, publisher)]),
+            unnamed: false,
         }
     }
 
@@ -1787,10 +1791,11 @@ impl History {
             return;
         }
         self.through = event.seq;
-        if let Some(writer) = Writer::publishing(&event.write_id)
-            && self.last() != Some(&writer)
-        {
-            self.changes.insert(event.seq, writer);
+        if let Some(writer) = Writer::publishing(&event.write_id) {
+            self.unnamed = false;
+            if self.last() != Some(&writer) {
+                self.changes.insert(event.seq, writer);
+            }
         }
     }
 
@@ -1868,39 +1873,62 @@ pub enum Whose {
     /// Nobody does, or it was removed since, as a herd made under its name
     /// then is another.
     Nobodys,
+    /// Somebody does, but compaction dropped every event that would name them.
+    CantTell,
+}
+
+/// Why nothing is done to `herd` that depends on [`Whose`] it is.
+pub fn cant_tell(herd: &str) -> anyhow::Error {
+    anyhow!(
+        "can't tell who publishes {herd}, as its log was compacted and no longer says; if \
+         this stays so, write in config.toml yourself which herds are shared \
+         (docs/authority.md)"
+    )
 }
 
 /// Whose `herd` is to `writer` on an authority that lists the herds `listed`
-/// (D508 item 14). Asks about none by name that isn't listed.
+/// (D508 item 14). Asks about none by name that isn't listed. Reads each log
+/// on from where `publishers` did.
 pub fn whose(
     writer: &Writer,
     log: &dyn HerdLog,
+    publishers: &LastPublishers,
     listed: &[String],
     herd: &str,
 ) -> Result<Whose, LogError> {
     if !listed.iter().any(|name| name == herd) {
         return Ok(Whose::Nobodys);
     }
-    let Some(publisher) = last_publisher(log, herd)? else {
+    let known = publishers.history(log, herd)?;
+    if known.last().is_none() && !known.unnamed {
         return Ok(Whose::Nobodys);
-    };
+    }
     if log.snapshot(herd)?.state["herd"].is_null() {
         return Ok(Whose::Nobodys);
     }
-    Ok(match publisher {
-        publisher if publisher == *writer => Whose::Own,
-        Writer::Device(device) => Whose::Another(device),
-        Writer::Authority => Whose::Another("the authority itself".into()),
+    Ok(match known.last() {
+        _ if known.unnamed => Whose::CantTell,
+        None => Whose::Nobodys,
+        Some(publisher) if publisher == writer => Whose::Own,
+        Some(Writer::Device(device)) => Whose::Another(device.clone()),
+        Some(Writer::Authority) => Whose::Another("the authority itself".into()),
     })
 }
 
 /// Whether `writer` began publishing the removal of `herd`, which an
 /// authority lists, and stopped partway: to [`whose`] it is nobody's.
-pub fn half_removed(writer: &Writer, log: &dyn HerdLog, herd: &str) -> Result<bool, LogError> {
+pub fn half_removed(
+    writer: &Writer,
+    log: &dyn HerdLog,
+    publishers: &LastPublishers,
+    herd: &str,
+) -> Result<bool, LogError> {
     let state = log.snapshot(herd)?.state;
-    Ok(state["herd"].is_null()
-        && !crate::herd_state::removal(&state).is_empty()
-        && last_publisher(log, herd)?.as_ref() == Some(writer))
+    if !state["herd"].is_null() || crate::herd_state::removal(&state).is_empty() {
+        return Ok(false);
+    }
+    let known = publishers.history(log, herd)?;
+    Ok(!known.unnamed && known.last() == Some(writer))
 }
 
 /// As [`last_publisher`], as of the event `through`.
@@ -1920,9 +1948,10 @@ fn last_publisher_through(
 
 /// Each herd's publishers, kept with how far its log was read for them, so
 /// asking again reads only what came since. A compaction that dropped the
-/// events naming them keeps those known.
+/// events naming them keeps those known. A clone shares what it knows.
+#[derive(Clone)]
 pub struct LastPublishers {
-    known: Mutex<BTreeMap<String, Known>>,
+    known: Arc<Mutex<BTreeMap<String, Known>>>,
     /// How long a herd found to be another's is left unread.
     reread_after: Duration,
 }
@@ -1935,7 +1964,7 @@ struct Known {
 impl Default for LastPublishers {
     fn default() -> Self {
         LastPublishers {
-            known: Mutex::default(),
+            known: Arc::default(),
             reread_after: Duration::from_secs(60),
         }
     }
@@ -1960,19 +1989,22 @@ impl LastPublishers {
         if published.through >= seq {
             return Ok(published);
         }
-        let events = match log.read_after(herd, published.through) {
-            Err(LogError::CursorCompacted { compacted, .. }) => log.read_after(herd, compacted),
-            // Another log than the one read before.
-            Err(LogError::CursorAhead { .. }) => {
-                published = History::default();
-                match log.read_after(herd, 0) {
-                    Err(LogError::CursorCompacted { compacted, .. }) => {
-                        log.read_after(herd, compacted)
-                    }
-                    read => read,
-                }
+        let mut events = log.read_after(herd, published.through);
+        if let Err(LogError::CursorAhead { .. }) = events {
+            // Another log than the one read before, as of a herd erased since.
+            published = History::default();
+            events = log.read_after(herd, 0);
+        }
+        let events = match events {
+            Err(LogError::CursorCompacted { compacted, .. }) => {
+                published.unnamed = true;
+                published.through = compacted;
+                log.read_after(herd, compacted)
             }
-            Err(LogError::UnknownHerd(_)) => return Ok(History::default()),
+            Err(LogError::UnknownHerd(_)) => {
+                known.remove(herd);
+                return Ok(History::default());
+            }
             read => read,
         }?;
         events.iter().for_each(|event| published.read(event));
@@ -2030,6 +2062,14 @@ impl LastPublishers {
     /// defined here, which turns from another's into this writer's.
     pub fn forget(&self, herd: &str) {
         self.known.lock().unwrap().remove(herd);
+    }
+
+    /// Whether `herd`, as last read, had a publisher that another may have
+    /// replaced since, in events compaction dropped before they were read.
+    pub fn may_have_moved(&self, herd: &str) -> bool {
+        let known = self.known.lock().unwrap();
+        let published = known.get(herd).map(|known| &known.published);
+        published.is_some_and(|published| published.unnamed && published.last().is_some())
     }
 
     /// Whether `writer` was the last to publish `herd` when last asked.
@@ -6698,11 +6738,33 @@ mod tests {
         let laptop = Writer::Device("laptop".into());
         let listed = ["gamma".to_string()];
         publishes(&log, "laptop-adopt-1");
-        assert_eq!(whose(&laptop, &log, &listed, "gamma").unwrap(), Whose::Own);
+        let fresh = LastPublishers::default;
+        let whose = |kept: &LastPublishers| whose(&laptop, &log, kept, &listed, "gamma").unwrap();
+        let kept = fresh();
+        assert_eq!(whose(&kept), Whose::Own);
         let removed = json!({"kind": "herd.removed"});
         log.append("gamma", "laptop-sync-2", removed).unwrap();
-        let now = whose(&laptop, &log, &listed, "gamma").unwrap();
-        assert_eq!(now, Whose::Nobodys);
+        for publishers in [kept.clone(), fresh()] {
+            assert_eq!(whose(&publishers), Whose::Nobodys);
+        }
+        // Compacted, it is as removed as before.
+        log.compact("gamma", 2).unwrap();
+        for publishers in [kept.clone(), fresh()] {
+            assert_eq!(whose(&publishers), Whose::Nobodys);
+        }
+    }
+
+    #[test]
+    fn a_publisher_known_from_a_log_since_begun_anew_is_read_from_its_start() {
+        let kept = LastPublishers::default();
+        let log = || InProcessLog::new(crate::herd_state::fold);
+        let (old, new) = (log(), log());
+        publishes(&old, "desktop-adopt-1");
+        publishes(&old, "desktop-sync-2");
+        assert_eq!(kept.device(&old, "gamma").unwrap().unwrap(), "desktop");
+        let resume = json!({"kind": "request", "verb": "resume"});
+        new.append("gamma", "phone-1", resume).unwrap();
+        assert_eq!(kept.device(&new, "gamma").unwrap(), None);
     }
 
     #[test]
