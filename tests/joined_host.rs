@@ -583,6 +583,10 @@ fn a_member_that_cant_read_the_token_still_reports_hands_off_and_runs_its_hooks(
     }
 }
 
+/// What Claude Code's sandbox sets for the commands it runs, and not for hooks.
+#[cfg(unix)]
+const IN_SANDBOX: (&str, &str) = ("SANDBOX_RUNTIME", "1");
+
 /// Closes `laptop`'s outbox to writes while `closed`, as a member's sandbox does.
 #[cfg(unix)]
 fn close_outbox(laptop: &Laptop, closed: bool) {
@@ -619,14 +623,15 @@ fn a_member_that_cant_write_the_outbox_still_reports_and_its_hook_queues_it() {
 
     for (member, pane) in [("pr-7", "w1:p1"), ("lead-alpha-laptop", "w1:p-lead")] {
         let pane = [("HERDR_PANE_ID", pane)];
+        let sandboxed = [pane[0], IN_SANDBOX];
         let before = laptop.outbox();
         close_outbox(&laptop, true);
-        let reported = laptop.run_in(&pane, &["report", "--kind", "note", "half done"], "");
-        let handed_off = laptop.run_in(&pane, &["handoff"], "step 3\n");
+        let reported = laptop.run_in(&sandboxed, &["report", "--kind", "note", "half done"], "");
+        let handed_off = laptop.run_in(&sandboxed, &["handoff"], "step 3\n");
         let closed = laptop.outbox();
         close_outbox(&laptop, false);
-        succeeded(&reported);
-        succeeded(&handed_off);
+        assert_eq!(succeeded(&reported), "", "{member}");
+        assert_eq!(succeeded(&handed_off), "", "{member}");
         assert_eq!(closed, before, "{member}");
 
         // Claude Code runs hooks outside the sandbox.
@@ -647,6 +652,51 @@ fn a_member_that_cant_write_the_outbox_still_reports_and_its_hook_queues_it() {
             "{member}: {queued:#?}"
         );
     }
+}
+
+#[cfg(unix)] // file modes close the outbox
+#[test]
+fn outside_a_sandbox_a_closed_outbox_still_warns() {
+    // Root writes past file modes, so the outbox can't be closed to it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let laptop = Laptop::new(json!({}));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    let pane = [("HERDR_PANE_ID", "w1:p1")];
+    let stop = r#"{"session_id": "s1", "stop_hook_active": false}"#;
+
+    close_outbox(&laptop, true);
+    let reported = laptop.run_in(&pane, &["report", "--kind", "note", "half done"], "");
+    let handed_off = laptop.run_in(&pane, &["handoff"], "step 3\n");
+    let stopped = laptop.run_in(&pane, &["stop-hook"], stop);
+    close_outbox(&laptop, false);
+
+    for out in [&reported, &handed_off, &stopped] {
+        let err = succeeded(out);
+        assert!(
+            err.contains("warning: queue the writes for the authority: open "),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(unix)] // Windows refuses to open a directory as it refuses a write
+#[test]
+fn in_a_sandbox_an_outbox_that_fails_otherwise_still_warns() {
+    let laptop = Laptop::new(json!({}));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+    let lock = laptop.state().join("authority/outbox/.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+
+    let pane = [("HERDR_PANE_ID", "w1:p1"), IN_SANDBOX];
+    let err = succeeded(&laptop.run_in(&pane, &["report", "--kind", "note", "half done"], ""));
+
+    assert!(
+        err.contains("warning: queue the writes for the authority: open "),
+        "{err}"
+    );
 }
 
 #[test]
