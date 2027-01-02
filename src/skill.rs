@@ -863,6 +863,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// The two merges a lead runs or asks for without `loopherd land`, which
+    /// picks the method itself (D270).
+    #[test]
+    fn a_leads_by_hand_merge_uses_the_herds_merge_method() {
+        let lead = super::section("lead")
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let review = topic("lead-review");
+        for (text, item) in [
+            (&lead, "- **Asking to merge.**"),
+            (&review, "- **No gate:**"),
+        ] {
+            let item = &text[text.find(item).expect(item)..];
+            let item = &item[..item[2..].find("- **").unwrap() + 2];
+            assert!(item.contains("gh pr merge <n> --squash "), "{item}");
+            assert!(
+                item.contains("`--merge` for `--squash` if your herd declines `squash-merge`"),
+                "{item}"
+            );
+        }
+    }
+
     #[test]
     fn the_shepherds_wake_step_reads_recent_reports_not_the_whole_day() {
         let step = section("3. **On wake,**", "| Line | Means |");

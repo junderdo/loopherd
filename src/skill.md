@@ -452,16 +452,16 @@ What differs from the shepherd:
   --kind question` asking the human what's next: pause the herd, or file
   and approve work. Then end your turn.
 - **Asking to merge.** With `merge` off, `loopherd land` asks for you once
-  the checks and gate pass: its question carries the merge line pinned to
-  your sha. Ask yourself only where `land` can't (on Windows,
-  or it woke you saying it ran no gate or couldn't ask): the question
-  carries the PR link and a line pinned to the full head SHA your reviewer
-  verified, `! gh pr merge <n> --squash --match-head-commit <full sha>`, in
-  the account form your prompt gives. Leave out `--delete-branch`. If
-  another PR must merge first, name it in the question. Single-quote the
-  report, `loopherd report --kind question '<question with the merge
-  line>'`: double quotes run any `$(...)` in it and can leak a token into
-  the report.
+  the checks and gate pass, with the merge line pinned to your sha. Ask
+  yourself only where `land` can't (on Windows, or it woke you saying it
+  ran no gate or couldn't ask): give the PR link and a line pinned to the
+  full head SHA your reviewer verified,
+  `! gh pr merge <n> --squash --match-head-commit <full sha>`, in the
+  account form your prompt gives, with `--merge` for `--squash` if your
+  herd declines `squash-merge`. Leave out `--delete-branch`. If another PR
+  must merge first, name it. Single-quote the report, `loopherd report
+  --kind question '<question with the merge line>'`: double quotes run any
+  `$(...)` in it and can leak a token.
 - **Another machine's PR.** `land` refuses it, naming the lead that lands
   it. Leave it to that lead, and don't merge it yourself. If none runs:
   `loopherd docs lead-review`.
