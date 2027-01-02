@@ -932,10 +932,14 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   holds last, or the authority when it holds none: with an `authority:`
   write ID for a herd the authority publishes, or with the publisher's device
   as the `actor.device` its authority stamped on it (above). Another device's answer, an owner's
-  included, answers nothing and cancels nothing (D334). A host that takes a
-  herd over counts its earlier hosts' answers too: one from the herd's
-  publisher when the request was sent, or when the answer was. So it runs
-  only the requests no host answered.
+  included, answers nothing and cancels nothing (D334). When a herd changes
+  hosts, an answer counts from any writer that has published the herd since
+  the request was sent, whoever published it then included, and even if it
+  first published the herd after it answered. So a host that takes a herd over
+  runs only the requests no host answered. One may still run again when its
+  first host crashed during the run, when the answer hadn't landed as the new
+  host read the request, or when the host that answered never published the
+  herd ([D334](decisions/D334.md)).
 - **A host on a remote authority** runs the requests of its herds as
   `serve` does, keeping its place per herd (a cursor below every
   unanswered request, the herd's publisher as of that cursor, and the answers
@@ -943,7 +947,9 @@ are sent whole: a `herd_get`'s value is already in the log's `herd.defined`.
   skips nor repeats one. An event or answer whose write may not have landed is
   sent again under its write ID, the event first. A stop (SIGINT, SIGTERM, or Ctrl+C on Windows)
   starts no new request and lets the running one finish and be answered;
-  only a crash during a run may run it again. An answer the authority refuses for good, such as
+  while the herd stays on this host, only a crash during a run may run it
+  again. Once another writer publishes the herd, it still sends the answers
+  not yet sent. An answer the authority refuses for good, such as
   `forbidden`, is logged and dropped, so it can't hold up the requests
   behind it. Each request runs in the role stamped on its `actor` (above),
   under the name [the people list](#the-people-list) gives that person, or

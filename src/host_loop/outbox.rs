@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::requests::{Answerer, RATE_LIMITED_MIN_WAIT, answered, publisher_of};
+use super::requests::{LastPublishers, RATE_LIMITED_MIN_WAIT};
 use crate::authority::Authority;
 use crate::herd_log::{Appended, Event, HerdLog, LogError};
 use crate::herd_state;
@@ -395,12 +395,17 @@ impl Outbox {
         let mut unlisted = BTreeMap::new();
         let mut read_through = events.last().map_or(dropped_through, |last| last.seq);
         if !answers.is_empty() {
-            let host = publisher_of(log, herd).with_context(|| format!("read {herd}'s host"))?;
-            let host = Answerer::Publisher(host);
+            let published = (LastPublishers::default().history(log, herd))
+                .with_context(|| format!("read {herd}'s host"))?;
             for answer in answers {
-                let Some(request) = answered(answer, &host) else {
+                let Some(request) = answer.body["request"].as_u64() else {
                     continue;
                 };
+                if !published.counts(answer, request, None) {
+                    // Read again next time, as its writer may publish the herd yet.
+                    read_through = read_through.min(answer.seq - 1);
+                    continue;
+                }
                 let Some(awaited) = sent.awaiting.remove(&request) else {
                     continue;
                 };
@@ -1204,6 +1209,26 @@ mod tests {
         assert!(answered[0].contains("names another host"), "{answered:?}");
         assert!(again.is_empty(), "{again:?}");
         assert_eq!(outbox.refused(), answered);
+    }
+
+    #[test]
+    fn a_refusal_read_before_its_host_first_published_the_herd_is_listed_once_it_has() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        assert!(outbox.send(&log, NOW).is_empty());
+
+        let append = |id: &str, body: Value| log.inner.append("alpha", id, body).unwrap();
+        append("tower-done-1", done(1, 2, "tower"));
+        let before = outbox.send(&log, NOW);
+        let defined = json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+        append("tower-sync-4", defined);
+        let after = outbox.send(&log, NOW);
+        let again = outbox.send(&log, NOW);
+
+        assert!(before.is_empty(), "{before:?}");
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert!(again.is_empty(), "{again:?}");
     }
 
     #[test]
