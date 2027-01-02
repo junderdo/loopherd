@@ -145,6 +145,7 @@ mod os {
     pub fn listed() -> Vec<(u32, u32)> {
         snapshot()
             .into_iter()
+            .flatten()
             .map(|listed| (listed.pid, listed.parent))
             .collect()
     }
@@ -155,12 +156,13 @@ mod os {
         image: String,
     }
 
-    /// Every process running now, with its parent and image name.
-    fn snapshot() -> Vec<Listed> {
+    /// Every process running now, with its parent and image name; `None` where
+    /// Windows couldn't list them, which is never an empty list.
+    fn snapshot() -> Option<Vec<Listed>> {
         // SAFETY: CreateToolhelp32Snapshot takes no pointers.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
-            return vec![];
+            return None;
         }
         let snapshot = Handle(snapshot);
         // SAFETY: PROCESSENTRY32W is plain data, valid all zeroes.
@@ -181,7 +183,8 @@ mod os {
             // SAFETY: as for Process32FirstW.
             more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
         }
-        listed
+        // This process at least is running, so an empty walk is a failed one.
+        (!listed.is_empty()).then_some(listed)
     }
 
     /// Whether `pid` runs; one this process may not open runs too while it holds
@@ -452,26 +455,10 @@ mod os {
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let roots = super::CloneRoots::of(given, &dir, drive_target);
         let mine = session(std::process::id());
-        let mut working = WorkingIn::default();
-        for Listed { pid, image, .. } in snapshot() {
-            match super::classify(mine, session(pid)) {
-                super::Scan::Skip => {}
-                super::Scan::Unread => working.unread += 1,
-                super::Scan::Walk => match cwd(pid) {
-                    Some(cwd) if within(&cwd, &dir, &roots) => {
-                        let image = crate::private_names::quoted(&image);
-                        working.named.push(format!("{image} (pid {pid})"))
-                    }
-                    Some(_) => {}
-                    None => working.unread += 1,
-                },
-            }
-        }
-        if !matches!(mine, Some(1..)) {
-            // An empty snapshot must still not read as nothing working there.
-            working.unread = working.unread.max(1);
-        }
-        working
+        let listed = snapshot().map(|listed| listed.into_iter().map(|l| (l.pid, l.image)));
+        super::working_among(listed, mine, session, |pid| {
+            Some(within(&cwd(pid)?, &dir, &roots))
+        })
     }
 
     /// The device `letter` stands for in this logon session, read from
@@ -861,7 +848,7 @@ fn signalable_with(proc: &Path) -> Result<()> {
 
 /// The processes whose cwd is in a folder, as `<image> (pid <n>)`, and how
 /// many processes' cwds couldn't be read, such as ones run elevated.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Debug, Default)]
 pub struct WorkingIn {
     pub named: Vec<String>,
@@ -922,6 +909,39 @@ fn classify(mine: Option<u32>, theirs: Option<u32>) -> Scan {
         (Some(mine), Some(theirs)) if mine != theirs => Scan::Skip,
         _ => Scan::Walk,
     }
+}
+
+/// Sorts `listed`, as (pid, image) pairs, by `session` and by whether `inside`
+/// says a pid works in the folder (`None` where its cwd can't be read). At
+/// least one counts as unread where `listed` is `None`, as it couldn't be taken.
+#[cfg(any(windows, test))]
+fn working_among(
+    listed: Option<impl IntoIterator<Item = (u32, String)>>,
+    mine: Option<u32>,
+    session: impl Fn(u32) -> Option<u32>,
+    inside: impl Fn(u32) -> Option<bool>,
+) -> WorkingIn {
+    let mut working = WorkingIn::default();
+    let listing_failed = listed.is_none();
+    for (pid, image) in listed.into_iter().flatten() {
+        match classify(mine, session(pid)) {
+            Scan::Skip => {}
+            Scan::Unread => working.unread += 1,
+            Scan::Walk => match inside(pid) {
+                Some(true) => {
+                    let image = crate::private_names::quoted(&image);
+                    working.named.push(format!("{image} (pid {pid})"))
+                }
+                Some(false) => {}
+                None => working.unread += 1,
+            },
+        }
+    }
+    if listing_failed || !matches!(mine, Some(1..)) {
+        // Having looked at nothing must not read as nothing working there.
+        working.unread = working.unread.max(1);
+    }
+    working
 }
 
 /// The drive or share a Windows path starts with, case folded, parsed from
@@ -1645,6 +1665,31 @@ mod tests {
     #[test]
     fn a_process_in_loopherds_own_session_is_walked() {
         assert_eq!(classify(Some(1), Some(1)), Scan::Walk);
+    }
+
+    /// [`working_among`] in session 1, where every process is in session 1
+    /// too and works inside the folder only as 20.
+    fn working_in_session_1(listed: Option<Vec<(u32, String)>>) -> WorkingIn {
+        working_among(listed, Some(1), |_| Some(1), |pid| Some(pid == 20))
+    }
+
+    #[test]
+    fn a_failed_snapshot_counts_as_unread_in_a_normal_session() {
+        let working = working_in_session_1(None);
+
+        assert_eq!(working.unread, 1);
+        assert!(working.named.is_empty(), "{:?}", working.named);
+    }
+
+    #[test]
+    fn a_snapshot_read_in_full_names_who_works_inside_and_leaves_none_unread() {
+        let listed = [10, 20].map(|pid| (pid, format!("p{pid}.exe")));
+
+        let working = working_in_session_1(Some(listed.to_vec()));
+
+        assert_eq!(working.unread, 0);
+        assert_eq!(working.named.len(), 1, "{:?}", working.named);
+        assert!(working.named[0].contains("(pid 20)"), "{:?}", working.named);
     }
 
     fn may_hold(clone: &str, canonical: &str, cwd: &str) -> bool {
