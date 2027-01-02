@@ -576,6 +576,7 @@ fn doctors_steps_replace_the_token_of(person: &str) {
     let (_served, url) = serve(&desktop);
     let laptop = Machine::new();
     joined_with(&desktop, &laptop, &url, true, &["pair", "--person", person]);
+    status_once(&laptop, "working");
     let doctor = || {
         let (out, err, _) = laptop.run_loopherd(&["doctor", "--json"], "");
         serde_json::from_str::<Value>(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"))
@@ -657,6 +658,7 @@ fn a_joined_laptops_herds_shows_its_own_max_for_a_herd() {
     let laptop = Machine::new();
     let (_served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
+    once_published(&laptop, &["alpha"]);
     let config = laptop.config().join("config.toml");
     let joined = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, format!("{joined}[max]\nalpha = 3\n")).unwrap();
@@ -684,6 +686,7 @@ fn desktop_whose_prompt_names_its_account() -> Machine {
 fn laptop_acting_as_lapuser(desktop: &Machine, url: &str) -> Machine {
     let laptop = Machine::new();
     join_from(&laptop, desktop, url);
+    once_published(&laptop, &["alpha"]);
     let config = laptop.config().join("config.toml");
     let joined = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
@@ -833,6 +836,7 @@ fn a_joined_laptop_refuses_the_hosts_commands_runs_its_hooks_and_checks_the_auth
             "{args:?}"
         );
     }
+    status_once(&laptop, "working");
     // Synced, so the desktop's lh-1 is known here as another host's.
     let (_, err, code) = laptop.run_loopherd(&["status"], "");
     assert_eq!(code, Some(0), "{err}");
@@ -931,6 +935,7 @@ fn a_joined_laptops_pause_and_resume_run_on_the_desktop_through_serve() {
     let laptop = Machine::new();
     let (_served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
+    once_published(&laptop, &["alpha"]);
     let paused = desktop.state().join("paused/alpha");
 
     let (out, err, code) = laptop.run_loopherd(&["pause", "alpha", "--reason", "lunch"], "");
@@ -956,6 +961,7 @@ fn a_joined_laptops_herd_get_answers_from_the_desktops_herd_file_not_its_own() {
     let laptop = Machine::new();
     let (_served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
+    once_published(&laptop, &["alpha"]);
     let own_herds = laptop.config().join("herds");
     std::fs::create_dir_all(&own_herds).unwrap();
     std::fs::write(
@@ -2242,6 +2248,8 @@ fn once_connected(machine: &Machine, args: &[&str]) {
 /// Returns once `machine` sees each of `herds` on its authority, within ten seconds:
 /// `serve` answers before it has published its herds, and a watch reads only
 /// those published when it starts.
+/// A herd's members, mailboxes and panes follow as later events: a test that
+/// reads those waits with [`status_once`], as a member's pane state comes last.
 fn once_published(machine: &Machine, herds: &[&str]) {
     let start = Instant::now();
     loop {
@@ -2375,6 +2383,7 @@ fn a_joined_herd_get_behind_a_long_feed_on_serve_gives_up_saying_the_host_may_be
     let laptop = Machine::new();
     let (_served, url) = serve(&desktop);
     join_from(&laptop, &desktop, &url);
+    once_published(&laptop, &["alpha"]);
     let feed = laptop
         .loopherd(&["feed", "alpha", "--dry-run"])
         .stdout(Stdio::null())
@@ -3556,6 +3565,7 @@ fn a_joined_machines_lead_wakes_on_its_worker_and_its_shepherd_only_on_the_leads
     let (_served, url) = serve(&desktop);
     let laptop = Machine::new();
     join_from(&laptop, &desktop, &url);
+    status_once(&laptop, "working");
     let socket = laptop.0.path().join("no-herdr.sock");
     let start: u64 = fakes::own_start().parse().unwrap();
     let lead = serde_json::json!({"lead-alpha-laptop": {
@@ -3626,6 +3636,7 @@ fn a_joined_leads_watch_holds_the_lock_its_machines_status_and_revive_read() {
     let (_served, url) = serve(&desktop);
     let laptop = Machine::new();
     join_from(&laptop, &desktop, &url);
+    status_once(&laptop, "working");
     let name = "lead-alpha-laptop";
     let repo = laptop.0.path().join("r");
     std::fs::create_dir_all(laptop.0.path().join("r-worktrees").join(name)).unwrap();
@@ -4044,6 +4055,7 @@ fn reports_naming_members_of_a_private_and_a_followed_herd_reads_each_from_its_o
     let (_served, url) = serve(&desktop);
     let laptop = Machine::new();
     join_from(&laptop, &desktop, &url);
+    status_line(&laptop, |l| l.contains("lh-2") && l.contains(" working "));
     std::fs::create_dir_all(laptop.config().join("herds")).unwrap();
     std::fs::write(laptop.config().join("herds/mine.toml"), "repo = \"/r\"\n").unwrap();
     for name in ["lh-1", "my-2"] {
@@ -4235,6 +4247,7 @@ fn a_drained_shepherds_watch_still_prints_a_followed_herds_phone_message() {
     std::fs::write(desktop.state().join("ledger.json"), "{}").unwrap();
     let (served, url) = serve(&desktop);
     let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+    once_published(&laptop, &["alpha"]);
     let config = config_of(&laptop).replace("zeta = true\n", "");
     std::fs::write(laptop.config().join("config.toml"), config).unwrap();
     let lead = serde_json::json!({
@@ -4276,6 +4289,7 @@ fn a_private_shepherds_watch_says_all_drained_at_once_whatever_the_joined_author
     std::fs::write(desktop.state().join("ledger.json"), "{}").unwrap();
     let (served, url) = serve(&desktop);
     let laptop = with_herds_of_its_own(&desktop, &url, "", "shepherd = \"ann\"\n");
+    once_published(&laptop, &["alpha"]);
     let config = config_of(&laptop).replace("zeta = true\n", "");
     std::fs::write(laptop.config().join("config.toml"), config).unwrap();
     let lead = serde_json::json!({
@@ -4470,6 +4484,7 @@ fn a_message_to_a_followed_herd_config_toml_gives_another_shepherd_is_theirs_to_
     let desktop = desktop_with_a_herd();
     let (served, url) = serve(&desktop);
     let laptop = with_herds_of_its_own(&desktop, &url, "[shepherds]\nalpha = \"ann\"\n", "");
+    once_published(&laptop, &["alpha"]);
     let listen = listen_address(&url);
     drop(served);
     let message = serde_json::json!({
