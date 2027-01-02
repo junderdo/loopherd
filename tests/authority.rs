@@ -5578,11 +5578,11 @@ fn within_a_minute(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// `laptop`'s watch, which follows `alpha` and `beta` of `desktop`'s, as
-/// `gamma` and `beta` are shared while it waits.
+/// `laptop`'s watch, which follows all of `desktop`'s herds but `gamma`, as
+/// `gamma`, another shepherd's `anns` and `beta` are shared while it waits.
 fn takes_up_beta_alone(desktop: &Machine, laptop: &Machine) {
     let config = config_of(laptop);
-    let follow = format!("follow = [\"alpha\", \"beta\"]\n{config}");
+    let follow = format!("follow = [\"alpha\", \"anns\", \"beta\"]\n{config}");
     std::fs::write(laptop.config().join("config.toml"), follow).unwrap();
     let watching = laptop
         .loopherd(&["watch", "--timeout", "150"])
@@ -5596,12 +5596,16 @@ fn takes_up_beta_alone(desktop: &Machine, laptop: &Machine) {
     within_a_minute("alpha unwatched", || herd_watched(laptop, "alpha"));
     assert!(!herd_watched(laptop, "beta"));
 
+    let anns = desktop.config().join("herds/anns.toml");
+    std::fs::write(anns, "repo = \"/r\"\nshepherd = \"ann\"\n").unwrap();
     share(desktop, "gamma");
+    share(desktop, "anns");
     share(desktop, "beta");
     within_a_minute("beta unwatched", || herd_watched(laptop, "beta"));
 
     assert!(herd_watched(laptop, "alpha"));
     assert!(!herd_watched(laptop, "gamma"));
+    assert!(!herd_watched(laptop, "anns"));
     report_of(desktop, "g-1", "question", "gamma's?");
     within_a_minute("g-1 unpublished", || {
         logged(desktop, "gamma").contains("gamma's?")

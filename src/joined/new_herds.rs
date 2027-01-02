@@ -1,96 +1,102 @@
 //! A waiting watch's look for herds first shared since it began (D563).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
-use super::{JoinedAuthority, Place};
+use super::{Handover, JoinedAuthority, Place, is_gone};
 use crate::herd_log::{HerdLog, Listing};
 use crate::host_loop::requests;
 
 /// How often a waiting watch asks the authority which herds it has.
 pub const LOOK_EVERY: Duration = Duration::from_secs(10);
 
-/// The herds the authority lists that a watch's [`JoinedAuthority`] hasn't read.
+/// The herds the authority lists that a watch hasn't read.
 pub(super) struct NewHerds {
     listings: Receiver<Listing>,
     /// Ends the thread that asks for them once dropped.
     _asking: Sender<()>,
-    self_hosted: bool,
-    /// Those read whose first publish may still go on.
+    /// Those read whose first publish may still go on. A watch begun anew
+    /// reads them afresh: another command may have moved their stored cursor
+    /// past what would tell.
     arriving: BTreeSet<String>,
-    /// Why each that can't be read can't, as last warned.
-    unread: BTreeMap<String, String>,
 }
 
 impl NewHerds {
-    /// Asks `log` every `every`, in a thread, as an authority that hangs takes
-    /// half a minute to fail.
+    /// Asks `log` now and then every `every`, in a thread, as an authority
+    /// that hangs takes half a minute to fail.
     pub fn look(log: Arc<dyn HerdLog>, every: Duration) -> Self {
         let (send, listings) = mpsc::channel();
         let (asking, ended) = mpsc::channel::<()>();
         thread::spawn(move || {
-            while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(every) {
+            loop {
                 // One that doesn't answer fails the watch's follows, which say so.
                 if let Ok(listing) = log.listing()
                     && send.send(listing).is_err()
                 {
                     return;
                 }
+                let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(every) else {
+                    return;
+                };
             }
         });
         NewHerds {
             listings,
             _asking: asking,
-            self_hosted: false,
             arriving: BTreeSet::new(),
-            unread: BTreeMap::new(),
         }
     }
 
-    /// Syncs the new herds `place` takes into `authority`, and returns those
-    /// whose first publish is over. That sends each member's whole mailbox, and
-    /// a watch that began partway through would tell its old reports as news.
-    /// So a herd waits until a second read finds no more of it. While
+    /// Syncs the herds `place` takes that the watch hasn't read, by
+    /// `handover`, into `authority`, and returns those whose first publish is
+    /// over, as read from now on. That sends each member's whole mailbox, and a
+    /// watch that began partway through would tell its old reports as news. So
+    /// a herd waits until a second read finds no more of it. While
     /// `config.toml` can't be read, which herds are followed can't be told.
     pub fn settled(
         &mut self,
         authority: &mut JoinedAuthority,
         place: &Place,
+        handover: &mut Handover,
         warn: &mut dyn FnMut(&str),
     ) -> Vec<String> {
-        if !place.follow_known {
+        let Some(read) = handover.read.as_ref().filter(|_| place.follow_known) else {
             return vec![];
-        }
+        };
         let mut new = self.arriving.clone();
-        if let Some(listing) = self.listings.try_iter().last() {
-            self.self_hosted = listing.self_hosted;
-            let listed = listing.herds.into_iter();
-            new.extend(listed.filter(|herd| !authority.states().contains_key(herd)));
+        if let Some(Listing { herds, .. }) = self.listings.try_iter().last() {
+            self.arriving.retain(|herd| herds.contains(herd));
+            handover.told.retain(|herd, _| herds.contains(herd));
+            new = herds.into_iter().filter(|h| !read.contains(h)).collect();
         }
         new.retain(|herd| place.takes(herd));
         let mut settled = vec![];
         for herd in new {
-            match authority.sync_one(&herd, self.self_hosted) {
+            match authority.sync_one(&herd) {
                 Ok(events) => {
-                    self.unread.remove(&herd);
+                    handover.told.remove(&herd);
                     let arrives = events.iter().any(|e| requests::adopts(&e.write_id));
                     let read_before = !self.arriving.insert(herd.clone());
                     if read_before && !arrives {
                         self.arriving.remove(&herd);
+                        handover.read.get_or_insert_default().insert(herd.clone());
                         settled.push(herd);
                     }
+                }
+                // Unshared since it was listed.
+                Err(e) if is_gone(&e) => {
+                    self.arriving.remove(&herd);
                 }
                 Err(e) => {
                     let why = format!(
                         "warning: {herd} is new on the authority and goes unwatched until it can \
                          be read: {e:#}"
                     );
-                    if self.unread.get(&herd) != Some(&why) {
+                    if let Some(why) = handover.untold(&herd, why) {
                         warn(&why);
-                        self.unread.insert(herd, why);
                     }
                 }
             }
@@ -117,6 +123,7 @@ mod tests {
         joined: JoinedAuthority,
         new: NewHerds,
         listings: Sender<Listing>,
+        handover: Handover,
         warned: Vec<String>,
     }
 
@@ -124,22 +131,25 @@ mod tests {
         fn new() -> Self {
             let log = Arc::new(InProcessLog::new(herd_state::fold));
             let dir = TempDir::new().unwrap();
-            let (listings, heard) = mpsc::channel();
-            let new = NewHerds {
-                listings: heard,
-                _asking: mpsc::channel().0,
-                self_hosted: false,
-                arriving: BTreeSet::new(),
-                unread: BTreeMap::new(),
-            };
+            let (new, listings) = told();
             Laptop {
                 joined: JoinedAuthority::new(log.clone(), dir.path(), &[7; 32]),
                 log,
                 dir,
                 new,
                 listings,
+                handover: Handover {
+                    read: Some(BTreeSet::new()),
+                    ..Handover::default()
+                },
                 warned: vec![],
             }
+        }
+
+        /// As a watch begun in this one's place has it.
+        fn begin_anew(&mut self) {
+            (self.new, self.listings) = told();
+            self.joined = JoinedAuthority::new(self.log.clone(), self.dir.path(), &[7; 32]);
         }
 
         fn publish(&self, herd: &str, write_id: &str, body: Value) {
@@ -150,15 +160,33 @@ mod tests {
             self.listings.send(self.log.listing().unwrap()).unwrap();
         }
 
+        fn list_only(&self, herds: &[&str]) {
+            let herds = herds.iter().map(|herd| herd.to_string()).collect();
+            let listing = self.log.listing().unwrap();
+            self.listings.send(Listing { herds, ..listing }).unwrap();
+        }
+
         /// The herds settled, by `config.toml` holding `config`.
         fn settled(&mut self, config: &str) -> Vec<String> {
             fs::write(self.dir.path().join("config.toml"), config).unwrap();
             let place = self.joined.place().clone().configured(self.dir.path());
             let warned = &mut self.warned;
-            self.new.settled(&mut self.joined, &place, &mut |why| {
+            let handover = &mut self.handover;
+            (self.new).settled(&mut self.joined, &place, handover, &mut |why| {
                 warned.push(why.to_string());
             })
         }
+    }
+
+    /// New herds by the listings sent.
+    fn told() -> (NewHerds, Sender<Listing>) {
+        let (listings, heard) = mpsc::channel();
+        let new = NewHerds {
+            listings: heard,
+            _asking: mpsc::channel().0,
+            arriving: BTreeSet::new(),
+        };
+        (new, listings)
     }
 
     fn defined() -> Value {
@@ -223,6 +251,9 @@ mod tests {
         assert_eq!(laptop.settled(""), ["gamma"]);
         laptop.list();
         assert!(laptop.settled("").is_empty());
+        laptop.begin_anew();
+        laptop.list();
+        assert!(laptop.settled("").is_empty());
 
         assert_eq!(laptop.warned.len(), 1, "{:?}", laptop.warned);
         assert!(
@@ -230,5 +261,40 @@ mod tests {
             "{:?}",
             laptop.warned
         );
+    }
+
+    #[test]
+    fn a_watch_begun_anew_reads_a_herd_twice_itself_before_it_settles() {
+        let mut laptop = Laptop::new();
+        laptop.publish("beta", "desk-adopt-1", defined());
+        laptop.list();
+        assert!(laptop.settled("").is_empty());
+
+        laptop.publish("beta", "desk-adopt-2", blocked("b-1"));
+        // As `loopherd host` here does every second.
+        let mut host = JoinedAuthority::new(laptop.log.clone(), laptop.dir.path(), &[7; 32]);
+        host.sync().unwrap();
+        laptop.begin_anew();
+        laptop.list();
+        assert!(laptop.settled("").is_empty());
+        assert_eq!(laptop.settled(""), ["beta"]);
+    }
+
+    #[test]
+    fn a_herd_unshared_while_it_arrives_is_let_go_of_unsaid() {
+        let mut laptop = Laptop::new();
+        laptop.publish("beta", "desk-adopt-1", defined());
+        laptop.list();
+        assert!(laptop.settled("").is_empty());
+        laptop.list_only(&[]);
+        assert!(laptop.settled("").is_empty());
+        assert!(laptop.settled("").is_empty());
+
+        // Gone between the list and the read.
+        laptop.list_only(&["gamma"]);
+        assert!(laptop.settled("").is_empty());
+
+        assert!(laptop.warned.is_empty(), "{:?}", laptop.warned);
+        assert!(laptop.new.arriving.is_empty());
     }
 }

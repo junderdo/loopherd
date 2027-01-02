@@ -2507,7 +2507,7 @@ fn run_shepherd_reply(
     use herd_log::HerdLog;
     let shepherd = match own_lead(authority) {
         Some(_) => None,
-        None => shepherd_here(&Session::from_env(), authority)?,
+        None => shepherd_here(&Session::from_env(), authority, None)?,
     };
     let Some(shepherd) = shepherd else {
         bail!("refused: replying to a phone message is the shepherd's");
@@ -2618,13 +2618,13 @@ fn run_joined_status(options: Options, json: bool) -> Result<i32> {
 
 fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> {
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
-    let mut early = vec![];
+    let handover = std::cell::RefCell::default();
     let mut woke = loop {
         let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
-        match watch_followed(herds, left, None, &early, &|| {})? {
+        match watch_followed(herds, left, None, &handover, &|| {})? {
             FollowedEnd::Woke(wake) => break wake,
             FollowedEnd::TimedOut => return Ok(2),
-            FollowedEnd::Rescoped(unsettled) => early = unsettled,
+            FollowedEnd::Rescoped => {}
         }
     };
     let (lines, messages) = woke.wake.take_lines();
@@ -2641,8 +2641,7 @@ fn run_joined_watch(herds: &[String], timeout: Option<Duration>) -> Result<i32> 
 enum FollowedEnd {
     Woke(Box<FollowedWake>),
     TimedOut,
-    /// As [`joined::Ended::Rescoped`].
-    Rescoped(Vec<joined::EarlyAnswer>),
+    Rescoped,
 }
 
 /// What woke a watch of followed herds, and their locks, held until it is marked read.
@@ -2717,17 +2716,20 @@ impl Heard {
 }
 
 /// Watches the followed `herds`, every one when empty, that are the calling
-/// lead's or shepherd's, or with `beside` that watch's shepherd's. Goes on with
-/// what the watch before it left `early`. Calls `reached` once the authority
-/// has answered.
+/// lead's or shepherd's, or with `beside` that watch's shepherd's. Goes on from
+/// what the watch before it left in `handover`. Calls `reached` once the
+/// authority has answered.
 fn watch_followed(
     herds: &[String],
     timeout: Option<Duration>,
     beside: Option<&Alongside>,
-    early: &[joined::EarlyAnswer],
+    handover: &std::cell::RefCell<joined::Handover>,
     reached: &dyn Fn(),
 ) -> Result<FollowedEnd> {
-    let (mut authority, pairing) = joined_authority()?;
+    let (mut authority, pairing) = joined_unsynced()?;
+    for warning in authority.sync_for_watch(&mut handover.borrow_mut())? {
+        eprintln!("loopherd watch: {warning}");
+    }
     reached();
     for herd in herds {
         if !authority.states().contains_key(herd) {
@@ -2757,16 +2759,21 @@ fn watch_followed(
         .transpose()?;
     let session = Session::from_env();
     let over = authority.place().shepherds();
+    let told = handover.borrow().shepherd.clone();
     let name = match (beside, &lead) {
         (Some(beside), _) => Some(beside.shepherd.to_string()),
         (None, Some(_)) => None,
-        (None, None) => Some(match &hosting {
-            Some(hosting) => shepherd_watching(&session, hosting)?,
+        (None, None) => Some(match (&told, &hosting) {
+            (Some(told), _) => told.clone(),
+            (None, Some(hosting)) => shepherd_watching(&session, hosting)?,
             // Which it is can't be told, and needn't be with the default over every herd.
-            None if over.values().all(|name| name == context::SHEPHERD) => context::SHEPHERD.into(),
-            None => bail!("can't tell which shepherd this session is"),
+            (None, None) if over.values().all(|name| name == context::SHEPHERD) => {
+                context::SHEPHERD.into()
+            }
+            (None, None) => bail!("can't tell which shepherd this session is"),
         }),
     };
+    handover.borrow_mut().shepherd = name.clone();
     if let Some(name) = &name {
         refuse_out_of_scope(&over, herds, name)?;
     }
@@ -2806,7 +2813,7 @@ fn watch_followed(
         config: config.as_deref(),
         open: beside.map(|beside| beside.open),
         look_every: joined::LOOK_EVERY,
-        early,
+        handover: Some(handover),
     };
     // A lead's own watch is no shepherd's, so it neither stands for one nor asks for its lead.
     let hosting = hosting.filter(|_| lead.is_none());
@@ -2850,7 +2857,7 @@ fn watch_followed(
         None => None,
     };
     let shepherd = hosting.as_ref().and_then(|hosting| {
-        joined_shepherd(&session, hosting, herds)
+        joined_shepherd(&session, hosting, herds, told.as_deref())
             .inspect_err(|e| {
                 eprintln!("loopherd watch: warning: phone messages go unclaimed here: {e:#}")
             })
@@ -2920,7 +2927,7 @@ fn watch_followed(
             _held: held,
         })),
         joined::Ended::TimedOut => FollowedEnd::TimedOut,
-        joined::Ended::Rescoped(early) => FollowedEnd::Rescoped(early),
+        joined::Ended::Rescoped => FollowedEnd::Rescoped,
     })
 }
 
@@ -2994,9 +3001,9 @@ impl FollowedWatch {
                 heard: &still_heard,
             };
             let reached = || drop(send.send(FollowedNews::Reached));
-            let mut early = vec![];
+            let handover = std::cell::RefCell::default();
             loop {
-                let news = match watch_followed(&herds, None, Some(&beside), &early, &reached) {
+                let news = match watch_followed(&herds, None, Some(&beside), &handover, &reached) {
                     // The watch prints it and ends, and the next one reads on
                     // from there, unless it drops it as no longer its own.
                     Ok(FollowedEnd::Woke(wake)) => {
@@ -3006,11 +3013,7 @@ impl FollowedWatch {
                         }
                         continue;
                     }
-                    Ok(FollowedEnd::TimedOut) => continue,
-                    Ok(FollowedEnd::Rescoped(unsettled)) => {
-                        early = unsettled;
-                        continue;
-                    }
+                    Ok(FollowedEnd::TimedOut | FollowedEnd::Rescoped) => continue,
                     Err(e) => {
                         still_heard.tell(still_heard.get().asked());
                         FollowedNews::Unread(format!("{e:#}"))
@@ -5692,14 +5695,16 @@ fn connection(pairing: serve::Joined) -> shepherd_inbox::Connection {
     }
 }
 
-/// The shepherd a joined machine's watch claims phone messages for, and
-/// those of `herds`, every one when empty, whose files name it; `None` in a member's pane.
+/// The shepherd a joined machine's watch claims phone messages for, the one
+/// `told` unless that is none, and those of `herds`, every one when empty,
+/// whose files name it; `None` in a member's pane.
 fn joined_shepherd(
     session: &Session,
     hosting: &EmbeddedAuthority,
     herds: &[String],
+    told: Option<&str>,
 ) -> Result<Option<(String, Vec<String>)>> {
-    let Some(name) = shepherd_here(session, hosting)? else {
+    let Some(name) = shepherd_here(session, hosting, told)? else {
         return Ok(None);
     };
     let paths = Paths::of(hosting).context("herd")?;
@@ -5737,8 +5742,13 @@ impl Session<'_> {
     }
 }
 
-/// The shepherd `session` is, resolved as its watch resolves it; `None` in a member's pane.
-fn shepherd_here(session: &Session, authority: &EmbeddedAuthority) -> Result<Option<String>> {
+/// The shepherd `session` is, the one `told` or else resolved as its watch
+/// resolves it; `None` in a member's pane.
+fn shepherd_here(
+    session: &Session,
+    authority: &EmbeddedAuthority,
+    told: Option<&str>,
+) -> Result<Option<String>> {
     let pane = session.pane.as_deref();
     let ledger = authority.ledger();
     let entries = ledger.entries()?;
@@ -5754,7 +5764,10 @@ fn shepherd_here(session: &Session, authority: &EmbeddedAuthority) -> Result<Opt
     if member.is_some() {
         return Ok(None);
     }
-    shepherd_watching(session, authority).map(Some)
+    match told {
+        Some(told) => Ok(Some(told.to_string())),
+        None => shepherd_watching(session, authority).map(Some),
+    }
 }
 
 /// The shepherd a watch in `session` runs as.
@@ -9206,6 +9219,16 @@ mod tests {
 
     /// What [`joined_shepherd`] claims for from `pane`, which herdr calls `agent`, in `watched`.
     fn claims_for(pane: &str, agent: Option<&str>, watched: &[&str]) -> Option<(String, String)> {
+        claims_told(None, pane, agent, watched).unwrap()
+    }
+
+    /// [`claims_for`] by a watch `told` whose it is.
+    fn claims_told(
+        told: Option<&str>,
+        pane: &str,
+        agent: Option<&str>,
+        watched: &[&str],
+    ) -> Result<Option<(String, String)>> {
         let dir = tempfile::tempdir().unwrap();
         let authority = joined_herds(dir.path());
         let herdr =
@@ -9219,8 +9242,17 @@ mod tests {
             cwd: Some("/elsewhere".into()),
         };
         let watched: Vec<String> = watched.iter().map(|h| h.to_string()).collect();
-        let found = joined_shepherd(&session, &authority, &watched).unwrap();
-        found.map(|(name, herds)| (name, herds.join(" ")))
+        let found = joined_shepherd(&session, &authority, &watched, told)?;
+        Ok(found.map(|(name, herds)| (name, herds.join(" "))))
+    }
+
+    #[test]
+    fn a_watch_begun_anew_claims_as_the_shepherd_it_was_told() {
+        let told = Some("shepherd");
+        assert!(claims_told(None, "w1:p1", None, &[]).is_err());
+        let claimed = claims_told(told, "w1:p1", None, &[]).unwrap();
+        assert_eq!(claimed, Some(("shepherd".into(), "cards docs".into())));
+        assert_eq!(claims_told(told, "w1:p2", None, &[]).unwrap(), None);
     }
 
     #[test]

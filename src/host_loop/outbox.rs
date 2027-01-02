@@ -910,7 +910,9 @@ mod tests {
 
     fn hosting(root: &Path) -> EmbeddedAuthority {
         fs::write(root.join("config.toml"), "host = \"laptop\"\n").unwrap();
-        let fold = Place::new(root, &[0; 32]).fold("desk", root).unwrap();
+        let fold = Place::new(root, &[0; 32])
+            .fold("desk", root, crate::joined::Members::Every)
+            .unwrap();
         EmbeddedAuthority::hosting(root, root, fold)
     }
 

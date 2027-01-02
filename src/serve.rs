@@ -34,6 +34,7 @@ use crate::herd_log::{HerdLog, LogError};
 pub(crate) use client::Certificate;
 pub use client::LookupFailed;
 pub(crate) use client::RemoteLog;
+pub(crate) use client::{RECONNECT_BACKOFF, RECONNECT_TRIES};
 use deadline::DeadlineStream;
 use identity::Identity;
 pub use identity::hex;
