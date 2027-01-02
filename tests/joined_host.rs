@@ -1313,6 +1313,25 @@ fn ran(laptop: &Laptop, args: &[&str]) -> (String, String, Option<i32>) {
     printed(laptop, &laptop.run(args, ""))
 }
 
+/// `text` with each `2026-12-27 00:36` in it as `TIME`.
+fn without_minutes(text: &str) -> String {
+    const SHAPE: &[u8] = b"0000-00-00 00:00";
+    let is_minute = |found: &[u8]| {
+        let mut pairs = found.iter().zip(SHAPE);
+        pairs.all(|(byte, shape)| match shape {
+            b'0' => byte.is_ascii_digit(),
+            _ => byte == shape,
+        })
+    };
+    let (mut cut, mut rest) = (String::new(), text);
+    while let Some(at) = rest.as_bytes().windows(SHAPE.len()).position(is_minute) {
+        cut += &rest[..at];
+        cut += "TIME";
+        rest = &rest[at + SHAPE.len()..];
+    }
+    cut + rest
+}
+
 /// What `out` holds, `laptop`'s own paths and the times cut out.
 fn printed(laptop: &Laptop, out: &Output) -> (String, String, Option<i32>) {
     let root = laptop.root.path().display().to_string();
@@ -1320,6 +1339,7 @@ fn printed(laptop: &Laptop, out: &Output) -> (String, String, Option<i32>) {
         let text = String::from_utf8_lossy(bytes).replace(&root, "ROOT");
         // Git spells a Windows path with forward slashes.
         let text = text.replace(&root.replace('\\', "/"), "ROOT");
+        let text = without_minutes(&text);
         let words = text.split_inclusive(char::is_whitespace);
         let mut waited = false;
         let timeless = words.map(|word| match word {
@@ -1333,6 +1353,35 @@ fn printed(laptop: &Laptop, out: &Output) -> (String, String, Option<i32>) {
         timeless.collect::<String>()
     };
     (cut(&out.stdout), cut(&out.stderr), out.status.code())
+}
+
+#[test]
+fn two_machines_output_compares_equal_whichever_minute_each_command_ran_in() {
+    let (one, other) = (embedded_with_the_herd(), embedded_with_the_herd());
+    for (laptop, at) in [
+        (&one, "2026-12-27T00:36:59Z"),
+        (&other, "2026-12-27T00:37:00Z"),
+    ] {
+        succeeded(&laptop.run(&["add", "mine", "pr", "7"], ""));
+        let mailbox = laptop.state().join("reports/pr-7/mailbox.jsonl");
+        let entry = json!({"at": at, "kind": "done", "text": "up at 00:36 on 2026-12-27"});
+        fs::write(mailbox, format!("{entry}\n")).unwrap();
+    }
+
+    let reports = ["reports", "pr-7", "--all"];
+    let (out, err, code) = ran(&one, &reports);
+    assert_eq!(
+        (out.as_str(), code),
+        ("pr-7 done TIME UTC up at 00:36 on 2026-12-27\n", Some(0)),
+        "{err}"
+    );
+    assert_eq!((out, err, code), ran(&other, &reports));
+    // A table's time without its zone, and an RFC 3339 one.
+    for args in [&["stats"][..], &["stats", "--json"]] {
+        let (out, err, _) = ran(&one, args);
+        assert!(out.contains("TIME "), "{args:?}: {out}{err}");
+        assert!(!out.contains("202"), "{args:?}: {out}{err}");
+    }
 }
 
 /// What `loopherd view` prints and exits with where it has no terminal. Given
