@@ -45,7 +45,7 @@ pub fn run(
         }
         said.clone_from(&pass.failed);
         passed(pass);
-        watch.show(watched);
+        watch.show_open(watched, pushed.open());
         match watch.signals.recv_timeout(poll) {
             Ok(Signal::Invalidated) => pushed.changed(),
             Ok(Signal::Live(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -111,6 +111,11 @@ impl Default for PushedAgents {
 }
 
 impl PushedAgents {
+    /// Every pane herdr had open when it last answered.
+    pub(super) fn open(&self) -> Vec<String> {
+        self.open.clone()
+    }
+
     pub(super) fn changed(&mut self) {
         self.unread = true;
     }

@@ -691,7 +691,10 @@ time ([D363](decisions/D363.md)):
   again ([D502](decisions/D502.md)).
 It refuses on a machine that isn't joined, and when `config.toml`'s `host`
 isn't the device it paired as. `doctor` fails on a joined machine with live
-members of followed herds while no `loopherd host` runs.
+members of followed herds, or with [shared herds](#share-a-herd), while no
+`loopherd host` runs. On a machine with both, one `loopherd host` does both
+jobs, and `doctor` also fails for an older one that only publishes: update and
+restart it.
 
 `retire`, `release` and `revive` run here for this machine's own members,
 offline too, and queue their writes for `loopherd host` to send
@@ -1074,10 +1077,11 @@ It refuses, changing nothing and saying what to do, when:
 - another device publishes a herd of that name. Rename this one with
   `loopherd herd rename`;
 - an event is over 65,536 bytes, unless the authority is a machine's own
-  `serve`, which takes larger ones;
-- this machine has unretired members of herds it follows. For now a machine
-  either shares herds or runs members of followed ones, so `add`, `lead` and
-  `feed` for a followed herd refuse too while it shares one.
+  `serve`, which takes larger ones.
+
+A machine may share herds and run members of herds it follows at once
+([D526](decisions/D526.md)); only the shared ones' members go up from here as
+the herd's own.
 
 If it stops partway it says whether anything went up. If nothing did, the
 herd is private again. Otherwise `loopherd host` goes on sending the rest,
@@ -1330,8 +1334,12 @@ would run ([D423](decisions/D423.md)). Its last line names the cause:
 loopherd authority: run requests and publish the herds: the host loop panicked: <what went wrong>
 ```
 
-`loopherd host` exits the same way. Neither starts itself again, so on a host
-you rely on, run it under a supervisor (systemd, or your system's service
+`loopherd host` has two jobs: publishing this machine's shared herds, and
+hosting its members of followed ones. If one fails or panics, it warns, begins
+that job again after five seconds, and goes on with the other
+([D526](decisions/D526.md)). On the old `[authority] url` form it exits as
+`serve` does. Neither starts itself again once it has exited, so on a host you
+rely on, run it under a supervisor (systemd, or your system's service
 manager) that restarts it when it exits. With systemd, as
 `~/.config/systemd/user/loopherd-serve.service`:
 
