@@ -370,7 +370,7 @@ fn clear(
 }
 
 /// What a `resume_only` restart found that its `/clear` may not have emptied;
-/// empty when the SessionStart hook saw the `/clear` land.
+/// empty when the SessionStart hook saw a `/clear` land since the last stop.
 #[derive(Default)]
 struct BeforeClear {
     /// The sessions its member had before the `/clear`.
@@ -401,7 +401,7 @@ impl BeforeClear {
             .map(|_| {
                 format!(
                     "{name}'s ledger session {session} continues its old one, and nothing shows a \
-                     /clear did that; if its pane didn't show a cleared session, the handoff prompt went into \
+                     /clear since it last stopped; if its pane didn't show a cleared session, the handoff prompt went into \
                      the old conversation"
                 )
             });
@@ -424,39 +424,36 @@ fn check_cleared(
 ) -> Result<BeforeClear> {
     let name = req.name;
     let sent = sent_clear(req, handoff)?;
-    let stop = match last_stop(req.mailboxes, name) {
-        // Only a forced restart gets here with a mailbox it can't read.
-        Err(e) if sent.is_some() => Err(e),
-        stop => Ok(stop?),
+    let in_progress = "if its pane didn't show a cleared session, the handoff prompt went into a \
+                       conversation still in progress";
+    let (stop, unread) = match last_stop(req.mailboxes, name) {
+        Ok(stop) => (stop, None),
+        Err(e) if req.force => (
+            None,
+            Some(format!(
+                "when {name} last stopped can't be read ({e:#}); {in_progress}"
+            )),
+        ),
+        Err(e) => return Err(e),
     };
-    if let Ok(stop) = &stop
-        && landed_since(req, stop.as_ref(), session)?
-    {
+    if unread.is_none() && landed_since(req, stop.as_ref(), session)? {
         return Ok(BeforeClear::default());
     }
     if let Some(sent) = sent {
-        let went_on = match &stop {
-            Err(e) => Some(format!(
-                "whether {name} stopped again can't be read ({e:#})"
-            )),
-            Ok(Some((at, stopped_in))) if sent.stopped_since(at) => Some(format!(
-                "{name} stopped{}",
-                match stopped_in {
-                    Some(session) => format!(" in session {session}"),
-                    None => String::new(),
-                }
-            )),
-            Ok(_) => None,
-        };
+        let went_on = stop.filter(|(at, _)| sent.stopped_since(at)).map(|(_, stopped_in)| {
+            let stopped_in = stopped_in.map_or(String::new(), |s| format!(" in session {s}"));
+            format!(
+                "{name} stopped{stopped_in} after a restart sent it a /clear, and nothing shows a /clear \
+                 since that stop; {in_progress}"
+            )
+        });
         return Ok(BeforeClear {
-            went_on: went_on.map(|what| {
-                format!(
-                    "{what} after a restart sent it a /clear, and nothing shows a /clear landed since; if its \
-                     pane didn't show a cleared session, the handoff prompt went into a conversation still \
-                     in progress"
-                )
-            }),
-            continued: sent.old.as_deref().map(req.live),
+            continued: sent
+                .old
+                .as_deref()
+                .map(req.live)
+                .filter(|_| unread.is_none()),
+            went_on: unread.or(went_on),
             sessions: sent.old.into_iter().chain(sent.old_live).collect(),
         });
     }
@@ -469,19 +466,19 @@ fn check_cleared(
             }
         };
         return Err(Refusal::NotReady(format!(
-            "nothing shows {name} was cleared since its handoff: no restart has timed out since that handoff \
+            "nothing shows {name} was cleared since its handoff and left so: no restart has timed out since that handoff \
              was last written with a /clear that could have cleared its current session, and loopherd's \
-             SessionStart hook saw no /clear start its ledger session since its last stop; run loopherd \
-             restart {}, which clears it first{hint}",
+             SessionStart hook saw no /clear since its last stop, or saw it move to another session after \
+             one; run loopherd restart {}, which clears it first{hint}",
             quote(name)
         ))
         .into());
     }
-    let stopped_in = stop?.and_then(|(_, session)| session);
+    let stopped_in = stop.and_then(|(_, session)| session);
     Ok(BeforeClear {
         continued: stopped_in.as_deref().map(req.live),
         sessions: stopped_in.into_iter().collect(),
-        went_on: None,
+        went_on: unread,
     })
 }
 
@@ -493,20 +490,26 @@ fn landed_since(
     session: Option<&str>,
 ) -> Result<bool> {
     let marks = req.mailboxes.marks();
-    let (Some(landed), Some(session), Some((at, Some(stopped_in)))) =
-        (marks.read(req.name, CLEAR_LANDED)?, session, stop)
-    else {
+    let (Some(landed), Some(session)) = (marks.read(req.name, CLEAR_LANDED)?, session) else {
         return Ok(false);
     };
     let live = (req.live)(&landed);
-    if live != (req.live)(session) || *stopped_in == landed || *stopped_in == live {
+    if live != (req.live)(session) {
         return Ok(false);
     }
-    if (req.live)(stopped_in) != live {
+    let Some((at, stopped_in)) = stop else {
         return Ok(true);
+    };
+    if let Some(stopped_in) = stopped_in {
+        if *stopped_in == landed || *stopped_in == live {
+            return Ok(false);
+        }
+        if (req.live)(stopped_in) != live {
+            return Ok(true);
+        }
     }
-    // The /clear continued the session it stopped in, or it stopped partway
-    // along the cleared session's own continuations: only the times tell.
+    // The stop names no session, the /clear continued the one it names, or that one is
+    // partway along the cleared session's own continuations: only the times tell.
     let stopped = humantime::parse_rfc3339(at).ok();
     let landed = marks.stamp(req.name, CLEAR_LANDED)?.map(|s| s.modified);
     Ok(stopped
@@ -1016,6 +1019,9 @@ pub const CLEAR_SENT: &str = "clear-sent";
 /// until the member stops or moves to another.
 pub const CLEAR_LANDED: &str = "clear-landed";
 
+/// Starts the third line of a mark that holds no last stop.
+const SENT_AT: &str = "sent ";
+
 /// What a member had when a restart sent it a `/clear`.
 struct SentClear {
     /// Its ledger session, if one was recorded.
@@ -1025,12 +1031,14 @@ struct SentClear {
     /// When it last stopped, empty if it never had; `None` when that
     /// couldn't be read, or in an older release's mark.
     last_stop: Option<String>,
-    /// When the mark was written.
+    /// When it was sent.
     at: SystemTime,
 }
 
 impl SentClear {
-    /// A line for each field; an older release wrote only the first.
+    /// A line for each session, then the last stop or, without it, when this
+    /// was sent, which writing the mark back would lose. An older release
+    /// wrote only the first.
     fn text(&self) -> String {
         let (old, old_live) = (self.old.as_deref(), self.old_live.as_deref());
         let sessions = format!(
@@ -1040,18 +1048,26 @@ impl SentClear {
         );
         match &self.last_stop {
             Some(at) => format!("{sessions}\n{at}\n"),
-            None => sessions,
+            None => format!(
+                "{sessions}\n{SENT_AT}{}\n",
+                humantime::format_rfc3339_nanos(self.at)
+            ),
         }
     }
 
-    fn parse(text: &str, at: SystemTime) -> SentClear {
+    /// Reads [`SentClear::text`] from a mark written at `written`.
+    fn parse(text: &str, written: SystemTime) -> SentClear {
         let mut lines = text.lines().map(String::from);
         let mut session = || lines.next().filter(|s| !s.is_empty());
+        let (old, old_live) = (session(), session());
+        let last = lines.next();
+        let sent_at = last.as_deref().and_then(|l| l.strip_prefix(SENT_AT));
+        let at = sent_at.and_then(|at| humantime::parse_rfc3339(at).ok());
         SentClear {
-            old: session(),
-            old_live: session(),
-            last_stop: lines.next(),
-            at,
+            old,
+            old_live,
+            at: at.unwrap_or(written),
+            last_stop: last.filter(|l| !l.starts_with(SENT_AT)),
         }
     }
 
@@ -2398,10 +2414,10 @@ mod tests {
 
     #[test]
     fn resume_prompt_only_refuses_a_member_nothing_shows_was_cleared_unless_forced() {
-        let refusal = "nothing shows lh-1 was cleared since its handoff: no restart has timed out since \
+        let refusal = "nothing shows lh-1 was cleared since its handoff and left so: no restart has timed out since \
                        that handoff was last written with a /clear that could have cleared its current \
-                       session, and loopherd's SessionStart hook saw no /clear start its ledger session \
-                       since its last stop; run loopherd restart 'lh-1', which clears it first";
+                       session, and loopherd's SessionStart hook saw no /clear since its last stop, or \
+                       saw it move to another session after one; run loopherd restart 'lh-1', which clears it first";
         for (caller, hint) in [
             (
                 None,
@@ -2641,7 +2657,7 @@ mod tests {
                 warnings,
                 [
                     "warning: lh-1's ledger session new continues its old one, and nothing shows a \
-                  /clear did that; if its pane didn't show a cleared session, the handoff prompt \
+                  /clear since it last stopped; if its pane didn't show a cleared session, the handoff prompt \
                   went into the old conversation"
                 ],
                 "{recorded}"
@@ -2721,6 +2737,97 @@ mod tests {
             stopped_at(&w, &humantime::format_rfc3339(at).to_string(), "s1");
             let resumed = resume_only(&w, false, "s1").unwrap();
             assert_eq!(resumed.contains("warning"), warned, "{resumed}");
+        }
+    }
+
+    #[test]
+    fn a_restored_mark_without_a_last_stop_still_warns_of_a_stop_since_it_was_sent() {
+        // An older release's mark, then one whose sender couldn't read the mailbox.
+        let sent = SystemTime::now() - Duration::from_secs(60);
+        let unread = format!("old\nold\n{SENT_AT}{}\n", humantime::format_rfc3339(sent));
+        for text in ["old", &unread] {
+            let mut w = World::new();
+            handed_off_in_old(&w);
+            let handoff = w.state.path().join("handoffs/lh-1/handoff.md");
+            let mailboxes = FileMailboxes::in_state(w.state.path());
+            mailboxes.marks().write("lh-1", CLEAR_SENT, text).unwrap();
+            for (path, at) in [
+                (w.state.path().join("reports/lh-1.clear-sent"), sent),
+                (handoff, sent - Duration::from_secs(60)),
+            ] {
+                let file = fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(at).unwrap();
+            }
+            let stopped = humantime::format_rfc3339(sent + Duration::from_secs(30));
+            stopped_at(&w, &stopped.to_string(), "s1");
+            w.herdr.fail_prompt = true;
+            let in_s1 = |r: &mut AgentRecord| r.session_id = Some("s1".into());
+            for _ in 0..2 {
+                w.restart_as(false, false, None, &in_s1).0.unwrap_err();
+            }
+            w.herdr.fail_prompt = false;
+            let resumed = resume_only(&w, false, "s1").unwrap();
+            assert!(
+                resumed.contains("warning: lh-1 stopped in session s1 after a restart"),
+                "{resumed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_warning_of_a_stop_after_a_clear_the_hook_saw_doesn_t_deny_that_clear() {
+        let w = World::new();
+        handed_off_in_old(&w);
+        w.restart(false, false).0.unwrap_err();
+        session_starts(&w, "clear", "new");
+        stopped_at(&w, "2026-11-02T09:30:00Z", "new");
+        let resumed = resume_only_continued(&w, "new").0.unwrap();
+        let end = "the handoff prompt went into";
+        assert_eq!(
+            resumed.lines().skip(1).collect::<Vec<_>>(),
+            [
+                format!(
+                    "warning: lh-1's ledger session new continues its old one, and nothing shows a /clear \
+                     since it last stopped; if its pane didn't show a cleared session, {end} the old \
+                     conversation"
+                ),
+                format!(
+                    "warning: lh-1 stopped in session new after a restart sent it a /clear, and nothing \
+                     shows a /clear since that stop; if its pane didn't show a cleared session, {end} a \
+                     conversation still in progress"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_clear_the_hook_saw_after_a_stop_that_names_no_session_is_accepted_without_a_warning() {
+        for timed_out in [true, false] {
+            let w = World::new();
+            w.handed_off();
+            if timed_out {
+                w.restart(false, false).0.unwrap_err();
+            }
+            session_starts(&w, "clear", "new");
+            let resumed = resume_only_continued(&w, "new").0.unwrap();
+            assert!(!resumed.contains("warning"), "{resumed}");
+        }
+    }
+
+    #[test]
+    fn a_forced_resume_prompt_warns_of_a_mailbox_it_can_t_read() {
+        for timed_out in [true, false] {
+            let w = World::new();
+            fs::create_dir_all(w.state.path().join("reports/lh-1/mailbox.jsonl")).unwrap();
+            if timed_out {
+                w.restart(true, false).0.unwrap_err();
+            }
+            let resumed = resume_only(&w, true, "new").unwrap();
+            assert!(
+                resumed.contains("warning: when lh-1 last stopped can't be read ("),
+                "{resumed}"
+            );
+            assert!(!resumed.contains("nothing shows"), "{resumed}");
         }
     }
 

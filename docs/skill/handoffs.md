@@ -133,7 +133,8 @@ the handoff aside and records the start as a restart does, so no later
 restart or revive replays it. Without `--force` it refuses a member nothing
 shows was cleared: no restart's `/clear` timed out since the handoff was
 written, and the SessionStart hook saw no `/clear` by hand since its last
-stop (a `/branch` or `/resume` isn't one). When it
+stop (a `/branch` or `/resume` isn't one, and leaving the cleared session
+by one undoes it). When it
 warns that the ledger session is still the one from before the `/clear`, a
 later revive would resume that old conversation: run `loopherd install-hook`
 if the SessionStart hook is missing, then `loopherd doctor`, and set the
