@@ -144,7 +144,7 @@ struct Seen {
 }
 
 /// How much of what was read is kept to tell an append from a rewrite.
-const TAIL_LEN: usize = 256;
+pub const TAIL_LEN: usize = 256;
 
 /// The last `continued-in`, `user` or `assistant` record: the session it
 /// continued in, or none for a turn or an unusable record.
