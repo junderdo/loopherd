@@ -249,7 +249,8 @@ after its `done`: your broker refuses it before then, since it replaces
 what the human may be typing there.
 Hand its PR to `loopherd land <n> <full head sha>` as for a worker's: on
 an attended member's PR it waits on the checks alone, runs no gate, and
-merges with `merge` on or asks the human with it off. Send a failing
+merges with `merge` on or asks the human with it off. It does gate one whose
+branch a worker is also on, or was until it retired (D478). Send a failing
 check or a conflict it wakes you with back to the grill with `loopherd
 tell`, the one command your broker lets through to it, then run the
 after-merge steps once it merges. After its merge, move its card to Done and run `feed`, which
