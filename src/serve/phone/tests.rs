@@ -571,6 +571,38 @@ fn a_requests_answer_comes_back_once_the_authority_writes_it() {
 }
 
 #[test]
+fn a_requests_answer_is_shown_from_any_host_since_it_was_sent() {
+    let defined = || json!({"kind": "herd.defined", "definition": "", "prompts": {}});
+    for (answered_by, answered_first) in [("desktop", true), ("laptop", false), ("laptop", true)] {
+        let served = served();
+        let log = served.log.as_ref();
+        append(log, "alpha", "desktop-adopt-1", defined());
+        let request = json!({"kind": "request", "verb": "resume"});
+        let seq = append(log, "alpha", "phone-1", request);
+        let done = json!({
+            "kind": "request.done", "request": seq, "verb": "resume", "code": 0,
+            "message": "resumed alpha", "actor": {"device": answered_by},
+        });
+        let mut events = vec![
+            (format!("{answered_by}-done-{seq}"), done),
+            ("laptop-sync-2".to_string(), defined()),
+        ];
+        if !answered_first {
+            events.reverse();
+        }
+        for (write_id, body) in events {
+            append(log, "alpha", &write_id, body);
+        }
+        let path = format!("/v1/phone/herds/alpha/requests/{seq}");
+        let answer = get(&served, &path).json();
+        assert_eq!(
+            answer["done"]["message"], "resumed alpha",
+            "{answered_by}, {answered_first}"
+        );
+    }
+}
+
+#[test]
 fn an_unpaired_or_revoked_browser_gets_no_data_and_no_verbs() {
     let served = served();
     herd_with_a_questioning_member(served.log.as_ref());
