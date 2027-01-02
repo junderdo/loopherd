@@ -1504,6 +1504,18 @@ struct PaneShown {
     session: Option<String>,
 }
 
+impl FoldLedger {
+    /// Whether `name`'s host last published its pane on a session other than
+    /// the ledger's as it is now, which may have caught up since.
+    fn mismatched(&self, name: &str) -> bool {
+        let Some((record, pane)) = self.entries.get(name).zip(self.panes.get(name)) else {
+            return false;
+        };
+        let (ours, theirs) = (&record.session_id, &pane.session);
+        !record.retired && ours.is_some() && theirs.is_some() && ours != theirs
+    }
+}
+
 impl Ledger for FoldLedger {
     fn entries(&self) -> Result<BTreeMap<String, AgentRecord>> {
         Ok(self.entries.clone())
@@ -1884,9 +1896,7 @@ impl Herdr for PaneStates<'_> {
                 pane_id: record.pane_id.clone(),
                 tab_id: String::new(),
                 status,
-                // Compared with the ledger's as it is now, which may have caught up since.
-                session_id: (pane.and_then(|pane| pane.session.clone()))
-                    .or_else(|| record.session_id.clone()),
+                session_id: record.session_id.clone(),
                 launch_pending: false,
                 cwd: None,
                 title: None,
@@ -2187,7 +2197,14 @@ fn herds_status(
     let members = view.herds.iter_mut().flat_map(|h| &mut h.members);
     let members = members.chain(&mut view.ungrouped);
     let members = members.chain(view.retired.iter_mut().flatten());
-    members.for_each(|member| member.followed = true);
+    for member in members {
+        member.followed = true;
+        // Wherever it is hosted, as its host has compared the sessions (D392).
+        if ledger.mismatched(&member.name) {
+            member.session_mismatch = true;
+            member.subagents.clear();
+        }
+    }
     Ok(shown)
 }
 
@@ -5549,6 +5566,7 @@ mod status_tests {
     use super::*;
     use crate::herd_log::InProcessLog;
     use crate::herd_view::Options;
+    use crate::host_loop::requests::Writer;
     use crate::report::{Background, Stop, Tally};
     use crate::status::Format;
 
@@ -6167,10 +6185,9 @@ mod status_tests {
     /// A joined machine's `status` of `lh-1`, as JSON and as text, once its
     /// host published it in its pane on session `other`, with a subagent
     /// running in each session, and then `later` came.
-    fn status_of_a_taken_over_member(later: &[Value]) -> (Value, String) {
+    fn status_of_a_taken_over_member(writer: Writer, later: &[Value]) -> (Value, String) {
         use crate::authority::Authority;
         use crate::host_loop::mirror::Mirror;
-        use crate::host_loop::requests::Writer;
         use crate::report::{Body, Subagent};
 
         let desk = TempDir::new().unwrap();
@@ -6201,7 +6218,7 @@ mod status_tests {
             display_agent: None,
         };
         let log = Arc::new(InProcessLog::new(herd_state::fold));
-        let pass = Mirror::new(&host, &*log, desk.path(), Writer::Authority).pass(Some(&[agent]));
+        let pass = Mirror::new(&host, &*log, desk.path(), writer).pass(Some(&[agent]));
         assert!(pass.failed.is_empty(), "{:?}", pass.failed);
         for (n, body) in later.iter().enumerate() {
             log.append("alpha", &format!("later-{n}"), body.clone())
@@ -6222,7 +6239,7 @@ mod status_tests {
 
     #[test]
     fn status_shows_a_member_mismatched_on_its_host_as_a_session_mismatch_with_no_subagents() {
-        let (member, text) = status_of_a_taken_over_member(&[]);
+        let (member, text) = status_of_a_taken_over_member(Writer::Authority, &[]);
 
         assert_eq!(member["session_mismatch"], true, "{member}");
         assert_eq!(member["status"], "working");
@@ -6231,9 +6248,30 @@ mod status_tests {
         assert!(text.contains("  lh-1  working, session mismatch"), "{text}");
     }
 
+    #[test]
+    fn status_shows_a_session_mismatch_with_no_subagents_in_a_herd_a_device_publishes() {
+        let desktop = || Writer::Device("desktop".into());
+        let (member, text) = status_of_a_taken_over_member(desktop(), &[]);
+
+        assert_eq!(member["host"], "desktop", "{member}");
+        assert_eq!(member["session_mismatch"], true, "{member}");
+        assert_eq!(member["subagents"], json!([]));
+        assert!(
+            text.contains("  lh-1  on desktop, session mismatch"),
+            "{text}"
+        );
+
+        let mut fixed = record("lh-1");
+        fixed["session_id"] = json!("other");
+        let set = json!({"kind": "ledger.member_set", "member": "lh-1", "record": fixed});
+        let (member, _) = status_of_a_taken_over_member(desktop(), &[set]);
+        assert_eq!(member.get("session_mismatch"), None, "{member}");
+        assert_eq!(member["subagents"][0]["id"], "sub-other", "{member}");
+    }
+
     /// Whether the taken-over member reads mismatched after `later`, and its subagents' ids.
     fn mismatched_after(later: Value) -> (bool, Vec<String>) {
-        let (member, _) = status_of_a_taken_over_member(&[later]);
+        let (member, _) = status_of_a_taken_over_member(Writer::Authority, &[later]);
         let subagents = member["subagents"].as_array().unwrap().iter();
         assert_eq!(member["status"], "working", "{member}");
         (

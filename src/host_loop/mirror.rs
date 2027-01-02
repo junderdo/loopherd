@@ -87,6 +87,8 @@ pub(super) struct PushedAgents {
     /// The herds herdr's latest answer was applied to.
     applied: BTreeSet<String>,
     open: Vec<String>,
+    /// Each member's ledger session when herdr last answered.
+    sessions: BTreeMap<String, Option<String>>,
     /// Each herd's panes when they were last found.
     shown: BTreeMap<String, Vec<String>>,
     wait: Duration,
@@ -100,6 +102,7 @@ impl Default for PushedAgents {
             in_pass: false,
             applied: BTreeSet::new(),
             open: vec![],
+            sessions: BTreeMap::new(),
             shown: BTreeMap::new(),
             wait: AGENTS_WAIT,
             retry_at: None,
@@ -112,10 +115,17 @@ impl PushedAgents {
         self.unread = true;
     }
 
-    /// herdr's answer to a push some herd still lacks, or `None`. A session
-    /// Claude continued counts as the one it continued in, by `ledger`'s members.
+    /// herdr's answer to a push some herd still lacks, or `None`. A member's
+    /// session changing in `ledger` counts as a push, as its pane may now be on
+    /// another than the ledger's. A session Claude continued counts as the one
+    /// it continued in, by `ledger`'s members.
     pub(super) fn read(&mut self, herdr: &dyn Herdr, ledger: &dyn Ledger) -> Option<Vec<Agent>> {
         self.in_pass = false;
+        // A ledger that can't be read fails the pass, so herdr is asked again.
+        let entries = ledger.entries().ok();
+        self.unread |= entries.iter().flatten().any(|(name, record)| {
+            (self.sessions.get(name)).is_some_and(|session| *session != record.session_id)
+        });
         if !self.unread || self.retry_at.is_some_and(|at| Instant::now() < at) {
             return None;
         }
@@ -123,9 +133,10 @@ impl PushedAgents {
         let hung = matches!(answer, Ok(None));
         self.retry_at = hung.then(|| Instant::now() + HUNG_BACKOFF);
         let mut agents = answer.ok()??;
-        // A ledger that can't be read fails the pass, so herdr is asked again.
-        if let Ok(entries) = ledger.entries() {
+        if let Some(entries) = entries {
             follow_continued(herdr, &mut agents, entries.values());
+            let sessions = entries.into_iter().map(|(name, r)| (name, r.session_id));
+            self.sessions = sessions.collect();
         }
         self.unread = false;
         self.in_pass = true;
@@ -1891,6 +1902,36 @@ mod tests {
         // A reader from before sessions were told reads this alone.
         assert_eq!(state["panes"]["ann"], "working");
         assert_eq!(state["pane_sessions"]["ann"], "other");
+    }
+
+    #[test]
+    fn a_ledger_session_that_changes_with_no_push_is_compared_with_the_panes_again() {
+        use crate::herdr::fake::FakeHerdr;
+
+        let mut desk = Desk::new().with_member("ann");
+        let herdr = FakeHerdr::new(&[]).with_live_agent(Some("ann"), Some("own"), "w1:p3");
+        let mut pushed = PushedAgents::default();
+        let mut told_with = |session: &str| {
+            let set = &mut |ann: &mut AgentRecord| {
+                ann.session_id = Some(session.into());
+                Ok(())
+            };
+            desk.authority.ledger_mut().update("ann", set).unwrap();
+            let before = herdr.calls();
+            for _ in 0..3 {
+                let (pass, _) = pass_with_pushes(&desk.mirror(), &herdr, &mut pushed);
+                assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+            }
+            let state = desk.log.snapshot("alpha").unwrap().state;
+            (
+                herdr.calls() - before,
+                state["pane_sessions"]["ann"].clone(),
+            )
+        };
+
+        assert_eq!(told_with("own"), (1, Value::Null));
+        assert_eq!(told_with("taken"), (1, json!("own")));
+        assert_eq!(told_with("own"), (1, Value::Null));
     }
 
     #[test]

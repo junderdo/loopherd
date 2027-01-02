@@ -699,6 +699,16 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_members_pane_session_goes_with_it() {
+        let pane = json!({"kind": "pane.state", "member": "ann", "state": "idle", "session": "s"});
+        let mut told = vec![set("ann", false), pane];
+        assert_eq!(folded(told.clone())["pane_sessions"], json!({"ann": "s"}));
+
+        told.push(json!({"kind": "ledger.member_removed", "member": "ann"}));
+        assert_eq!(folded(told)["pane_sessions"], json!({}));
+    }
+
+    #[test]
     fn a_loop_line_in_a_state_from_before_the_kind_folds_and_diffs_as_in_a_new_one() {
         let mut before = folded(vec![set("ann", false)]);
         before.as_object_mut().unwrap().remove("loop");
