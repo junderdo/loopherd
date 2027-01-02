@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1603,6 +1603,68 @@ fn listing_the_herds_of_an_authority_that_stalls_says_it_is_unreachable_once() {
         remote.herds().unwrap_err().to_string(),
         "the authority is unreachable: it didn't answer within 500ms"
     );
+}
+
+/// An address whose host resolves to `first`, then to `later` at every lookup after that, and the lookups made.
+fn moving(first: SocketAddr, later: SocketAddr) -> (Address, Arc<AtomicUsize>) {
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let counted = lookups.clone();
+    let lookup = move || match counted.fetch_add(1, Ordering::SeqCst) {
+        0 => Ok(vec![first]),
+        _ => Ok(vec![later]),
+    };
+    let address = Address::looked_up_by("authority.test:7443", Arc::new(lookup)).unwrap();
+    (address, lookups)
+}
+
+/// Nothing can listen on port 0, and 127.0.0.2 refuses it even under WSL2's mirrored networking.
+const REFUSING: &str = "127.0.0.2:0";
+
+#[test]
+fn an_authority_whose_host_moved_is_looked_up_again_and_reached_from_then_on() {
+    let dir = TempDir::new().unwrap();
+    let running = serve_with_token(dir.path(), Arc::new(InProcessLog::new(bodies)), TOKEN);
+    let (address, lookups) = moving(REFUSING.parse().unwrap(), running.addrs()[0]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+    let mut follower = remote.follow("alpha", 0);
+
+    remote.append("alpha", "w1", json!(1)).unwrap();
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+
+    assert!(matches!(follower.next(), Ok(Followed::Event(event)) if event.seq == 1));
+    remote.herds().unwrap();
+    assert_eq!(lookups.load(Ordering::SeqCst), 2, "the new address is kept");
+}
+
+#[test]
+fn a_follower_looks_its_moved_authority_up_again() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(InProcessLog::new(bodies));
+    log.append("alpha", "w1", json!(1)).unwrap();
+    let running = serve_with_token(dir.path(), log, TOKEN);
+    let (address, _) = moving(REFUSING.parse().unwrap(), running.addrs()[0]);
+    let certificate = Certificate::Pinned(running.fingerprint());
+    let remote = RemoteLog::new(address, certificate, TOKEN).unwrap();
+
+    let followed = remote.follow("alpha", 0).next();
+    assert!(
+        matches!(&followed, Ok(Followed::Event(event)) if event.seq == 1),
+        "{followed:?}"
+    );
+}
+
+#[test]
+fn a_follower_looks_an_unreachable_authority_up_once_a_round() {
+    let refusing = REFUSING.parse().unwrap();
+    let (address, lookups) = moving(refusing, refusing);
+    let remote = RemoteLog::new(address, Certificate::Pinned([0; 32]), TOKEN).unwrap();
+    let mut follower = remote.follow("alpha", 0);
+
+    for looked_up in [2, 3] {
+        assert!(matches!(follower.next(), Err(LogError::Transport(_))));
+        assert_eq!(lookups.load(Ordering::SeqCst), looked_up);
+    }
 }
 
 /// Asserts `failed` is the transport error of an authority that gave no answer within `bound`.
