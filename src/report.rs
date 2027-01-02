@@ -1248,6 +1248,28 @@ fn rename(dir: &Path, names: &[(String, String)], step: Step) -> Result<MovedMai
     })
 }
 
+/// Has `replace` write another file in place of `name`'s mailbox in `dir`, the
+/// first `same` bytes of both being alike, and each cursor further on read from
+/// there again: an entry may stand before it that it never read.
+pub fn replace_mailbox(
+    dir: &Path,
+    name: &str,
+    same: usize,
+    replace: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let [_, key] = mailbox_keys(name);
+    let mut held = vec![];
+    for cursor in Cursor::ALL {
+        held.push(cursor.lock(dir)?);
+        let mut offsets = cursor.load(dir)?;
+        if offsets.read_to(&key) > same {
+            offsets.0.insert(key.clone(), same);
+            cursor.save(dir, &offsets)?;
+        }
+    }
+    replace()
+}
+
 /// Makes each cursor's offsets of `names`, old and new, `saved`'s again.
 fn restore_offsets(
     dir: &Path,

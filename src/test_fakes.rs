@@ -533,12 +533,19 @@ pub(crate) struct FarLog {
     pub cut_after: std::sync::Mutex<Option<usize>>,
     /// After how many events others write so much that it takes nothing more just then.
     pub drained_after: std::sync::Mutex<Vec<usize>>,
-    /// After how many events it refuses one as too fast, and takes those behind it.
-    pub refuse_one_after: std::sync::Mutex<Option<usize>>,
-    /// How many events landed.
+    /// The writes it refuses, by how many arrived before, each with why. It takes those behind them.
+    pub refuses: std::sync::Mutex<std::collections::BTreeMap<usize, crate::herd_log::LogError>>,
+    /// The write IDs it refused as used for another event, which stay so.
+    reused: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// How long it is over each write of a batch.
+    pub each_takes: std::time::Duration,
+    /// How many writes arrived, and how many of them landed.
+    arrived: std::sync::atomic::AtomicUsize,
     landed: std::sync::atomic::AtomicUsize,
     /// How many writes it refused as too fast.
     pub refused: std::sync::atomic::AtomicUsize,
+    /// The events that landed behind one refused in their batch.
+    pub overtook: std::sync::Mutex<Vec<serde_json::Value>>,
     /// The size of each batch it was sent.
     pub batches: std::sync::Mutex<Vec<usize>>,
     /// How long it has been running.
@@ -557,13 +564,36 @@ impl FarLog {
             start: std::time::Instant::now(),
             cut_after: std::sync::Mutex::default(),
             drained_after: std::sync::Mutex::default(),
-            refuse_one_after: std::sync::Mutex::default(),
+            refuses: std::sync::Mutex::default(),
+            reused: std::sync::Mutex::default(),
+            each_takes: std::time::Duration::ZERO,
+            arrived: std::sync::atomic::AtomicUsize::new(0),
             landed: std::sync::atomic::AtomicUsize::new(0),
             refused: std::sync::atomic::AtomicUsize::new(0),
+            overtook: std::sync::Mutex::default(),
             batches: std::sync::Mutex::default(),
             now: std::sync::Mutex::default(),
             tokens: std::sync::Mutex::new((burst, std::time::Duration::ZERO)),
         }
+    }
+
+    /// One that takes everything at once but the writes `refused`, by how many arrived before.
+    pub fn refusing(
+        refused: impl IntoIterator<Item = usize>,
+        why: &crate::herd_log::LogError,
+    ) -> FarLog {
+        let refuses = refused.into_iter().map(|at| (at, why.clone())).collect();
+        FarLog {
+            refuses: std::sync::Mutex::new(refuses),
+            ..FarLog::new(f64::INFINITY)
+        }
+    }
+
+    /// Refuses as too fast the write after the next `takes`.
+    pub fn refuse_later(&self, takes: usize) {
+        let arrived = self.arrived.load(std::sync::atomic::Ordering::SeqCst);
+        let mut refuses = self.refuses.lock().unwrap();
+        refuses.insert(arrived + takes, too_fast());
     }
 
     pub fn elapsed(&self) -> std::time::Duration {
@@ -582,10 +612,26 @@ impl FarLog {
         body: serde_json::Value,
     ) -> Result<crate::herd_log::Appended, crate::herd_log::LogError> {
         let now = self.elapsed();
+        let counted = std::sync::atomic::Ordering::SeqCst;
+        let arrived = self.arrived.fetch_add(1, counted);
+        let mut reused = self.reused.lock().unwrap();
+        let mut refused = self.refuses.lock().unwrap().remove(&arrived);
+        if let Some(crate::herd_log::LogError::WriteIdReused(_)) = refused {
+            reused.insert(write_id.into());
+        }
+        if reused.contains(write_id) {
+            refused = Some(crate::herd_log::LogError::WriteIdReused(write_id.into()));
+        }
+        drop(reused);
+        if let Some(why) = refused {
+            self.refused.fetch_add(1, counted);
+            return Err(why);
+        }
         let mut tokens = self.tokens.lock().unwrap();
         let (held, since) = *tokens;
-        let mut held = (held + (now - since).as_secs_f64() * FarLog::PER_SECOND).min(100.0);
-        let landed = self.landed.load(std::sync::atomic::Ordering::SeqCst);
+        let most = f64::max(held, 100.0);
+        let mut held = (held + (now - since).as_secs_f64() * FarLog::PER_SECOND).min(most);
+        let landed = self.landed.load(counted);
         self.drained_after.lock().unwrap().retain(|after| {
             let due = *after <= landed;
             if due {
@@ -593,16 +639,10 @@ impl FarLog {
             }
             !due
         });
-        let mut refuse_one_after = self.refuse_one_after.lock().unwrap();
-        let refuses_this = refuse_one_after.is_some_and(|after| after == landed);
-        if refuses_this {
-            *refuse_one_after = None;
-        }
-        if held < 1.0 || refuses_this {
-            let refused = std::sync::atomic::Ordering::SeqCst;
-            self.refused.fetch_add(1, refused);
+        if held < 1.0 {
+            self.refused.fetch_add(1, counted);
             *tokens = (held, now);
-            let wait = (1.0 - held).max(0.0) / FarLog::PER_SECOND * 1000.0;
+            let wait = (1.0 - held) / FarLog::PER_SECOND * 1000.0;
             return Err(crate::herd_log::LogError::RateLimited {
                 write_id: write_id.into(),
                 retry_after_ms: wait.ceil() as u64,
@@ -611,10 +651,16 @@ impl FarLog {
         *tokens = (held - 1.0, now);
         drop(tokens);
         let answer = crate::herd_log::HerdLog::append(&self.inner, herd, write_id, body);
-        let landed = usize::from(answer.is_ok());
-        self.landed
-            .fetch_add(landed, std::sync::atomic::Ordering::SeqCst);
+        self.landed.fetch_add(usize::from(answer.is_ok()), counted);
         answer
+    }
+}
+
+/// The refusal of a write that came too fast, which may be sent again at once.
+pub(crate) fn too_fast() -> crate::herd_log::LogError {
+    crate::herd_log::LogError::RateLimited {
+        write_id: String::new(),
+        retry_after_ms: 0,
     }
 }
 
@@ -652,7 +698,12 @@ impl crate::herd_log::Batches for FarSocket<'_> {
                 return vec![Err(cut); writes.len()];
             }
             *cut_after = cut_after.map(|left| left - 1);
-            answers.push(far.take(herd, &write.id, write.body.clone()));
+            let answer = far.take(herd, &write.id, write.body.clone());
+            if answer.is_ok() && answers.iter().any(Result::is_err) {
+                far.overtook.lock().unwrap().push(write.body.clone());
+            }
+            answers.push(answer);
+            far.pass_time(far.each_takes);
         }
         far.pass_time(FarLog::ROUND_TRIP / 2);
         answers

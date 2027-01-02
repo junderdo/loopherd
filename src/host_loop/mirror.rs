@@ -213,6 +213,8 @@ pub struct Mirror<'a> {
     /// Whether an event sent got no answer, so that it may have landed.
     unsure: Cell<bool>,
     unsettled: RefCell<BTreeMap<String, Unsettled>>,
+    /// The herds whose first publish began here and isn't over.
+    arriving: RefCell<BTreeSet<String>>,
     /// [`Sharing::publishing`], while a command publishes through this.
     held: RefCell<Option<Lock>>,
     /// When a command that sends a whole herd may send more; `None` never waits.
@@ -352,6 +354,7 @@ impl<'a> Mirror<'a> {
             of: Cell::new(0),
             unsure: Cell::new(false),
             unsettled: RefCell::default(),
+            arriving: RefCell::default(),
             held: RefCell::default(),
             pace: None,
             clock: &SystemClock,
@@ -750,7 +753,7 @@ impl<'a> Mirror<'a> {
             return Ok(None);
         }
         let changes = herd_state::diff(&folded, &observed);
-        let (appended, left) = self.append(herd, head, changes, most)?;
+        let (appended, left) = self.append(herd, head, &folded, changes, most)?;
         self.tell_shepherd(herd, &folded, agents, &mut panes)?;
         Ok(Some(Synced {
             panes,
@@ -791,40 +794,74 @@ impl<'a> Mirror<'a> {
     }
 
     /// Appends `bodies`, or the first `most` of them, to `herd`'s log, whose
-    /// last event is `head`; returns how many it appended, and how many are
-    /// left. Stops once `config.toml` no longer publishes it.
+    /// last event is `head` and which holds `folded`; returns how many it
+    /// appended, and how many are left. Stops once `config.toml` no longer
+    /// publishes it. All of a first publish goes under `adopt-<n>`, however
+    /// many passes it takes, so that a reader can tell when it is over.
     fn append(
         &self,
         herd: &str,
         head: u64,
+        folded: &Value,
         bodies: Vec<Value>,
         most: usize,
     ) -> Result<(usize, usize)> {
-        let prefix = if head == 0 { "adopt" } else { "sync" };
+        if head == 0 {
+            self.arriving.borrow_mut().insert(herd.into());
+        }
+        let prefix = match self.arriving.borrow().contains(herd) {
+            true => "adopt",
+            false => "sync",
+        };
+        let (appended, left) = self.append_as(prefix, herd, head, folded, bodies, most)?;
+        if left == 0 {
+            self.arriving.borrow_mut().remove(herd);
+        }
+        Ok((appended, left))
+    }
+
+    /// As [`Mirror::append`], under write IDs of `prefix`.
+    fn append_as(
+        &self,
+        prefix: &str,
+        herd: &str,
+        head: u64,
+        folded: &Value,
+        bodies: Vec<Value>,
+        most: usize,
+    ) -> Result<(usize, usize)> {
         let bodies = self.loop_lines.cut(herd, head == 0, bodies);
         let left = bodies.len().saturating_sub(most);
         self.of.set(self.landed.get() + bodies.len());
         self.tell_progress();
+        if bodies.is_empty() {
+            return Ok((0, 0));
+        }
         let bodies: Vec<Value> = bodies.into_iter().take(most).collect();
+        let mut order = herd_state::Order::of(folded);
+        let alone: Vec<bool> = bodies.iter().map(|body| order.alone(body)).collect();
         let lines: Vec<Value> = bodies.iter().filter(|b| is_loop_line(b)).cloned().collect();
         let name = |n: u64| self.writer.id(&format!("{prefix}-{n}"));
         let (writes, numbered) = {
             let mut unsettled = self.unsettled.borrow_mut();
             let unsettled = unsettled.entry(herd.into()).or_default();
+            unsettled.forget_landed(folded);
             unsettled.name(head, bodies.into_iter().map(as_host), name)
         };
         let mut batches = self.log.batches(herd);
-        let mut rest = &writes[..];
-        // The first goes alone: until it landed, the herd may have no log, or be another's.
-        let mut together = 1;
-        while !rest.is_empty() {
-            let (batch, later) = rest.split_at(next_batch(rest, together));
-            let numbered = &numbered[writes.len() - rest.len()..];
-            if !self.send(herd, &mut *batches, batch, numbered)? {
+        let mut sent = 0;
+        while sent < writes.len() {
+            let together = match sent {
+                // Until the first landed, the herd may have no log, or be another's.
+                0 => 1,
+                _ => herd_state::together(&alone[sent..]).min(LARGEST_BATCH),
+            };
+            let batch = &writes[sent..][..next_batch(&writes[sent..], together)];
+            if !self.send(herd, &mut *batches, batch, &numbered[sent..])? {
                 // They come last, so nothing else is held back.
                 return Ok((writes.len() - lines.len(), left));
             }
-            (rest, together) = (later, LARGEST_BATCH);
+            sent += batch.len();
         }
         if !lines.is_empty() {
             let mut sent = self.loop_lines.sent.borrow_mut();
@@ -914,7 +951,7 @@ impl<'a> Mirror<'a> {
             if self.publishers.may_have_moved(herd) {
                 return Err(cant_tell(herd));
             }
-            self.append(herd, head, left, usize::MAX)?;
+            self.append(herd, head, &folded, left, usize::MAX)?;
             Ok(true)
         })
     }
@@ -934,7 +971,7 @@ impl<'a> Mirror<'a> {
         let mut panes = add_panes(&mut observed, &folded, agents, here);
         self.add_loop(herd, &mut observed, &folded);
         let changes = herd_state::diff(&folded, &observed);
-        self.append(herd, head, changes, usize::MAX)?;
+        self.append(herd, head, &folded, changes, usize::MAX)?;
         self.tell_shepherd(herd, &folded, agents, &mut panes)?;
         Ok((panes, head))
     }
@@ -952,6 +989,17 @@ struct Unsettled {
 }
 
 impl Unsettled {
+    /// Forgets the mailbox entries that `folded`, the log's state, holds: they
+    /// landed unanswered, and one put there again is another write.
+    fn forget_landed(&mut self, folded: &Value) {
+        self.writes.retain(|Write { body, .. }| {
+            let held = body["member"].as_str().map(|m| &folded["mailboxes"][m]);
+            let held = held.and_then(Value::as_array);
+            body["kind"] != "mailbox.appended"
+                || held.is_none_or(|held| !held.contains(&body["entry"]))
+        });
+    }
+
     /// Gives each of `bodies`, what a log whose last event is `head` lacks, the
     /// write ID it is to be sent again under, or the next that `name` makes of a
     /// number. Also returns, for each, the highest number used up to it.
@@ -3054,6 +3102,42 @@ mod tests {
         assert_eq!(log.tried_ids().first().unwrap(), "laptop-adopt-1");
     }
 
+    /// So a watch elsewhere can tell when it is over (D563).
+    #[test]
+    fn all_of_a_first_publish_is_named_so_however_many_passes_of_the_host_it_takes() {
+        for refused in [None, Some(0), Some(1), Some(33), Some(40)] {
+            let laptop = Laptop::sharing("alpha = true");
+            laptop.record(json!({"name": "live"}));
+            let say = |n: usize| laptop.say("live", &format!("2026-12-17T10:00:{n:02}Z"), "did it");
+            (0..50).for_each(say);
+            let far = crate::test_fakes::FarLog::refusing(refused, &crate::test_fakes::too_fast());
+            let host = laptop.mirror_to(&far);
+            let pass_until_up = || {
+                let count = || far.inner.inner.snapshot("alpha").map_or(0, |s| s.cursor);
+                let (mut passes, mut before) = (1, u64::MAX);
+                while !host.pass(None).failed.is_empty() || before != count() {
+                    (before, passes) = (count(), passes + 1);
+                    assert!(passes < 20, "{refused:?}");
+                }
+                passes
+            };
+
+            assert!(pass_until_up() > 3, "{refused:?}");
+            let first = events_in(&far.inner.inner);
+            assert!(first.len() >= 52, "{refused:?}");
+            for (id, _) in &first {
+                assert!(super::super::requests::adopts(id), "{refused:?}: {id}");
+            }
+
+            say(50);
+            pass_until_up();
+            let all = events_in(&far.inner.inner);
+            assert_eq!(all.len(), first.len() + 1, "{refused:?}");
+            let (id, _) = all.last().unwrap();
+            assert!(id.starts_with("laptop-sync-"), "{refused:?}: {id}");
+        }
+    }
+
     #[test]
     fn publishing_one_herd_gives_up_at_once_on_a_refusal_having_sent_nothing() {
         let laptop = Laptop::sharing("alpha = true");
@@ -3276,7 +3360,7 @@ mod tests {
                 laptop.say("live", "2026-12-17T10:00:00Z", text);
             }
             // The fifth event, with seven behind it.
-            *far.refuse_one_after.lock().unwrap() = Some(4);
+            far.refuse_later(4);
 
             assert_eq!(mirror.pass(None).failed.len(), 1);
             assert_eq!(far.inner.inner.snapshot("alpha").unwrap().cursor, 11);

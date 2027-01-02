@@ -166,14 +166,26 @@ pub fn share(
                  on sending the rest, and running this again finishes it"
             )));
         }
-        let _held = sharing.publishing()?;
-        crate::config::remove_share(&ground.config(), herd).with_context(|| {
-            format!("take {herd} off [shared] again, as `loopherd host` would publish it")
-        })?;
-        requests::forget_place(ground.places, herd)?;
-        return Err(e.context(format!(
-            "{herd} stays private: nothing of it went up to {url}"
-        )));
+        let unlist = || -> Result<()> {
+            let _held = sharing.publishing()?;
+            crate::config::remove_share(&ground.config(), herd)?;
+            Ok(())
+        };
+        let private = format!("{herd} stays private: nothing of it went up to {url}");
+        return Err(e.context(match unlist() {
+            Ok(()) => match requests::forget_place(ground.places, herd) {
+                Ok(()) => private,
+                Err(left) => {
+                    format!("{private}; its place among the requests is still kept: {left:#}")
+                }
+            },
+            Err(left) => format!(
+                "nothing of {herd} went up to {url}, but {herd} is still listed in [shared], so \
+                 `loopherd host` will send it; to keep it private, delete its line there from {} \
+                 now ({left:#})",
+                ground.config().display()
+            ),
+        }));
     }
     writeln!(
         out,
@@ -188,8 +200,11 @@ struct Progress<'a> {
     live: bool,
     clock: &'a dyn Clock,
     out: RefCell<&'a mut dyn Write>,
-    /// When a line was last written.
+    /// When a line was last written, and the longest so far.
     said: Cell<Option<Instant>>,
+    longest: Cell<usize>,
+    /// The most events there have been to send.
+    most: Cell<usize>,
 }
 
 impl<'a> Progress<'a> {
@@ -201,6 +216,8 @@ impl<'a> Progress<'a> {
             clock,
             out: RefCell::new(out),
             said: Cell::new(None),
+            longest: Cell::new(0),
+            most: Cell::new(0),
         }
     }
 
@@ -209,6 +226,10 @@ impl<'a> Progress<'a> {
         if of == 0 {
             return;
         }
+        // Those that landed unanswered are in neither count.
+        let most = of.max(self.most.get());
+        let (landed, of) = (landed + most - of, most);
+        self.most.set(most);
         let now = self.clock.now();
         let line = match of {
             1 => format!("sent {landed} of 1 event"),
@@ -217,7 +238,12 @@ impl<'a> Progress<'a> {
         let mut out = self.out.borrow_mut();
         let due = (self.said.get()).is_none_or(|said| now - said >= Progress::EVERY);
         let _ = match self.live {
-            true => write!(out, "\r{line}").and_then(|()| out.flush()),
+            true => {
+                // Over all of a longer one.
+                let width = self.longest.get().max(line.len());
+                self.longest.set(width);
+                write!(out, "\r{line:<width$}").and_then(|()| out.flush())
+            }
             false if due => writeln!(out, "{line}"),
             false => return,
         };
@@ -1585,6 +1611,105 @@ mod tests {
         assert_eq!(sent.len(), whole.len(), "{why}");
     }
 
+    /// Runs `breaks` once the first event is about to go up.
+    struct AsItBegins<F: FnMut()>(Vec<u8>, F);
+
+    impl<F: FnMut()> Write for AsItBegins<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let begun = |said: &[u8]| String::from_utf8_lossy(said).contains("sent 0 of ");
+            let before = begun(&self.0);
+            self.0.extend(bytes);
+            if !before && begun(&self.0) {
+                self.1();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `herd share` ends with when the authority refuses the herd and
+    /// `in_the_way`, a file under the desk's directory, can't be opened by then.
+    fn refused_with(desk: &Desk, in_the_way: &str) -> String {
+        let path = desk.dir.path().join(in_the_way);
+        let mut out = AsItBegins(vec![], || {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        });
+        let shared = desk.with(|ground| share(ground, "alpha", YES, &mut &b""[..], &mut out));
+        assert!(path.is_dir(), "{in_the_way}");
+        format!("{:#}", shared.unwrap_err())
+    }
+
+    fn too_many_herds() -> LogError {
+        LogError::QuotaExceeded {
+            write_id: "laptop-adopt-1".into(),
+            message: "20 herds".into(),
+        }
+    }
+
+    #[test]
+    fn a_share_that_cant_take_the_herd_off_the_list_again_says_why_it_failed_and_what_to_do() {
+        let desk = Desk::refused([too_many_herds()]);
+
+        let said = refused_with(&desk, "authority/publish.lock");
+
+        let config = desk.config().display().to_string();
+        for what in [
+            "20 herds",
+            "nothing of alpha went up",
+            "alpha is still listed in [shared]",
+            "delete its line there from",
+            &config,
+            "publish.lock",
+        ] {
+            assert!(said.contains(what), "no {what:?}: {said}");
+        }
+        assert!(!said.contains("stays private"), "{said}");
+        let shares = crate::config::shares(&desk.config()).unwrap();
+        assert!(shares.contains_key("alpha"));
+    }
+
+    #[test]
+    fn a_share_that_cant_forget_its_place_again_says_why_it_failed_and_that_the_herd_is_private() {
+        let desk = Desk::refused([too_many_herds()]);
+
+        let said = refused_with(&desk, "places/alpha.json");
+
+        for what in ["20 herds", "alpha stays private", "alpha.json"] {
+            assert!(said.contains(what), "no {what:?}: {said}");
+        }
+        assert_eq!(crate::config::shares(&desk.config()).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_line_on_a_terminal_leaves_nothing_of_a_longer_one_and_its_total_never_shrinks() {
+        let mut out = vec![];
+        let far = FarLog::new(0.0);
+        let progress = Progress::new(true, &far, &mut out);
+        // 60 of them landed unanswered as the connection was cut.
+        for (landed, of) in [(0, 1000), (940, 1000), (940, 940), (950, 960), (960, 960)] {
+            progress.tell(landed, of);
+        }
+        progress.end();
+        drop(progress);
+
+        let said = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = said.trim_start_matches('\r').split(['\r', '\n']).collect();
+        let shown: Vec<&str> = lines.iter().map(|line| line.trim_end()).collect();
+        assert_eq!(shown[1], "sent 940 of 1000 events");
+        assert_eq!(shown[2], "sent 1000 of 1000 events");
+        let widths: Vec<usize> = lines
+            .iter()
+            .map(|line| line.len())
+            .filter(|l| *l > 0)
+            .collect();
+        assert!(widths.is_sorted(), "{lines:?}");
+        assert!(!said.contains("of 9"), "{said:?}");
+    }
+
     #[test]
     fn a_busy_herd_goes_up_about_as_fast_as_a_far_cloud_takes_it() {
         let desk = busy_desk(500);
@@ -1621,6 +1746,19 @@ mod tests {
         assert!(far.refused.load(SeqCst) > 6, "{:?}", far.refused);
         assert_whole_and_in_order(&desk, &far, "drained");
 
+        // One that has room again before it is through a batch it began to refuse.
+        let clean = FarLog::new(f64::INFINITY);
+        bring_up(&desk, &clean, "true", By::Share);
+        let whole = held(&clean);
+        for by in SENDERS {
+            let mut slow = FarLog::new(0.0);
+            slow.each_takes = Duration::from_millis(30);
+            *slow.drained_after.lock().unwrap() = vec![30, 31, 75, 120, 121, 200];
+            bring_up(&desk, &slow, "true", by);
+            assert!(!slow.overtook.lock().unwrap().is_empty(), "{by:?}");
+            assert_as_unrefused(&slow, &whole, &format!("slow {by:?}"));
+        }
+
         // No write ID it used is in the way of what the host sends from then on.
         desk.with(|ground| {
             let ground = Ground {
@@ -1651,6 +1789,221 @@ mod tests {
 
             assert_eq!(*far.cut_after.lock().unwrap(), None);
             assert_whole_and_in_order(&desk, &far, &format!("cut after {cut_after}"));
+        }
+    }
+
+    /// A desk whose herd has three members with 30 mailbox entries each. The
+    /// second's name had an earlier run with entries of its own, which ended
+    /// before [`SINCE`].
+    fn desk_with_an_ended_run() -> Desk {
+        let desk = Desk::new();
+        let say = |member: &str, minute: &str, n: usize| {
+            let at = humantime::parse_rfc3339(&format!("{minute}:{n:02}Z")).unwrap();
+            let text = format!("{member} {n}");
+            let entry = Entry::new(at, Body::Done { text });
+            desk.authority.mailboxes().append(member, &entry).unwrap();
+        };
+        let (created, retired_at) = ("2026-12-15T09:00:00Z", "2026-12-15T12:00:00Z");
+        desk.record(json!({"name": "lh-1", "created": created}));
+        (0..5).for_each(|n| say("lh-1", "2026-12-15T10:00", n));
+        desk.record(json!({
+            "name": "lh-1", "created": created, "retired": true, "retired_at": retired_at,
+        }));
+        for member in ["lh-0", "lh-1", "lh-2"] {
+            desk.record(json!({"name": member}));
+            (0..30).for_each(|n| say(member, "2026-12-17T10:00", n));
+        }
+        desk
+    }
+
+    /// When the herds of [`SHARES`] that leave something here were shared.
+    const SINCE: &str = "\"2026-12-16T00:00:00Z\"";
+    const SHARES: [&str; 2] = [SINCE, "true"];
+
+    /// Who sends a herd.
+    #[derive(Clone, Copy, Debug)]
+    enum By {
+        /// `herd share`, run again for as long as it fails.
+        Share,
+        /// `herd share`, and the host once that failed.
+        ShareThenHost,
+        /// The passes of one host.
+        Host,
+        /// One host after another, each killed once a pass of its own landed something.
+        Hosts,
+    }
+
+    const SENDERS: [By; 4] = [By::Share, By::ShareThenHost, By::Host, By::Hosts];
+
+    /// Has `by` send `alpha`, listed as `shared`, to `far` until all of it is up.
+    fn bring_up(desk: &Desk, far: &FarLog, shared: &str, by: By) {
+        let listed = format!("{CONFIG}\n[shared]\nalpha = {shared}\n");
+        std::fs::write(desk.config(), listed).unwrap();
+        let failed = |_: &usize| share_far(desk, far, YES).0.is_err();
+        let most = 100;
+        match by {
+            By::Share => assert!((0..most).take_while(failed).count() < most),
+            By::ShareThenHost if share_far(desk, far, YES).0.is_ok() => {}
+            By::ShareThenHost | By::Host | By::Hosts => desk.with(|ground| {
+                let ground = Ground {
+                    log: far,
+                    ..*ground
+                };
+                let mut host = ground.mirror();
+                let mut failed = vec![];
+                for _ in 0..most {
+                    let before = far.inner.inner.snapshot("alpha").map(|s| s.cursor);
+                    let pass = host.pass(None);
+                    let after = far.inner.inner.snapshot("alpha").map(|s| s.cursor);
+                    if pass.failed.is_empty() && after.is_ok() && before == after {
+                        return;
+                    }
+                    if matches!(by, By::Hosts) && before.ok() != after.clone().ok() {
+                        host = ground.mirror();
+                    }
+                    failed.push((after.ok(), pass.failed));
+                }
+                panic!("not up after {most} passes: {failed:?}");
+            }),
+        }
+    }
+
+    /// What `far` holds of `alpha`: each event, and the state they fold to.
+    fn held(far: &FarLog) -> (Vec<Value>, Value) {
+        let events = far.inner.inner.read_after("alpha", 0).unwrap();
+        let state = far.inner.inner.snapshot("alpha").unwrap().state;
+        (events.into_iter().map(|event| event.body).collect(), state)
+    }
+
+    /// Asserts that `far` lacks none of `whole`, folds to `state`, and holds
+    /// nothing twice but mailbox entries that landed behind a refused one.
+    fn assert_as_unrefused(far: &FarLog, (whole, state): &(Vec<Value>, Value), why: &str) {
+        let (sent, folded) = held(far);
+        let times = |of: &[Value], event: &Value| of.iter().filter(|e| *e == event).count();
+        for event in whole {
+            assert!(times(&sent, event) > 0, "{why}: lost {event}");
+        }
+        assert_eq!(folded, *state, "{why}");
+        let overtook = far.overtook.lock().unwrap();
+        for event in &sent {
+            let again = times(&sent, event) - times(whole, event);
+            if again > 0 {
+                assert_eq!(event["kind"], "mailbox.appended", "{why}: {event} twice");
+                let overtook = times(&overtook, event);
+                assert!(again <= overtook, "{why}: {again} {overtook} {event}");
+            }
+        }
+    }
+
+    /// Has each of [`SENDERS`] send a herd listed as `shared` to a log that
+    /// refuses some of the writes, for one reason or another.
+    fn assert_refusals_leave_no_trace(shared: &str) {
+        let desk = desk_with_an_ended_run();
+        let reasons = [
+            crate::test_fakes::too_fast(),
+            LogError::Internal("disk".into()),
+            LogError::QuotaExceeded {
+                write_id: String::new(),
+                message: "the history is full".into(),
+            },
+            LogError::WriteIdReused(String::new()),
+        ];
+        // Which writes, by how many arrived before. The herd goes alone, then
+        // 20 at a time: a member's record, then its 30 entries.
+        let refused: [&[usize]; 14] = [
+            &[0],      // the herd
+            &[1],      // a member's record, first of its batch
+            &[2],      // a mailbox's first entry
+            &[21],     // the first of a batch
+            &[26],     // in the middle
+            &[32],     // a member's record, its entries behind it
+            &[40],     // the last of a batch
+            &[24, 28], // two of one mailbox
+            &[25, 26], // two in a row
+            &[24, 36], // two mailboxes
+            &[24, 31, 36, 39],
+            &[26, 41], // the one refused, again as it is sent again
+            &[26, 43], // one sent again
+            &[24, 36, 41, 42, 43, 55],
+        ];
+        for by in SENDERS {
+            let clean = FarLog::refusing([], &reasons[0]);
+            bring_up(&desk, &clean, shared, by);
+            let whole = held(&clean);
+            for (n, refused) in refused.into_iter().enumerate() {
+                for (m, reason) in reasons.iter().enumerate() {
+                    // To a host each is one failed pass, so it takes them in turn.
+                    if !matches!(by, By::Share) && (n + by as usize) % reasons.len() != m {
+                        continue;
+                    }
+                    let why = format!("{shared} {by:?} {refused:?} {}", reason.code());
+                    let far = FarLog::refusing(refused.iter().copied(), reason);
+                    bring_up(&desk, &far, shared, by);
+                    assert!(far.refuses.lock().unwrap().is_empty(), "{why}");
+                    assert_as_unrefused(&far, &whole, &why);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whichever_write_of_a_batch_is_refused_none_is_lost_of_a_herd_shared_since() {
+        assert_refusals_leave_no_trace(SHARES[0]);
+    }
+
+    #[test]
+    fn whichever_write_of_a_batch_is_refused_none_is_lost_of_a_herd_shared_whole() {
+        assert_refusals_leave_no_trace(SHARES[1]);
+    }
+
+    #[test]
+    fn none_is_lost_when_the_connection_is_cut_in_a_batch_that_has_one_refused() {
+        let desk = desk_with_an_ended_run();
+        for shared in SHARES {
+            for by in SENDERS {
+                let clean = FarLog::refusing([], &crate::test_fakes::too_fast());
+                bring_up(&desk, &clean, shared, by);
+                let whole = held(&clean);
+                // Before the one refused, just behind it, later, and at the batch's end.
+                for cut_after in [23, 25, 27, 33, 40] {
+                    let why = format!("{shared} {by:?} cut after {cut_after}");
+                    let far = FarLog::refusing([24], &crate::test_fakes::too_fast());
+                    *far.cut_after.lock().unwrap() = Some(cut_after);
+                    bring_up(&desk, &far, shared, by);
+                    assert_eq!(*far.cut_after.lock().unwrap(), None, "{why}");
+                    assert_as_unrefused(&far, &whole, &why);
+                }
+            }
+        }
+    }
+
+    /// The log no longer says which entries came behind one it refused.
+    #[test]
+    fn none_is_lost_when_the_log_is_compacted_before_the_host_goes_on_past_one_refused() {
+        let desk = desk_with_an_ended_run();
+        let full = LogError::QuotaExceeded {
+            write_id: String::new(),
+            message: "the history is full".into(),
+        };
+        for shared in SHARES {
+            let clean = FarLog::refusing([], &full);
+            bring_up(&desk, &clean, shared, By::Host);
+            let (_, whole) = held(&clean);
+            for refused in [2, 26, 32, 40] {
+                let why = format!("{shared} {refused}");
+                let far = FarLog::refusing([refused], &full);
+                let listed = format!("{CONFIG}\n[shared]\nalpha = {shared}\n");
+                std::fs::write(desk.config(), listed).unwrap();
+                share_far(&desk, &far, YES).0.expect_err(&why);
+                let log = &far.inner.inner;
+                // The last says who publishes the herd.
+                let head = log.snapshot("alpha").unwrap().cursor;
+                log.compact("alpha", head - 1).unwrap();
+
+                bring_up(&desk, &far, shared, By::Host);
+
+                assert_eq!(log.snapshot("alpha").unwrap().state, whole, "{why}");
+            }
         }
     }
 

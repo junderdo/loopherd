@@ -218,6 +218,62 @@ mod tests {
     }
 
     #[test]
+    fn a_herd_a_host_publishes_over_several_passes_settles_once_all_of_it_is_up() {
+        use crate::authority::{Authority, EmbeddedAuthority};
+        use crate::host_loop::mirror::Mirror;
+        use crate::host_loop::requests::Writer;
+        use crate::report::{Body, Entry};
+
+        let mut laptop = Laptop::new();
+        let desk = TempDir::new().unwrap();
+        let mut stores = EmbeddedAuthority::at(desk.path());
+        let created = (stores.herds()).create("beta", "repo = \"/r\"\n", &[], &|| Ok(()));
+        created.unwrap();
+        let record = json!({
+            "name": "b-1", "pane_id": "w1:p1", "session_id": null, "repo": "/r",
+            "worktree": null, "workspace": "w1", "prompt": null, "prompt_sent": true,
+            "created": "2026-12-17T09:00:00Z", "herd": "beta",
+        });
+        let record = serde_json::from_value(record).unwrap();
+        stores.ledger_mut().record(record).unwrap();
+        for n in 0..70 {
+            let text = format!("old {n}");
+            let entry = Entry::new(std::time::SystemTime::now(), Body::Done { text });
+            stores.mailboxes().append("b-1", &entry).unwrap();
+        }
+        let config = "authority = \"https://cloud.example:443\"\n[shared]\nbeta = true\n";
+        fs::write(desk.path().join("config.toml"), config).unwrap();
+        let log = laptop.log.clone();
+        let host = Mirror::new(&stores, &*log, desk.path(), Writer::Device("desk".into()));
+        let host = host.sharing(Some(crate::share::Sharing {
+            config_dir: desk.path().into(),
+            state: desk.path().into(),
+            url: "https://cloud.example:443".into(),
+            key: [0; 32],
+            device: "desk".into(),
+            hosted: None,
+            serving: None,
+        }));
+
+        // The watch looks after each pass.
+        let mut heads = vec![];
+        loop {
+            assert_eq!(host.pass(None).failed, Vec::<String>::new());
+            let head = log.snapshot("beta").unwrap().cursor;
+            if heads.last() == Some(&head) {
+                break;
+            }
+            heads.push(head);
+            laptop.list();
+            assert!(laptop.settled("").is_empty(), "{heads:?}");
+        }
+
+        assert_eq!(heads, [20, 40, 60, 72]);
+        assert_eq!(laptop.settled(""), ["beta"]);
+        assert_eq!(laptop.joined.states()["beta"].cursor, 72);
+    }
+
+    #[test]
     fn no_herd_is_read_while_config_toml_cant_say_if_its_followed() {
         let mut laptop = Laptop::new();
         laptop.publish("beta", "desk-adopt-1", defined());

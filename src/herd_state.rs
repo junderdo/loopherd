@@ -4,7 +4,7 @@
 
 pub mod mailboxes;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -570,13 +570,83 @@ fn appended<'a>(
     is.iter().enumerate().skip(same)
 }
 
-/// The gate runs rotation dropped from the front, then those recorded since.
+/// Tells which events of a [`diff`] must be the only one on its way to a log
+/// that held `folded`. The others may go up together though the log may refuse
+/// one and take those behind it: what then lacks is in the next diff, and the
+/// state comes out the same.
+pub struct Order<'a> {
+    folded: &'a Value,
+    /// The mailboxes an event asked about appended to.
+    appended: BTreeSet<String>,
+    weight: mailboxes::Weight,
+    /// How many gate runs the log holds.
+    gates: usize,
+}
+
+impl<'a> Order<'a> {
+    pub fn of(folded: &'a Value) -> Order<'a> {
+        Order {
+            folded,
+            appended: BTreeSet::new(),
+            weight: mailboxes::Weight::of(folded),
+            gates: items(&folded["gates"]).len(),
+        }
+    }
+
+    /// Whether `body`, the event after those asked about, goes alone.
+    pub fn alone(&mut self, body: &Value) -> bool {
+        let member = body["member"].as_str().unwrap_or_default();
+        let index = body["index"].as_u64().unwrap_or_default() as usize;
+        let alone = match body["kind"].as_str().unwrap_or_default() {
+            // One put over others the log holds drops them. Those behind it
+            // would stand beside what it was to drop.
+            "mailbox.appended" => {
+                self.weight.add(member, &body["entry"]);
+                self.appended.insert(member.into()) && index < mailboxes::end(self.folded, member)
+            }
+            "gates.trimmed" => {
+                let count = body["count"].as_u64().unwrap_or_default() as usize;
+                self.gates = self.gates.saturating_sub(count);
+                true
+            }
+            "gates.recorded" => index < std::mem::take(&mut self.gates),
+            // A retired member's mailbox drops the question open where it is cut.
+            "ledger.member_set" => {
+                is_retired(self.folded, member) && body["record"]["retired"] != true
+            }
+            _ => false,
+        };
+        // Past the herd's limit, what the log drops hangs on the order of them all.
+        alone || self.weight.over_limit()
+    }
+}
+
+/// How many of the next events may go up together, by which of them go [`alone`](Order::alone).
+pub fn together(alone: &[bool]) -> usize {
+    let first = alone.iter().position(|alone| *alone);
+    first.map_or(alone.len(), |before| before.max(1))
+}
+
+/// The gate runs rotation dropped from the front, then those recorded since,
+/// or from the first that the log lacks.
 fn gate_runs(folded: &Value, observed: &Value) -> Vec<Value> {
     let (was, is) = (items(folded), items(observed));
-    let dropped = (0..=was.len())
-        .find(|&start| is.starts_with(&was[start..]))
-        .unwrap_or(was.len());
-    let kept = was.len() - dropped;
+    let alike = |start: usize| {
+        was[start..]
+            .iter()
+            .zip(is)
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    let (kept, _, std::cmp::Reverse(dropped)) = (0..=was.len())
+        .map(|start| {
+            let kept = alike(start);
+            (kept, start + kept == was.len(), std::cmp::Reverse(start))
+        })
+        // What is left of the others is dropped only as a run is put in its place.
+        .filter(|(kept, all, _)| *all || *kept < is.len())
+        .max()
+        .expect("with all of them dropped, none is left out");
     let trimmed = (dropped > 0).then(|| json!({"kind": "gates.trimmed", "count": dropped}));
     let recorded = is
         .iter()
@@ -640,6 +710,217 @@ mod tests {
         };
         fold(&mut state, &next);
         assert_eq!(mailboxes::uncounted(&state), after);
+    }
+
+    #[test]
+    fn gate_runs_are_sent_from_the_first_the_log_lacks() {
+        let with = |runs: &[&str]| json!({"gates": runs});
+        let run =
+            |index: usize, run: &str| json!({"kind": "gates.recorded", "index": index, "run": run});
+        let trimmed = |count: usize| json!({"kind": "gates.trimmed", "count": count});
+        for (was, is, sent) in [
+            (vec!["a", "b"], vec!["a", "b", "c"], vec![run(2, "c")]),
+            (
+                vec!["a", "b", "c"],
+                vec!["b", "c", "d"],
+                vec![trimmed(1), run(2, "d")],
+            ),
+            // "b" was refused, and "c" and "d" taken.
+            (
+                vec!["a", "c", "d"],
+                vec!["a", "b", "c", "d"],
+                vec![run(1, "b"), run(2, "c"), run(3, "d")],
+            ),
+            (vec!["a", "b"], vec![], vec![trimmed(2)]),
+            (vec!["a", "b"], vec!["c"], vec![trimmed(2), run(0, "c")]),
+        ] {
+            assert_eq!(
+                gate_runs(&with(&was)["gates"], &with(&is)["gates"]),
+                sent,
+                "{was:?} {is:?}"
+            );
+        }
+    }
+
+    /// Numbers that look random and are the same each time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, most: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % most as u64) as usize
+        }
+    }
+
+    /// A herd's log, which refuses one write in `refuses`, or none, and takes those behind it.
+    struct Hasty {
+        state: Value,
+        seq: u64,
+        refuses: Option<usize>,
+        refused: usize,
+    }
+
+    impl Hasty {
+        fn new(refuses: Option<usize>) -> Hasty {
+            Hasty {
+                state: Value::Null,
+                seq: 0,
+                refuses,
+                refused: 0,
+            }
+        }
+
+        /// Sends what it lacks of `observed`, as a host does, until it has all of it.
+        fn bring_in_step(&mut self, observed: &Value, dice: &mut Dice) {
+            for _ in 0..1000 {
+                let bodies = diff(&self.state, observed);
+                if bodies.is_empty() {
+                    return;
+                }
+                let held = self.state.clone();
+                let mut order = Order::of(&held);
+                let alone: Vec<bool> = bodies.iter().map(|body| order.alone(body)).collect();
+                let (mut sent, mut all) = (0, true);
+                while all && sent < bodies.len() {
+                    let batch = together(&alone[sent..]).min(20);
+                    for body in &bodies[sent..][..batch] {
+                        if self.refuses.is_some_and(|one_in| dice.below(one_in) == 0) {
+                            self.refused += 1;
+                            all = false;
+                            continue;
+                        }
+                        self.seq += 1;
+                        let (seq, write_id) = (self.seq, format!("w-{}", self.seq));
+                        fold(
+                            &mut self.state,
+                            &Event {
+                                seq,
+                                write_id,
+                                body: body.clone(),
+                            },
+                        );
+                    }
+                    sent += batch;
+                }
+            }
+            panic!("never in step");
+        }
+    }
+
+    /// Changes `observed` in one way a herd's stores do.
+    fn change(observed: &mut Value, dice: &mut Dice, members: usize, bytes: usize, n: usize) {
+        let member = format!("m-{}", dice.below(members));
+        let retired = observed["ledger"][&member]["retired"] == true;
+        match dice.below(12) {
+            0 => observed["ledger"][&member] = json!({"name": member, "retired": !retired}),
+            1 => {
+                for store in ["ledger", "mailboxes", "marks", "handoffs", "panes"] {
+                    remove(&mut observed[store], &member);
+                }
+            }
+            2 => {
+                let gates = observed["gates"].as_array_mut().unwrap();
+                gates.extend((0..1 + dice.below(5)).map(|more| json!(format!("run {n} {more}"))));
+                let old = gates.len().saturating_sub(6);
+                gates.drain(..old);
+            }
+            3 => observed["paused"] = json!({"since": n.to_string(), "reason": null}),
+            4 => observed["paused"] = Value::Null,
+            5 => observed["marks"][&member] = json!({"read": n.to_string()}),
+            6 => observed["handoffs"][&member] = json!({"written_at": n.to_string()}),
+            what => {
+                if observed["ledger"][&member].is_null() {
+                    observed["ledger"][&member] = json!({"name": member, "retired": false});
+                }
+                if !observed["mailboxes"][&member].is_array() {
+                    observed["mailboxes"][&member] = json!([]);
+                }
+                let entries = observed["mailboxes"][&member].as_array_mut().unwrap();
+                if what == 7 {
+                    // Written anew from somewhere on.
+                    let kept = dice.below(entries.len() + 1);
+                    entries.truncate(kept);
+                }
+                for more in 0..1 + dice.below(25) {
+                    let kind = ["question", "answered", "done", "stop"][dice.below(4)];
+                    let text = format!("{n} {more} {}", "x".repeat(dice.below(bytes)));
+                    entries.push(json!({"kind": kind, "text": text}));
+                }
+            }
+        }
+    }
+
+    /// Asserts that a log that refuses one write in `one_in`, while later ones
+    /// land, ends each of `steps` with the state of one that refuses none.
+    /// Returns the last state, and the most bytes its mailboxes ever took.
+    fn assert_refusals_leave_no_trace(
+        (seeds, steps): (std::ops::Range<u64>, usize),
+        (members, bytes, full): (usize, usize, bool),
+        one_in: usize,
+    ) -> (Value, usize) {
+        let (mut last, mut heaviest) = (Value::Null, 0);
+        for seed in seeds {
+            let mut dice = Dice((seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (mut clean, mut hasty) = (Hasty::new(None), Hasty::new(Some(one_in)));
+            let mut observed = empty();
+            observed["herd"] = json!({"definition": "d", "prompts": {}});
+            for member in (0..members).filter(|_| full) {
+                let name = format!("m-{member}");
+                let entry = |n: usize| json!({"kind": "done", "text": format!("{n} {}", "x".repeat(bytes))});
+                observed["ledger"][&name] = json!({"name": name, "retired": member % 5 == 0});
+                observed["mailboxes"][&name] = (0..5).map(entry).collect();
+            }
+            for n in 0..steps {
+                for _ in 0..1 + dice.below(4) {
+                    change(&mut observed, &mut dice, members, bytes, n);
+                }
+                clean.bring_in_step(&observed, &mut dice);
+                hasty.bring_in_step(&observed, &mut dice);
+                let differs = differing(&clean.state, &hasty.state);
+                assert!(differs.is_empty(), "seed {seed}, step {n}: {differs:?}");
+                heaviest = heaviest.max(hasty.state["mailboxes"].to_string().len());
+            }
+            assert!(hasty.refused > 0, "seed {seed}");
+            last = hasty.state;
+        }
+        (last, heaviest)
+    }
+
+    /// Where two states differ, in few words.
+    fn differing(one: &Value, other: &Value) -> Vec<String> {
+        let keys = one.as_object().unwrap().keys();
+        let stores = keys.filter(|key| one[*key] != other[*key]);
+        stores
+            .map(|key| {
+                format!(
+                    "{key}: {:.300} / {:.300}",
+                    one[key].to_string(),
+                    other[key].to_string()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_state_comes_out_the_same_whichever_events_are_refused_while_later_ones_land() {
+        for one_in in [2, 5, 20] {
+            assert_refusals_leave_no_trace((0..40, 12), (4, 40, false), one_in);
+        }
+    }
+
+    #[test]
+    fn a_state_past_a_mailboxs_limit_comes_out_the_same_whichever_events_are_refused() {
+        let (state, _) = assert_refusals_leave_no_trace((0..4, 25), (2, 12_000, false), 8);
+        assert_ne!(state["mailbox_cuts"], json!({}));
+    }
+
+    #[test]
+    fn a_state_past_the_herds_limit_comes_out_the_same_whichever_events_are_refused() {
+        let (_, heaviest) = assert_refusals_leave_no_trace((0..2, 6), (20, 50_000, true), 8);
+        // Of 5 MB, all that fits in 4 MiB.
+        assert!(heaviest > 4_100_000, "{heaviest}");
     }
 
     #[test]

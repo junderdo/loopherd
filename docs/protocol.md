@@ -412,10 +412,12 @@ the kind is one of those above. Only the ending counts, so `sync-1`, `xsync-1`
 and `-sync-1` are refused as well. A phone's request under such an ID is
 `forbidden` whatever it names.
 
-- **Write IDs.** A herd whose log doesn't exist yet is adopted: its first
-  events carry `authority:adopt-<n>`, later ones `authority:sync-<n>`. Each
-  pass numbers its events on from the last `seq` its snapshot held, so an ID
-  is never used twice. A restart diffs against the log's snapshot, so it
+- **Write IDs.** A herd whose log doesn't exist yet is adopted: the events of
+  its first publish carry `authority:adopt-<n>`, however many passes that
+  takes, and later ones `authority:sync-<n>`. A process that takes over a
+  first publish another began goes on with `sync-<n>`. Each pass numbers its
+  events on from the last `seq` its snapshot held, or from the last number it
+  used if that is higher, so an ID is never used for two events. A restart diffs against the log's snapshot, so it
   adopts nothing twice, appends nothing when nothing changed, and brings any
   change made while `serve` was down.
 - **A host on a remote authority** (D334): `loopherd host` does the same as

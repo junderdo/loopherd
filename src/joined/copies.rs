@@ -117,7 +117,14 @@ fn copy(dir: &Path, member: &str, tail: &Tail, seq: Option<u64>) -> Result<()> {
                 .and_then(|mut file| file.write_all(more.as_bytes()))
                 .with_context(|| format!("write {}", path.display()))
         }
-        None => write_replacing(&path, &format!("{before}{text}")),
+        None => {
+            let lines = after.split_inclusive('\n').zip(text.split_inclusive('\n'));
+            let alike = lines.take_while(|(held, now)| held == now);
+            let same = before.len() + alike.map(|(held, _)| held.len()).sum::<usize>();
+            crate::report::replace_mailbox(dir, member, same, || {
+                write_replacing(&path, &format!("{before}{text}"))
+            })
+        }
     }
 }
 

@@ -1146,7 +1146,8 @@ and `herd share` sends it 19, so a herd of 1,000 events takes about a minute
 and one of 4,000 about four. Each mailbox entry is one event, and so is each
 member. Your own `serve` takes them as fast as they arrive. On a terminal one
 line counts the events sent out of how many; elsewhere a line says so at the
-start, and then one a minute at most.
+start, and then one a minute at most. Once a herd's mailboxes together are past
+4 MiB, its events go one by one, each after the answer to the last.
 
 **Meanwhile** `loopherd host` goes on publishing the other shared herds and
 answering requests sent to them. The herd being shared counts as connected from
@@ -1198,9 +1199,17 @@ A machine may share herds and run members of herds it follows at once
 the herd's own.
 
 If it stops partway it says whether anything went up. If nothing did, the
-herd is private again. Otherwise `loopherd host` goes on sending the rest, 20
-events each time it looks, and running the command again finishes it sooner.
-It waits out a rate limit by itself ([D565](decisions/D565.md)).
+herd is private again. If it couldn't be taken off the list below again, the
+error says so beside what stopped the share: delete its line there, or
+`loopherd host` sends the herd. Otherwise `loopherd host` goes on sending the
+rest, 20 events each time it looks, and running the command again finishes it
+sooner. It waits out a rate limit by itself ([D565](decisions/D565.md)).
+
+**A report may show twice on another machine.** Events go up 20 at a time, and
+when the authority refuses one of them but takes those behind it, the later
+entries of that member's mailbox are sent again after it. Nothing is lost, the
+herd looks the same as if nothing had been refused, and no request, message or
+answer is acted on twice.
 
 `config.toml` lists what this machine shares, each herd with when you shared
 it:

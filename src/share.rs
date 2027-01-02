@@ -764,18 +764,21 @@ fn entries_going(
     }
     let kept = |entry: &&Value| goes_up(entry) || sent.contains(entry);
     let kept: Vec<Value> = written.iter().filter(kept).cloned().collect();
-    if share == Share::Whole || holds(&kept) {
+    // What the log lacks between those it holds, it refused while it took later ones (D565).
+    if share == Share::Whole || start == 0 || holds(&kept) {
         return kept;
     }
-    // What stayed here lies between the entries the log holds, and some of
-    // those it dropped would stay here now, so the log's own count is what holds.
-    let mut rest = written.iter();
-    match sent.iter().all(|entry| rest.any(|other| other == entry)) {
-        true => (std::iter::repeat_n(Value::Null, start))
-            .chain(sent.iter().cloned())
-            .chain(rest.filter(|entry| goes_up(entry)).cloned())
+    // Some of those the log dropped would stay here now, so its own count of
+    // them is what holds. It never drops all there was before one it refused.
+    let alike = |from: usize| {
+        let pairs = kept[from..].iter().zip(sent);
+        pairs.take_while(|(a, b)| a == b).count()
+    };
+    match (0..kept.len()).max_by_key(|&from| alike(from)) {
+        Some(from) if alike(from) > 0 && from <= start => (std::iter::repeat_n(Value::Null, start))
+            .chain(kept[from..].iter().cloned())
             .collect(),
-        false => kept,
+        _ => kept,
     }
 }
 
@@ -806,6 +809,22 @@ mod tests {
     use crate::herd_log::InProcessLog;
 
     /// A config dir with herds `alpha` and `beta`, and a log that holds `alpha` as `serve`'s.
+    #[test]
+    fn a_log_that_dropped_old_entries_is_sent_all_from_the_first_it_lacks_between_others() {
+        let all: Vec<Value> = (0..12).map(|n| json!(n)).collect();
+        // The first three were left here. Of the nine that went up it refused
+        // the seventh, and dropped the first three of those it took.
+        let sent: Vec<Value> = [&all[6..9], &all[10..12]].concat();
+        let since = Share::Since(SystemTime::UNIX_EPOCH);
+        // By now some it dropped would stay here too.
+        for left_here in 3..6 {
+            let goes_up = |entry: &Value| entry.as_u64().unwrap() >= left_here;
+            let going = entries_going(&all, &sent, 3, since, &goes_up);
+            let want = [vec![Value::Null; 3], all[6..].to_vec()].concat();
+            assert_eq!(going, want, "{left_here}");
+        }
+    }
+
     fn desk() -> (tempfile::TempDir, InProcessLog) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("herds")).unwrap();

@@ -4110,6 +4110,30 @@ mod tests {
         assert!(lines[1].ends_with("earlier"), "{lines:?}");
     }
 
+    /// As the log holds them when it refused entry 3 and took those behind it,
+    /// and then was sent all from 3 on.
+    #[test]
+    fn a_report_put_in_before_others_read_already_is_still_unread() {
+        let desktop = Desktop::new();
+        desktop.member("alpha", "lh-1");
+        notes(&desktop, 0..3);
+        notes(&desktop, 4..6);
+        let state = TempDir::new().unwrap();
+        assert_eq!(unread(&joined_to(&desktop, &state)).len(), 5);
+
+        notes(&desktop, 3..6);
+        let joined = joined_to(&desktop, &state);
+
+        let read = unread(&joined);
+        let texts: Vec<_> = read
+            .iter()
+            .filter_map(|l| l.split_whitespace().last())
+            .collect();
+        assert_eq!(texts, ["note-3.", "note-4.", "note-5."]);
+        assert_eq!(all_lines(&joined, "lh-1").len(), 6);
+        assert_eq!(unread(&joined), Vec::<String>::new());
+    }
+
     #[test]
     fn an_older_sync_finishing_last_leaves_the_newer_copy_alone() {
         let desktop = Desktop::new();
