@@ -402,6 +402,7 @@ pub struct HostFile(PathBuf);
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct Told {
     pid: u32,
+    #[serde(deserialize_with = "crate::serve::kept_url")]
     url: String,
     device: String,
     /// Whether it records each name it grants here, which one before D510 doesn't say.

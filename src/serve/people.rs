@@ -28,6 +28,7 @@ pub struct RemotePeople {
 #[derive(Deserialize, Serialize, PartialEq)]
 struct Kept {
     /// The authority they were read from.
+    #[serde(deserialize_with = "crate::serve::kept_url")]
     url: String,
     people: Vec<Person>,
     you: Option<String>,
@@ -147,5 +148,20 @@ fn listed(url: &str, mut listing: Value) -> Result<Kept> {
 fn as_known_role(role: &mut Value) {
     if serde_json::from_value::<Role>(role.clone()).is_err() {
         *role = json!(Role::Operator);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn people_kept_under_another_spelling_of_the_authority_are_its_people() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("authority")).unwrap();
+        let text = r#"{"url": "https://Cloud.Example:443", "people": [], "you": null}"#;
+        std::fs::write(file(dir.path()), text).unwrap();
+
+        assert_eq!(kept(dir.path()).unwrap().url, "https://cloud.example:443");
     }
 }

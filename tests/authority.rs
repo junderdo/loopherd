@@ -3403,6 +3403,114 @@ fn a_pin_pins_even_a_trusted_certificate_and_a_rejoin_that_switches_mode_says_so
 }
 
 #[test]
+fn a_machine_joined_in_another_spelling_of_the_host_keeps_its_place_and_its_shares() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    root.certify_as(&desktop, &["localhost"]);
+    let (_served, url) = serve(&desktop);
+    let port = url.rsplit_once(':').unwrap().1;
+    let now = format!("https://localhost:{port}");
+    let before = format!("https://LocalHost:{port}");
+    let config = laptop.config().join("config.toml");
+    let client_json = laptop.config().join("authority/client.json");
+
+    let said = paired_with(&desktop, &laptop, &before, false);
+    assert!(said.contains(&format!("joined {now} as laptop")), "{said}");
+    assert_eq!(read_json(&client_json)["url"], *now);
+    assert_eq!(read_json(&client_json).get("key"), None);
+
+    // As a loopherd that kept the host as typed left it.
+    for file in ["authority/client.json", "authority/private/token.json"] {
+        let file = laptop.config().join(file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace(&now, &before)).unwrap();
+    }
+    let joined = format!("authority = \"{before}\"\nhost = \"laptop\"\n");
+    let shared = format!("{joined}\n[shared]\nalpha = true\n");
+    std::fs::write(&config, shared).unwrap();
+    let key = {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(&before);
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+
+    for again in [format!("https://localhost.:{port}"), now.clone(), before] {
+        desktop.run(&["revoke", "laptop"], "");
+        let said = paired_with(&desktop, &laptop, &again, false);
+
+        assert!(!said.contains("replaces"), "{again}: {said}");
+        assert!(!said.contains("emptied"), "{again}: {said}");
+        let client = read_json(&client_json);
+        assert_eq!(client["url"], *now, "{again}");
+        // What this machine keeps of the authority is filed under it.
+        assert_eq!(client["key"], *key, "{again}");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains(&format!("authority = \"{now}\"")), "{text}");
+        assert!(text.contains("alpha = true"), "{text}");
+        let (out, err, code) = laptop.run_loopherd(&["herds"], "");
+        assert_eq!(code, Some(0), "{again}: {out}{err}");
+    }
+
+    // A pin has a key of its own, and the one without it is found again after.
+    for (pinned, lost) in [(true, false), (false, false), (true, true), (false, true)] {
+        if lost {
+            std::fs::remove_file(&client_json).unwrap();
+        }
+        desktop.run(&["revoke", "laptop"], "");
+        paired_with(&desktop, &laptop, &now, pinned);
+        let client = read_json(&client_json);
+        assert_eq!(client.get("pin").is_some(), pinned, "{client}");
+        assert_eq!(client["key"], *key, "pinned {pinned}, lost {lost}");
+    }
+
+    let text = std::fs::read_to_string(&client_json).unwrap();
+    std::fs::write(&config, "authority = [\n").unwrap();
+    let (_, err, code) = laptop.run(&["join", &now, "--device", "laptop"], "");
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(std::fs::read_to_string(&client_json).unwrap(), text);
+}
+
+#[test]
+fn a_rejoin_after_client_json_was_lost_goes_on_in_the_folder_of_the_old_spelling() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    let laptop = Machine::new();
+    root.trusted_by(&laptop);
+    root.certify_as(&desktop, &["localhost"]);
+    let (_served, url) = serve(&desktop);
+    let port = url.rsplit_once(':').unwrap().1;
+    let now = format!("https://localhost:{port}");
+    let before = format!("https://LocalHost:{port}");
+    paired_with(&desktop, &laptop, &before, false);
+    // As a loopherd that kept the host as typed left it, once its pairing was removed.
+    let config = laptop.config().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace(&now, &before)).unwrap();
+    std::fs::remove_dir_all(laptop.config().join("authority")).unwrap();
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(&before);
+    let key: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let cursors = laptop.state().join("authority/cursors").join(&key[..16]);
+    std::fs::create_dir_all(cursors).unwrap();
+
+    desktop.run(&["revoke", "laptop"], "");
+    paired_with(&desktop, &laptop, &before, false);
+
+    for file in ["authority/client.json", "authority/private/token.json"] {
+        let kept = read_json(&laptop.config().join(file));
+        assert_eq!(kept["url"], *now, "{file}");
+        assert_eq!(kept["key"], *key, "{file}");
+    }
+}
+
+#[test]
 fn serve_with_no_listen_flag_and_no_listen_in_config_refuses_to_start() {
     let desktop = Machine::new();
     let (_, said, code) = desktop.run(&["serve"], "");

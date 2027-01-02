@@ -227,7 +227,8 @@ loopherd authority join https://cloud.loopherd.dev
 ```
 
 An address with no port means port 443, and loopherd shows and keeps it
-with `:443` ([D513](decisions/D513.md)):
+with `:443`, its host in lower case and without a trailing dot
+([D513](decisions/D513.md)):
 
 ```text
 https://cloud.loopherd.dev:443's certificate chains to a root this machine trusts

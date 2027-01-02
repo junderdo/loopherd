@@ -157,9 +157,13 @@ pub(super) fn colors(config: Option<&Path>) -> Result<Colors, String> {
     let unreadable = |e: &str| format!("herdr's config {}: {e}", config.display());
     let text = std::fs::read_to_string(config).map_err(|e| unreadable(&e.to_string()))?;
     let HerdrConfig { theme } = toml::from_str(&text).map_err(|e| unreadable(e.message()))?;
-    let dark = theme.dark_name.filter(|_| theme.auto_switch);
     // herdr's own default when its config names none.
-    let name = dark.or(theme.name).unwrap_or("catppuccin".into());
+    let name = theme.name.unwrap_or("catppuccin".into());
+    let name = match theme.dark_name {
+        _ if !theme.auto_switch => name,
+        Some(dark) => dark,
+        None => dark_sibling(&name).map_or(name, Into::into),
+    };
     let mut tokens =
         built_in(&name).ok_or_else(|| format!("unknown theme {name:?} in herdr's config"))?;
     tokens.customize(&theme.custom);
@@ -171,25 +175,44 @@ pub(super) fn colors(config: Option<&Path>) -> Result<Colors, String> {
     Ok(tokens.colors())
 }
 
+/// The dark theme herdr pairs with a light one when its config sets no
+/// `dark_name`, copied from `sibling_theme_names` in its src/app/mod.rs at
+/// v0.9.5: https://github.com/herdrdev/herdr/blob/v0.9.5/src/app/mod.rs
+fn dark_sibling(light: &str) -> Option<&'static str> {
+    Some(match normalized(light).as_str() {
+        "catppuccin-latte" | "latte" | "light" => "catppuccin",
+        "tokyo-night-day" | "tokyo-day" | "tokyonight-day" => "tokyo-night",
+        "gruvbox-light" => "gruvbox",
+        "one-light" | "onelight" => "one-dark",
+        "solarized-light" => "solarized",
+        "kanagawa-lotus" | "lotus" => "kanagawa",
+        "rose-pine-dawn" | "rosepine-dawn" | "dawn" => "rose-pine",
+        _ => return None,
+    })
+}
+
+/// A theme's name as herdr compares it.
+fn normalized(name: &str) -> String {
+    name.to_lowercase().replace([' ', '_'], "-")
+}
+
 /// A dark theme by any name herdr takes for it (`canonical_theme_name` in its
 /// src/config/theme.rs).
 fn built_in(name: &str) -> Option<Tokens> {
-    Some(
-        match name.to_lowercase().replace([' ', '_'], "-").as_str() {
-            "catppuccin" | "catppuccin-mocha" => CATPPUCCIN,
-            "terminal" => TERMINAL,
-            "tokyo-night" | "tokyonight" => TOKYO_NIGHT,
-            "dracula" => DRACULA,
-            "nord" => NORD,
-            "gruvbox" | "gruvbox-dark" => GRUVBOX,
-            "one-dark" | "onedark" => ONE_DARK,
-            "solarized" | "solarized-dark" => SOLARIZED,
-            "kanagawa" => KANAGAWA,
-            "rose-pine" | "rosepine" => ROSE_PINE,
-            "vesper" => VESPER,
-            _ => return None,
-        },
-    )
+    Some(match normalized(name).as_str() {
+        "catppuccin" | "catppuccin-mocha" => CATPPUCCIN,
+        "terminal" => TERMINAL,
+        "tokyo-night" | "tokyonight" => TOKYO_NIGHT,
+        "dracula" => DRACULA,
+        "nord" => NORD,
+        "gruvbox" | "gruvbox-dark" => GRUVBOX,
+        "one-dark" | "onedark" => ONE_DARK,
+        "solarized" | "solarized-dark" => SOLARIZED,
+        "kanagawa" => KANAGAWA,
+        "rose-pine" | "rosepine" => ROSE_PINE,
+        "vesper" => VESPER,
+        _ => return None,
+    })
 }
 
 impl Tokens {
@@ -563,6 +586,48 @@ mod tests {
         assert_eq!(theme(true, dark_name), dark_text(named("dracula")));
         assert_eq!(theme(true, ""), dark_text(named("nord")));
         assert_eq!(theme(false, dark_name), named("nord"));
+    }
+
+    #[test]
+    fn auto_switch_with_no_dark_name_takes_a_light_themes_dark_sibling() {
+        for (light, dark) in [
+            ("catppuccin-latte", "catppuccin"),
+            ("latte", "catppuccin"),
+            ("light", "catppuccin"),
+            ("tokyo-night-day", "tokyo-night"),
+            ("tokyo-day", "tokyo-night"),
+            ("tokyonight-day", "tokyo-night"),
+            ("gruvbox-light", "gruvbox"),
+            ("one-light", "one-dark"),
+            ("onelight", "one-dark"),
+            ("solarized-light", "solarized"),
+            ("kanagawa-lotus", "kanagawa"),
+            ("lotus", "kanagawa"),
+            ("rose-pine-dawn", "rose-pine"),
+            ("rosepine-dawn", "rose-pine"),
+            ("dawn", "rose-pine"),
+            ("Rose Pine_Dawn", "rose-pine"),
+        ] {
+            let theme = format!("[theme]\nname = {light:?}\n");
+            let switching = format!("{theme}auto_switch = true\n");
+            assert_eq!(read(&switching), Ok(named(dark)), "{light}");
+            assert_eq!(
+                read(&format!("{switching}dark_name = \"dracula\"\n")),
+                Ok(named("dracula")),
+                "{light}"
+            );
+            assert_eq!(
+                read(&theme),
+                Err(format!("unknown theme {light:?} in herdr's config"))
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_light_dark_name_is_not_swapped_for_its_sibling() {
+        let text = "[theme]\nname = \"nord\"\nauto_switch = true\ndark_name = \"one-light\"\n";
+        let err = read(text).unwrap_err();
+        assert_eq!(err, "unknown theme \"one-light\" in herdr's config");
     }
 
     #[test]
