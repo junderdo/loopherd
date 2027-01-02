@@ -19,8 +19,9 @@ use crate::grants::{Asks, Grants};
 use crate::herd::FileHerds;
 use crate::herd_log::{Follow, HerdLog, LogError};
 use crate::herd_state;
-use crate::host_loop::requests::{self, Done, Request, Whose, WriteIds};
+use crate::host_loop::requests::{self, Done, LastPublishers, Request, Whose, WriteIds};
 use crate::serve;
+use crate::share::begun::Begun;
 use crate::shepherd_inbox::Listening;
 
 pub struct Addressed {
@@ -273,6 +274,8 @@ struct Hosted {
     /// Whose each listed herd asked about is, and its herd file then: with
     /// another file it may be a new herd under a removed one's name.
     whose: BTreeMap<String, (Stamp, Whose)>,
+    /// How far each log was read for that, kept for as long as `url` is.
+    publishers: LastPublishers,
 }
 
 /// When a herd file was last written and its length, `None` without one.
@@ -417,7 +420,10 @@ impl OwnHerds {
         let file = crate::config::read(&self.config.join("config.toml"))?;
         match file.authority {
             Some(AuthoritySetting::Hosts(url)) => {
-                let shared = self.whose(&url, herd)? == Whose::Own;
+                let shared = match self.whose(&url, herd)? {
+                    Whose::CantTell => return Err(requests::cant_tell(herd)),
+                    whose => whose == Whose::Own,
+                };
                 self.keep_told(&url, herd, shared);
                 Ok(shared)
             }
@@ -496,12 +502,23 @@ impl OwnHerds {
         Some((file.modified().ok()?, file.len()))
     }
 
-    /// Whose `herd` is on the authority at `url`, on the old `[authority] url`.
+    /// Whether `loopherd host` began to publish the removal of a herd `herd`
+    /// from `url`, so that the one here now is another, private one.
+    fn removal_begun(&self, url: &str, herd: &str) -> Result<bool> {
+        Ok(Begun::new(&self.state, url).herds()?.contains(herd))
+    }
+
+    /// Whose `herd` is on the authority at `url`, on the old `[authority]
+    /// url`. Fails when the authority can't say, of this herd or of any.
     fn whose(&self, url: &str, herd: &str) -> Result<Whose> {
+        if self.removal_begun(url, herd)? {
+            return Ok(Whose::Nobodys);
+        }
         let mut kept = self.hosted.lock().unwrap();
-        let hosted = match kept.take().filter(|kept| kept.fresh(url)) {
-            Some(fresh) => fresh,
-            None => {
+        let hosted = match kept.take() {
+            Some(fresh) if fresh.fresh(url) => fresh,
+            stale => {
+                let stale = stale.filter(|stale| stale.url == url);
                 let listed = self.shared.read("its herds", |on| on.log.herds());
                 Hosted {
                     url: url.into(),
@@ -509,6 +526,7 @@ impl OwnHerds {
                     asked: Instant::now(),
                     listed: listed.map_err(failure),
                     whose: BTreeMap::new(),
+                    publishers: stale.map(|stale| stale.publishers).unwrap_or_default(),
                 }
             }
         };
@@ -518,9 +536,10 @@ impl OwnHerds {
             hosted.whose.remove(herd);
         }
         if let (Ok(listed), None) = (&hosted.listed, hosted.whose.get(herd)) {
+            let publishers = &hosted.publishers;
             let whose = self.shared.read(herd, |on| {
                 let device = requests::Writer::Device(on.device.clone());
-                requests::whose(&device, &on.log, listed, herd)
+                requests::whose(&device, &on.log, publishers, listed, herd)
             });
             match whose {
                 Ok(whose) => drop(hosted.whose.insert(herd.into(), (stamp, whose))),
@@ -533,9 +552,10 @@ impl OwnHerds {
             }
         }
         match &hosted.listed {
-            Ok(_) => {
-                Ok((hosted.whose.get(herd)).map_or(Whose::Nobodys, |(_, whose)| whose.clone()))
-            }
+            Ok(_) => match hosted.whose.get(herd) {
+                Some((_, whose)) => Ok(whose.clone()),
+                None => Ok(Whose::Nobodys),
+            },
             Err((why, true)) => Err(Unreached(why.clone()).into()),
             Err((why, false)) => bail!("{why}"),
         }
@@ -645,16 +665,26 @@ impl OwnHerds {
         };
         let grants = Grants::new(&self.state, &url);
         let host_runs = crate::host_loop::host_running(&self.state)?;
+        let mut untold = None;
         if old_form {
-            if self.known_down(true).is_none() && self.is_private(&url, herd, &grants)? {
+            // Known here, so whether the authority answers is no matter.
+            if self.removal_begun(&url, herd)? {
                 return Ok((Reserved::Granted, CheckedBy::Authority));
+            }
+            if self.known_down(true).is_none() {
+                match self.is_private(&url, herd, &grants)? {
+                    Ok(true) => return Ok((Reserved::Granted, CheckedBy::Authority)),
+                    Ok(false) => {}
+                    Err(why) => untold = Some(why),
+                }
             }
         } else if !host_runs {
             self.refuse_moved(herd, &grants)?;
         }
         // One started since can be asked.
         let unasked = unasked.filter(|why| *why != NO_HOST).map(str::to_string);
-        let why = match unasked.or_else(|| self.known_down(host_runs)) {
+        let why = unasked.or(untold);
+        let why = match why.or_else(|| self.known_down(host_runs)) {
             Some(why) => why,
             None => match self.through_authority(herd, member, card)? {
                 Ok(reserved) => return Ok((reserved, CheckedBy::Authority)),
@@ -691,18 +721,20 @@ impl OwnHerds {
     /// Whether `herd` is private on the old `[authority] url`, whose file
     /// doesn't say: only the authority tells. While it can't, this is false
     /// and only a full record lets a feed go on (D510 item 7). Fails for a
-    /// herd published from here that another machine publishes now.
-    fn is_private(&self, url: &str, herd: &str, grants: &Grants) -> Result<bool> {
+    /// herd published from here that another machine publishes now. The inner
+    /// error is why it can't be told of `herd` alone: the authority isn't down.
+    fn is_private(&self, url: &str, herd: &str, grants: &Grants) -> Result<Result<bool, String>> {
         match self.whose(url, herd) {
-            Ok(Whose::Own) => Ok(false),
+            Ok(Whose::Own) => Ok(Ok(false)),
             Ok(Whose::Another(device)) if grants.has(herd)? => {
                 grants.doubt(herd)?;
                 Err(moved(&device, herd))
             }
-            Ok(Whose::Another(_) | Whose::Nobodys) => Ok(true),
+            Ok(Whose::Another(_) | Whose::Nobodys) => Ok(Ok(true)),
+            Ok(Whose::CantTell) => Ok(Err(unasked(&requests::cant_tell(herd)))),
             Err(e) => {
                 *self.down.lock().unwrap() = Some((Instant::now(), unasked(&e)));
-                Ok(false)
+                Ok(Ok(false))
             }
         }
     }
@@ -766,7 +798,7 @@ fn stopped_with_only_own_herds(dir: &Path) -> bool {
     let Ok(Some(log)) = serve::JournaledLog::open_unserved(dir, herd_state::fold) else {
         return false;
     };
-    let publishers = requests::LastPublishers::default();
+    let publishers = LastPublishers::default();
     log.herds().is_ok_and(|herds| {
         herds
             .iter()

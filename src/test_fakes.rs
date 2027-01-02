@@ -62,6 +62,17 @@ impl RemoteAuthority {
     /// Serves `people`, `devices.json`'s, and pairs the machine configured in
     /// `config` as the device of the one whose ID is `own`.
     pub(crate) fn hosting(config: &Path, people: serde_json::Value, own: &str) -> Self {
+        let log = crate::herd_log::InProcessLog::new(crate::herd_state::fold);
+        RemoteAuthority::hosting_log(config, people, own, std::sync::Arc::new(log))
+    }
+
+    /// As [`Self::hosting`], on `log`.
+    pub(crate) fn hosting_log(
+        config: &Path,
+        people: serde_json::Value,
+        own: &str,
+        log: std::sync::Arc<crate::herd_log::InProcessLog>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let device = serde_json::json!({
             "name": "desk", "token_sha256": crate::serve::token_sha256("tok-desk"), "person": own,
@@ -71,7 +82,7 @@ impl RemoteAuthority {
         let running = crate::serve::start(crate::serve::Config {
             listen: vec!["127.0.0.1:0".parse().unwrap()],
             dir: remote.dir.path().join("authority"),
-            log: std::sync::Arc::new(crate::herd_log::InProcessLog::new(crate::herd_state::fold)),
+            log,
             request_timeout: crate::serve::REQUEST_TIMEOUT,
             defines: Box::new(|_| Ok(false)),
             keeps_private: Box::new(|_| Ok(false)),

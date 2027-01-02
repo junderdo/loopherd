@@ -2000,10 +2000,18 @@ fn assert_stays_private_after(cut: std::sync::Arc<Cut>, at_once: bool) {
         assert!(log.contains("herd.removed"), "{log}");
         assert!(log.contains("ledger.member_removed"), "{log}");
         assert!(!log.contains("secret-client"), "{log}");
+        let begun = laptop.state().join("authority/removing.json");
+        let kept = std::fs::read_to_string(&begun).unwrap();
+        assert!(kept.contains("alpha"), "{kept}");
 
         writable(0o755);
         let said = host_saying(&laptop, "one by one");
         assert!(said.contains("`loopherd herd share alpha`"), "{said}");
+        let start = Instant::now();
+        while begun.exists() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it's still kept");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_secs(3));
         assert!(!config_of(&laptop).contains("alpha = true"));
         assert!(!logged(&desktop, "alpha").contains("secret-client"));
@@ -2041,6 +2049,57 @@ fn a_herd_made_later_after_a_removal_whose_first_answer_was_lost_stays_private()
 #[test]
 fn a_herd_made_at_once_after_a_removal_that_never_landed_stays_private() {
     assert_stays_private_after(Cut::new("herd.removed", false), true);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_feed_while_a_removal_hasnt_landed_tells_the_authority_nothing_of_the_new_herd() {
+    let root = TestRoot::new();
+    let desktop = Machine::new();
+    root.certify(&desktop);
+    let (_served, url) = serve(&desktop);
+    let cut = Cut::each("herd.removed");
+    let url = relay_in_front_of(&desktop, &root, &url, Some(cut.clone()));
+    let laptop = desktop_with_a_herd();
+    set_up_before_sharing(&laptop, &desktop, &url);
+    retire_all(&laptop);
+    let repo = laptop.0.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    fakes::executable(&laptop.bin().join("herdr"), HERDR_THAT_STARTS_WORKERS);
+    let file = laptop.config().join("herds/alpha.toml");
+    std::fs::remove_file(&file).unwrap();
+    // But for what `serve` itself notes of who is connected.
+    let told = || {
+        let log = logged(&desktop, "alpha");
+        let told = log.lines().filter(|line| !line.contains("host.state"));
+        told.map(String::from).collect::<Vec<_>>()
+    };
+    let before = told();
+    let feeds = |card: u32| {
+        let alpha = format!(
+            "repo = {repo:?}\nworkspace = \"ws\"\n[template.pr]\nparams = [\"n\"]\n\
+             prompt = \"work on pr {{n}}\"\n[queue]\ntemplate = \"pr\"\nsource = \"echo {card}\"\n\
+             max = 9\n[worker]\nsandbox = \"off\"\n"
+        );
+        std::fs::write(&file, alpha).unwrap();
+        let start = Instant::now();
+        let (out, err, code) = laptop.run_loopherd(&["feed", "alpha"], "");
+        assert!(out.contains(&format!("added pr-{card}")), "{out}{err}");
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(start.elapsed() < Duration::from_secs(60), "it waited");
+    };
+
+    let (hosting, said) = hosting_until(&laptop, KEEPS_URL);
+    assert!(cut.was_made(), "{said}");
+    feeds(1);
+    drop(hosting);
+    assert!(laptop.state().join("authority/removing.json").exists());
+    // With no host, and beside one that began nothing itself.
+    feeds(2);
+    let (_hosting, _) = hosting_until(&laptop, KEEPS_URL);
+    feeds(3);
+
+    assert_eq!(told(), before);
 }
 
 #[test]
@@ -2744,12 +2803,15 @@ fn relay_in_front_of(
     cloud
 }
 
-/// When a relay goes away, once and for a few seconds: at the first request that holds `at`.
+/// When a relay goes away: at the first request that holds `at`, once and for a few seconds,
+/// or at each.
 #[cfg_attr(not(unix), allow(dead_code))] // only Unix tests make one
 struct Cut {
     at: &'static str,
     /// Whether `serve` still gets that request, and only its answer is lost.
     lands: bool,
+    /// Whether each such request is cut, and no other ever.
+    always: bool,
     since: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -2757,7 +2819,24 @@ impl Cut {
     #[cfg_attr(not(unix), allow(dead_code))] // only Unix tests make one
     fn new(at: &'static str, lands: bool) -> std::sync::Arc<Cut> {
         let since = std::sync::Mutex::default();
-        std::sync::Arc::new(Cut { at, lands, since })
+        let always = false;
+        std::sync::Arc::new(Cut {
+            at,
+            lands,
+            always,
+            since,
+        })
+    }
+
+    /// One that lets no request that holds `at` through.
+    #[cfg_attr(not(unix), allow(dead_code))] // only Unix tests make one
+    fn each(at: &'static str) -> std::sync::Arc<Cut> {
+        std::sync::Arc::new(Cut {
+            at,
+            lands: false,
+            always: true,
+            since: Default::default(),
+        })
     }
 
     fn was_made(&self) -> bool {
@@ -2766,7 +2845,7 @@ impl Cut {
 
     fn is_away(&self) -> bool {
         let since = self.since.lock().unwrap();
-        since.is_some_and(|since| since.elapsed() < Duration::from_secs(2))
+        !self.always && since.is_some_and(|since| since.elapsed() < Duration::from_secs(2))
     }
 
     /// Whether `asked`, a connection's requests so far, holds the one to go away at.
@@ -2778,7 +2857,7 @@ impl Cut {
                 .collect();
             mask.windows(5).all(|w| w[0] == w[4])
         };
-        !self.was_made() && asked.windows(self.at.len()).any(masked)
+        (self.always || !self.was_made()) && asked.windows(self.at.len()).any(masked)
     }
 
     fn make(&self) -> std::io::Result<()> {

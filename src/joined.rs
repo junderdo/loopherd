@@ -1666,9 +1666,20 @@ pub fn write_replacing(path: &Path, text: &str) -> Result<()> {
 /// As [`write_replacing`], with `text` on disk before it replaces `path`, so
 /// a power loss leaves the old file or the new one, never an empty one.
 pub fn write_replacing_flushed(path: &Path, text: &str) -> Result<()> {
+    write_replacing_after(path, text, || Ok(()))
+}
+
+/// As [`write_replacing_flushed`], running `between` once only the move over
+/// `path` is left to fail. When `between` fails, `path` stays as it was.
+pub fn write_replacing_after(
+    path: &Path,
+    text: &str,
+    between: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let staged = staged(path, text)?;
     let flushed = staged.as_file().sync_all();
     flushed.with_context(|| format!("flush {}", staged.path().display()))?;
+    between()?;
     replace(staged, path)
 }
 
