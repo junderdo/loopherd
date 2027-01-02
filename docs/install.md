@@ -88,6 +88,12 @@ installs, or finds nothing new, it runs the installed binary's
 `herd upgrade`, so for a `--version` older than v0.2.1 it skips the
 upgrade and says herds weren't offered new features.
 
+**Going back.** An older release can refuse a `config.toml` a newer one wrote,
+and doctor then fails with `unknown field`. Before
+`loopherd update --version <older>`, read the
+[notes](https://github.com/junderdo/loopherd/releases) of each release you
+leave: "Breaking changes" says what to edit first.
+
 **Changes it can't place.** When `herd upgrade` can't make a change without
 guessing, it shows the text and saves it to `upgrades/<herd>.md` in the state
 dir (`~/.local/state/loopherd`). The update then ends with a prompt naming
@@ -99,7 +105,11 @@ After an update, restart `loopherd authority serve`, `loopherd host`, any
 open `loopherd view` and the shepherd's `loopherd watch` on each machine that
 runs them, or the old binary keeps running. On Windows, also run
 `loopherd broker-restart <lead>` for each running lead, whose broker keeps the
-old build until then. Update a laptop that [shares its
+old build until then. On the machine that runs `serve`, leave nothing on
+v0.4.0 or before: `serve` writes a `shared_on` line to `config.toml`
+([Share the host's herds](authority.md#share-the-hosts-herds)), which those
+versions can't read: an old `feed` there refuses, and so does a lead's through
+a broker still on the old build. Update a laptop that [shares its
 herds on another machine's `serve`](authority.md#host-on-a-remote-authority)
 together with that machine, the laptop first: restart its `loopherd host`
 before that machine's `serve`. Update the machines that only
