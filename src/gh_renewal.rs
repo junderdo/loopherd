@@ -1,11 +1,15 @@
-//! Keeps the expiring gh token a lead uses renewed (D512).
+//! Keeps the expiring gh tokens a lead uses renewed (D512): its herd's account's,
+//! and that of gh's active account, which a plain `gh` or `git fetch` uses.
 //!
 //! gh renews such a token itself, when it has under [`LEEWAY`] left, but not
 //! where it can't write its state folder, as in a lead's sandbox. So the lead's
 //! broker, outside the sandbox, runs `gh auth token` often enough that one of its
 //! runs renews each token. loopherd reads only what gh says on stderr, which never
-//! holds the token.
+//! holds the token. Both accounts are on the server gh asks by default; no other's is
+//! renewed.
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -29,17 +33,20 @@ const EVERY: Duration = Duration::from_secs(3 * 60);
 /// lock, two for the exchange, and one for each of the keyring calls around it.
 const LIMIT: Duration = Duration::from_secs(15 * 60);
 
+/// How long gh gets to name its active account, which it reads from its own files.
+const ACTIVE_LIMIT: Duration = Duration::from_secs(20);
+
 /// What gh prints beside a token that expires.
 const EXPIRES: &str = "This token will expire";
 
 /// The most of what gh said that a report repeats.
 const SAID_CHARS: usize = 600;
 
-/// How a broker has gh renew its lead's token.
+/// How a broker has gh renew its lead's tokens.
 #[derive(Debug, Clone)]
 pub struct Renewing {
     pub program: PathBuf,
-    /// How long after a run ends the next begins, by the wall clock, so a
+    /// How long after a round ends the next begins, by the wall clock, so a
     /// machine that slept through it runs one on waking.
     pub every: Duration,
     /// How long a run gets before it is killed.
@@ -56,7 +63,7 @@ impl Default for Renewing {
     }
 }
 
-/// How a broker with `leash` renews its lead's token. `None` for a leashed one,
+/// How a broker with `leash` renews its lead's tokens. `None` for a leashed one,
 /// which a test or a trial run started: its temp state folder is where gh keeps
 /// the lock of a renewal, so its gh could spend the human's refresh token
 /// beside another gh, which can log the human out.
@@ -67,8 +74,8 @@ pub fn renewing(leash: Option<u32>) -> Option<Renewing> {
 /// Whose token a broker renews: a login, or gh's active account.
 pub type Account = Option<String>;
 
-/// The account whose token `herd`'s lead uses on this host. `None` when the
-/// lead has a fixed token of its own, or that can't be told.
+/// The account `herd` names for its lead on this host. `None` when the lead has
+/// a fixed token of its own, or that can't be told.
 pub fn account(paths: &Paths, herd: &str) -> Option<Account> {
     match crate::herd::merge_guard(paths, herd) {
         Ok(Some(MergeGuard::Credentials)) | Err(_) => None,
@@ -81,14 +88,56 @@ pub fn account(paths: &Paths, herd: &str) -> Option<Account> {
     }
 }
 
-/// The renewals of one lead's token, one gh at a time.
+/// The accounts whose tokens a lead uses when its herd names `named`: that one, and
+/// the one `active` gives, gh's active account on the same server. One alone when
+/// they are the same, as gh spells it, since gh finds a token by the exact login.
+pub fn accounts(named: Account, active: impl FnOnce() -> Option<String>) -> Vec<Account> {
+    let Some(login) = &named else {
+        return vec![None];
+    };
+    match active() {
+        Some(active) if active.eq_ignore_ascii_case(login) => vec![Some(active)],
+        Some(active) => vec![named, Some(active)],
+        None => vec![named],
+    }
+}
+
+/// The login of the active account of `program`, a gh, on the server it asks by
+/// default. `None` when it has none there, or doesn't say within `limit`.
+pub fn active(program: &Path, limit: Duration) -> Option<String> {
+    let mut gh = Command::new(program);
+    gh.args(["config", "get", "--host"])
+        .arg(server(crate::dirs::env("GH_HOST")))
+        .arg("user");
+    let output = run_gh(&mut gh, limit).ok()??;
+    let login = String::from_utf8(output.stdout).ok()?;
+    let login = login.trim();
+    (output.status.success() && crate::init::is_github_name(login)).then(|| login.to_string())
+}
+
+/// The server gh asks when it isn't told one, given its `GH_HOST`. A gh logged in to
+/// one other server alone asks that one instead, but it has no account on github.com
+/// then, so [`active`] gives none rather than one from another server.
+fn server(gh_host: Option<OsString>) -> OsString {
+    gh_host
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| OsStr::new("github.com").into())
+}
+
+/// The renewals of one lead's tokens, in rounds of one gh after another.
 pub struct Renewals {
     how: Renewing,
-    /// When the last run ended, or was passed over.
+    /// When the last round ended, or was passed over.
     ended: Option<SystemTime>,
-    run: Option<Receiver<Token>>,
-    account: Account,
-    /// Whether `account`'s token was last seen to be one that expires.
+    /// The round under way, which gives each account's token as its gh ends.
+    round: Option<Receiver<(Account, Token)>>,
+    seen: BTreeMap<Account, Seen>,
+}
+
+/// What the runs so far showed of one account's token.
+#[derive(Default)]
+struct Seen {
+    /// Whether it was last seen to be one that expires.
     expiring: bool,
     /// How many runs in a row failed.
     failures: u32,
@@ -101,43 +150,43 @@ impl Renewals {
         Renewals {
             how,
             ended: None,
-            run: None,
-            account: None,
-            expiring: false,
-            failures: 0,
-            reported: false,
+            round: None,
+            seen: BTreeMap::new(),
         }
     }
 
     pub fn running(&self) -> bool {
-        self.run.is_some()
+        self.round.is_some()
     }
 
-    /// Begins a run when one is due, for the account `whose` gives, and takes
-    /// in one that ended. Never waits on gh. Returns why the token couldn't be
-    /// renewed, once until it is, and from the second failure in a row: the
-    /// first may only be a machine that woke before its network did. A hung gh
-    /// and a login GitHub rejected are reported at once.
-    pub fn tick(&mut self, whose: impl FnOnce() -> Option<Account>) -> Option<String> {
-        let Some(run) = &self.run else {
+    /// Begins a round when one is due, for the account `named` gives and gh's
+    /// active one, and takes in a run that ended. Never waits on gh. Returns why an
+    /// account's token couldn't be renewed, once until it is, and from the second
+    /// failure in a row: the first may only be a machine that woke before its
+    /// network did. A hung gh and a login GitHub rejected are reported at once.
+    pub fn tick(&mut self, named: impl FnOnce() -> Option<Account>) -> Option<String> {
+        let Some(round) = &self.round else {
             if self.due() {
-                self.begin(whose());
+                self.begin(named());
             }
             return None;
         };
-        let token = match run.try_recv() {
-            Ok(token) => token,
+        let (account, token) = match round.try_recv() {
+            Ok(ended) => ended,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Token::Unasked,
+            Err(TryRecvError::Disconnected) => {
+                self.round = None;
+                self.ended = Some(SystemTime::now());
+                return None;
+            }
         };
-        self.run = None;
-        self.ended = Some(SystemTime::now());
-        let why = self.judge(token)?;
-        let whose = match &self.account {
+        let whose = match &account {
             Some(login) => format!("gh's token for {login}"),
             None => "the token of gh's active account".into(),
         };
-        let expires = if self.expiring { ", which expires" } else { "" };
+        let seen = self.seen.entry(account).or_default();
+        let why = seen.judge(token)?;
+        let expires = if seen.expiring { ", which expires" } else { "" };
         let why = why.trim_end_matches('.');
         Some(format!("{whose}{expires}: {why}."))
     }
@@ -149,27 +198,31 @@ impl Renewals {
         })
     }
 
-    fn begin(&mut self, whose: Option<Account>) {
-        let Some(account) = whose else {
+    fn begin(&mut self, named: Option<Account>) {
+        let Some(named) = named else {
             self.ended = Some(SystemTime::now());
             return;
         };
-        if account != self.account {
-            (self.expiring, self.failures, self.reported) = (false, 0, false);
-            self.account = account.clone();
-        }
-        let (done, run) = channel();
+        let (done, round) = channel();
         let how = self.how.clone();
         // On a thread nobody joins, so a broker that stops leaves gh to finish its renewal.
+        // One gh at a time, as each may write gh's files.
         let started = std::thread::Builder::new().spawn(move || {
-            let _ = done.send(renew(&how, account.as_deref()));
+            for account in accounts(named, || active(&how.program, ACTIVE_LIMIT)) {
+                let token = renew(&how, account.as_deref());
+                if done.send((account, token)).is_err() {
+                    return;
+                }
+            }
         });
         match started {
-            Ok(_) => self.run = Some(run),
+            Ok(_) => self.round = Some(round),
             Err(_) => self.ended = Some(SystemTime::now()),
         }
     }
+}
 
+impl Seen {
     /// Why `token` is a failure to report, if it is one not reported yet.
     fn judge(&mut self, token: Token) -> Option<String> {
         let why = match token {
@@ -263,17 +316,22 @@ fn ask(
     if let Some(login) = account {
         gh.args(["--user", login]);
     }
-    gh.current_dir(crate::dirs::lasting(crate::dirs::env))
-        .env("GH_PROMPT_DISABLED", "1")
-        // gh would answer with these in place of the stored token.
-        .env_remove("GH_TOKEN")
-        .env_remove("GITHUB_TOKEN");
-    let output = run_within(&mut gh, limit)?;
+    let output = run_gh(&mut gh, limit)?;
     // The token goes no further than this.
     Ok(output.map(|output| Output {
         stdout: vec![],
         ..output
     }))
+}
+
+/// Runs `gh` as the human's own login, for up to `limit`.
+fn run_gh(gh: &mut Command, limit: Duration) -> anyhow::Result<Option<Output>> {
+    gh.current_dir(crate::dirs::lasting(crate::dirs::env))
+        .env("GH_PROMPT_DISABLED", "1")
+        // gh would answer with these in place of the stored token.
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN");
+    run_within(gh, limit)
 }
 
 /// What `gh auth token` ending at `now` with `output` shows. A renewal that
@@ -322,21 +380,35 @@ pub mod testing {
     use super::*;
 
     /// A stand-in gh in `dir` that notes its arguments in `args`, a line per
-    /// run, then runs `script`.
+    /// run, then runs `script`. Asked for its active account, it notes that in
+    /// `lookups` instead, and gives the one [`activate`] set, if any.
     pub fn gh(dir: &Path, script: &str) -> PathBuf {
         let program = dir.join("gh");
+        let at = |name: &str| dir.join(name).display().to_string();
+        let (args, lookups, active) = (at("args"), at("lookups"), at("active"));
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\n{script}\n",
-            dir.join("args").display()
+            "#!/bin/sh\nif [ \"$1\" = config ]; then\n  echo \"$@\" >> '{lookups}'\n  \
+             exec cat '{active}'\nfi\necho \"$@\" >> '{args}'\n{script}\n"
         );
         crate::test_fakes::executable(&program, script);
         program
+    }
+
+    /// Makes `login` the active account of the stand-in [`gh`] in `dir`.
+    pub fn activate(dir: &Path, login: &str) {
+        std::fs::write(dir.join("active"), format!("{login}\n")).unwrap();
     }
 
     /// The arguments of each run of [`gh`] so far.
     pub fn runs(dir: &Path) -> Vec<String> {
         let args = std::fs::read_to_string(dir.join("args")).unwrap_or_default();
         args.lines().map(str::to_string).collect()
+    }
+
+    /// The arguments of each time [`gh`] was asked for its active account.
+    pub fn lookups(dir: &Path) -> Vec<String> {
+        let asked = std::fs::read_to_string(dir.join("lookups")).unwrap_or_default();
+        asked.lines().map(str::to_string).collect()
     }
 
     /// The script of a gh whose expiring token has `left` to go, that says
@@ -358,7 +430,7 @@ pub mod testing {
 mod tests {
     use std::time::Instant;
 
-    use super::testing::{expiring, gh, runs};
+    use super::testing::{activate, expiring, gh, lookups, runs};
     use super::*;
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -373,20 +445,25 @@ mod tests {
         })
     }
 
-    /// Runs gh once as `account` and gives what it leaves to report.
-    fn run_once(renewals: &mut Renewals, account: Option<&str>) -> Option<String> {
+    /// Runs a round for a herd that names `account` and gives what it leaves to report.
+    fn run_round(renewals: &mut Renewals, account: Option<&str>) -> Vec<String> {
         assert_eq!(renewals.tick(|| Some(account.map(str::to_string))), None);
         assert!(renewals.running(), "no run began");
         let given_up = Instant::now() + MINUTE;
+        let mut reports = vec![];
         while renewals.running() {
-            assert!(Instant::now() < given_up, "the run never ended");
-            let report = renewals.tick(|| unreachable!("a run is under way"));
-            if report.is_some() {
-                return report;
-            }
+            assert!(Instant::now() < given_up, "the round never ended");
+            reports.extend(renewals.tick(|| unreachable!("a round is under way")));
             std::thread::sleep(Duration::from_millis(5));
         }
-        None
+        reports
+    }
+
+    /// As [`run_round`], for a round that reports one account at most.
+    fn run_once(renewals: &mut Renewals, account: Option<&str>) -> Option<String> {
+        let mut reports = run_round(renewals, account);
+        assert!(reports.len() < 2, "{reports:?}");
+        reports.pop()
     }
 
     #[test]
@@ -398,6 +475,130 @@ mod tests {
         assert_eq!(run_once(&mut renewals, None), None);
 
         assert_eq!(runs(dir.path()), ["auth token --user acme", "auth token"]);
+    }
+
+    #[test]
+    fn ghs_active_account_is_renewed_after_the_herds_in_the_same_round() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fails if another gh is still running.
+        let alone = format!(
+            "mkdir '{0}' || exit 1\nsleep 0.05\nrmdir '{0}'\n{1}",
+            dir.path().join("running").display(),
+            expiring(MINUTE, COULDNT)
+        );
+        let mut renewals = renewals(gh(dir.path(), &alone));
+        activate(dir.path(), "other");
+
+        assert!(run_round(&mut renewals, Some("acme")).is_empty());
+        let reports = run_round(&mut renewals, Some("acme"));
+
+        let each = ["auth token --user acme", "auth token --user other"];
+        assert_eq!(runs(dir.path()), [each, each].concat());
+        let why = "which expires: Could not refresh the token of account acme on github.com: \
+                   timeout.";
+        assert_eq!(
+            reports,
+            [
+                format!("gh's token for acme, {why}"),
+                format!("gh's token for other, {why}")
+            ]
+        );
+    }
+
+    #[test]
+    fn gh_is_asked_once_when_its_active_account_is_the_herds_or_isnt_known() {
+        for (active, asked) in [
+            (Some("acme"), "auth token --user acme"),
+            // gh finds a token by its own spelling of the login.
+            (Some("Acme"), "auth token --user Acme"),
+            (None, "auth token --user acme"),
+            (Some("--help"), "auth token --user acme"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut renewals = renewals(gh(dir.path(), &expiring(8 * HOUR, "")));
+            if let Some(active) = active {
+                activate(dir.path(), active);
+            }
+
+            assert_eq!(run_once(&mut renewals, Some("acme")), None);
+
+            assert_eq!(runs(dir.path()), [asked], "active: {active:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut renewals = renewals(gh(dir.path(), &expiring(8 * HOUR, "")));
+        activate(dir.path(), "other");
+        assert_eq!(run_once(&mut renewals, None), None);
+        assert_eq!(runs(dir.path()), ["auth token"], "the herd names none");
+        assert!(lookups(dir.path()).is_empty());
+    }
+
+    /// Runs a round as acme, with other active, where gh runs `fails` for `bad` alone, and
+    /// gives its one report once it has shown that the other account was renewed.
+    fn run_with_one_bad(bad: &str, fails: &str, limit: Duration) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = expiring(8 * HOUR, "");
+        let script = format!("case \"$*\" in *{bad}) {fails} ;; esac\n{fresh}");
+        let mut renewals = Renewals::new(Renewing {
+            program: gh(dir.path(), &script),
+            every: Duration::ZERO,
+            limit,
+        });
+        activate(dir.path(), "other");
+
+        let report = run_once(&mut renewals, Some("acme")).unwrap();
+
+        assert!(
+            report.starts_with(&format!("gh's token for {bad}")),
+            "{report}"
+        );
+        assert_eq!(runs(dir.path()).len(), 2);
+        let good = if bad == "acme" { "other" } else { "acme" };
+        let seen = &renewals.seen[&Some(good.to_string())];
+        assert!(seen.expiring && seen.failures == 0, "{good} wasn't renewed");
+        report
+    }
+
+    #[test]
+    fn an_account_whose_renewal_fails_leaves_the_other_renewed() {
+        for bad in ["acme", "other"] {
+            let fails = "echo 'the token has expired' >&2; exit 1";
+            let report = run_with_one_bad(bad, fails, MINUTE);
+            assert!(report.contains("has expired"), "{report}");
+        }
+    }
+
+    #[test]
+    fn a_hung_gh_for_the_herds_account_leaves_the_active_one_renewed() {
+        let report = run_with_one_bad("acme", "exec sleep 600", Duration::from_secs(4));
+        assert!(report.contains("didn't finish within 4s"), "{report}");
+    }
+
+    #[test]
+    fn a_hung_gh_for_the_active_account_leaves_the_herds_renewed() {
+        let report = run_with_one_bad("other", "exec sleep 600", Duration::from_secs(4));
+        assert!(report.contains("didn't finish within 4s"), "{report}");
+    }
+
+    #[test]
+    fn gh_is_never_asked_for_an_account_on_another_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut renewals = renewals(gh(dir.path(), &expiring(8 * HOUR, "")));
+        activate(dir.path(), "other");
+
+        assert_eq!(run_once(&mut renewals, Some("acme")), None);
+
+        // Without `--hostname`, gh asks the server its `GH_HOST` names, or github.com.
+        let here = server(crate::dirs::env("GH_HOST"));
+        let here = here.to_str().unwrap();
+        let lookup = format!("config get --host {here} user");
+        assert_eq!(lookups(dir.path()), [lookup]);
+        assert_eq!(
+            runs(dir.path()),
+            ["auth token --user acme", "auth token --user other"]
+        );
+        assert_eq!(server(None), "github.com");
+        assert_eq!(server(Some("".into())), "github.com");
+        assert_eq!(server(Some("ghe.example.com".into())), "ghe.example.com");
     }
 
     #[test]
