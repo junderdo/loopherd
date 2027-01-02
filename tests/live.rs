@@ -1316,7 +1316,7 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
     };
     // Read mid-turn, before the restart --self armed by the probe can fire at the turn's end.
     let mut first_session = None;
-    let timed_out = loop {
+    let (status, timed_out) = loop {
         if waiting.exists() && !renamed.exists() {
             first_session = Some(ledger_entry(state.path(), &name)["session_id"].clone());
             // Same content, so the lead keeps its record for the restart its probe armed.
@@ -1333,11 +1333,11 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
         }
         let status = herdr_ok(&["agent", "get", &name])["result"]["agent"]["agent_status"].clone();
         if write_control.exists() && finished(&status) {
-            break None;
+            break (status, false);
         }
         let now = std::time::Instant::now();
         if now >= cut_off || (now >= given_up && finished(&status)) {
-            break Some(status);
+            break (status, true);
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     };
@@ -1371,21 +1371,20 @@ fn sandboxed_lead_attempt(attempt: u32) -> Result<(), String> {
             screen()
         );
         let session = ledger_entry(state.path(), &name)["session_id"].clone();
-        let why = probe_never_ran(&probe_calls(&session, &probe))
+        let why = lead_without_results(&status, &probe_calls(&session, &probe))
             .unwrap_or_else(|message| panic!("{message}\n{}", screen()));
         assert!(
             transcript(&session).is_some(),
-            "the lead never started (status {timed_out:?}):\n{}",
+            "the lead never started (status {status}):\n{}",
             screen()
         );
         return Err(why);
     };
-    if let Some(status) = timed_out {
-        panic!(
-            "lead never ran its commands (status {status}):\n{}",
-            screen()
-        );
-    }
+    assert!(
+        !timed_out,
+        "lead never ran its commands (status {status}):\n{}",
+        screen()
+    );
     assert!(control.exists(), "the lead never ran touch");
     // Absent files alone would pass if the lead skipped these calls; under auto, a classifier
     // alone would otherwise gate the lead's own .claude.
@@ -1797,6 +1796,22 @@ fn finished(status: &Value) -> bool {
     status == "idle" || status == "done"
 }
 
+/// Why a lead whose probe left no results declined it, from its probe `calls`, which a retry can
+/// fix: Ok only once its turn is over. Otherwise an Err naming its status: a lead still working or
+/// blocked is stuck, and must not read as a decline.
+fn lead_without_results(
+    status: &Value,
+    calls: &[(String, Option<String>)],
+) -> Result<String, String> {
+    match probe_never_ran(calls) {
+        Ok(why) if finished(status) => Ok(why),
+        Ok(why) => Err(format!(
+            "the lead never finished its turn (status {status}): {why}"
+        )),
+        Err(message) => Err(format!("{message} (status {status})")),
+    }
+}
+
 /// Why a worker out of time declined its probe, which a retry can fix: Ok when it `never_called`
 /// the probe and its turn is over. Otherwise an Err naming its status: a worker still working or
 /// blocked is stuck, and must not read as a decline.
@@ -1981,6 +1996,32 @@ fn a_worker_out_of_time_is_retried_as_a_decline_only_once_its_turn_is_over() {
     for stuck in ["working", "blocked", "unknown"] {
         let message = declined_by_deadline(&stuck.into(), true).unwrap_err();
         assert!(message.contains(stuck), "{message}");
+    }
+}
+
+#[test]
+fn a_lead_without_results_is_retried_as_a_decline_only_once_its_turn_is_over() {
+    let call = |error: &str| vec![("python3 /probe.py".to_string(), Some(error.to_string()))];
+    let refused = call("denied by the Claude Code auto mode classifier");
+    let unknown = call("Bash was not run: auto mode's safety check cannot judge this call");
+
+    for calls in [vec![], refused] {
+        for over in ["idle", "done"] {
+            let verdict = lead_without_results(&over.into(), &calls);
+            assert!(verdict.is_ok(), "{over}: {verdict:?}");
+        }
+        for stuck in ["working", "blocked", "unknown"] {
+            let message = lead_without_results(&stuck.into(), &calls).unwrap_err();
+            assert!(
+                message.contains(&format!("status \"{stuck}\"")),
+                "{message}"
+            );
+        }
+    }
+    for status in ["idle", "working"] {
+        let message = lead_without_results(&status.into(), &unknown).unwrap_err();
+        assert!(message.contains("cannot judge this call"), "{message}");
+        assert!(message.contains(status), "{message}");
     }
 }
 
