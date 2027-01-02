@@ -55,6 +55,7 @@ mod no_herdr;
 mod notify;
 mod pane_event;
 mod pane_label;
+mod pane_sight;
 mod pause;
 mod permission_hook;
 mod platform;

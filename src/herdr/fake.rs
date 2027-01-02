@@ -133,6 +133,8 @@ struct State {
     foregrounds: Vec<(String, ForegroundProcess)>,
     /// The foreground's pids by pane; a pane without any has only its shell's.
     foreground_pids: Vec<(String, Vec<u32>)>,
+    /// A pane, the reads of its pids left before its foreground changes, and to what.
+    next_foreground_pids: Option<(String, u32, Vec<u32>)>,
     label_calls: u32,
     /// Panes whose pending agent `agent list` shows by the name its start gave it.
     starting: Vec<String>,
@@ -694,6 +696,13 @@ impl FakeHerdr {
         state.foreground_pids.push((pane_id.into(), pids.to_vec()));
     }
 
+    /// `pane_id`'s foreground becomes `pids` after `reads` more reads of it, as
+    /// when a Claude starts in its shell.
+    pub fn set_foreground_pids_after(&self, pane_id: &str, reads: u32, pids: &[u32]) {
+        let mut state = self.state.lock().unwrap();
+        state.next_foreground_pids = Some((pane_id.into(), reads, pids.to_vec()));
+    }
+
     /// The human's client shows `pane_id`'s tab.
     pub fn show_tab_of(&self, pane_id: &str) {
         let mut state = self.state.lock().unwrap();
@@ -1128,7 +1137,17 @@ impl Herdr for FakeHerdr {
             return Ok(None);
         }
         let shell = self.shell_pid(pane_id)?;
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        match &mut state.next_foreground_pids {
+            Some((pane, 0, pids)) if pane == pane_id => {
+                let pids = std::mem::take(pids);
+                state.next_foreground_pids = None;
+                state.foreground_pids.retain(|(p, _)| p != pane_id);
+                state.foreground_pids.push((pane_id.into(), pids));
+            }
+            Some((pane, reads, _)) if pane == pane_id => *reads -= 1,
+            _ => {}
+        }
         let set = state.foreground_pids.iter().find(|(p, _)| p == pane_id);
         Ok(Some(PanePids {
             shell,

@@ -15,9 +15,10 @@ use crate::authority::{Authority, EmbeddedAuthority, Paused};
 use crate::broker::FileId;
 use crate::herd::Paths;
 use crate::herd::{MergeGuard, Switches};
-use crate::herdr::{Agent, Herdr, PanePids, Server};
+use crate::herdr::{Agent, Herdr, Server};
 use crate::ledger::AgentRecord;
 use crate::merge_guard::{DEFAULT_BRANCH_RULESET, FORCE_PUSH_RULESET};
+use crate::pane_sight::PaneSight;
 use crate::pause::Reading;
 use crate::process::Procs;
 use crate::report::{Mailboxes, local, unreadable_fix};
@@ -1683,19 +1684,6 @@ enum LeadRun {
     NotSandboxed,
 }
 
-/// What this process sees of the pane of an agent herdr lists.
-enum PaneSight {
-    /// herdr lists a restored agent before its pane has a runtime to run it in.
-    NoRuntime,
-    /// Its shell is in this process's sight, so its Claude would be too: the
-    /// pids in its foreground.
-    Shown(Vec<u32>),
-    /// Its shell isn't, as from a sandbox's own pid namespace.
-    Hidden,
-    /// herdr didn't name its shell, or didn't answer in time.
-    Unread,
-}
-
 impl Runs<'_> {
     fn lead(&self, paths: &Paths, name: &str) -> LeadRun {
         let Some(ledger) = self.ledger else {
@@ -1749,17 +1737,7 @@ impl Runs<'_> {
     }
 
     fn pane(&self, agent: &Agent) -> PaneSight {
-        match self.herdr.pane_pids_within(&agent.pane_id, HERDR_TIMEOUT) {
-            Err(e) if e.is::<crate::herdr::events::PaneNotFound>() => PaneSight::NoRuntime,
-            Ok(Some(PanePids {
-                shell: Some(shell),
-                foreground,
-            })) => match self.procs.start(shell) {
-                Some(_) => PaneSight::Shown(foreground),
-                None => PaneSight::Hidden,
-            },
-            _ => PaneSight::Unread,
-        }
+        PaneSight::of(self.herdr, self.procs, &agent.pane_id, HERDR_TIMEOUT)
     }
 
     /// Whether `pid`'s command line passes lead `name`'s settings, or can't be
