@@ -164,7 +164,7 @@ impl PushedAgents {
         self.show(synced)
     }
 
-    /// Ends a pass that failed after finding the panes in `found`: they are
+    /// Takes the panes in `found`, of herds a pass failed for: they are
     /// subscribed to, but herdr's answer doesn't count as applied to them.
     pub(super) fn failed(&mut self, found: BTreeMap<String, Vec<String>>) -> Vec<String> {
         self.show(found)

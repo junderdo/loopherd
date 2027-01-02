@@ -27,6 +27,15 @@ pub struct Outbox {
     place: Option<Place>,
 }
 
+/// What one [`Outbox::queue`] did.
+#[derive(Debug, Default)]
+pub struct QueuePass {
+    /// The herds whose writes here are all queued.
+    pub in_step: BTreeSet<String>,
+    /// Why each other herd's aren't, naming it.
+    pub failed: Vec<anyhow::Error>,
+}
+
 impl Outbox {
     #[cfg(test)]
     pub fn in_state(state: &Path) -> Self {
@@ -50,13 +59,14 @@ impl Outbox {
 
     /// Queues the host verbs that bring each herd's members hosted here, as
     /// last queued, in step with `authority`'s stores. Pane states come from
-    /// `agents`, herdr's answer; with `None` they stay as last queued.
+    /// `agents`, herdr's answer; with `None` they stay as last queued. A herd
+    /// that fails doesn't hold up the others.
     pub fn queue(
         &self,
         authority: &dyn Authority,
         home: &Path,
         agents: Option<&[Agent]>,
-    ) -> Result<()> {
+    ) -> Result<QueuePass> {
         let ledger = authority.ledger();
         let label = ledger.host().context("this machine has no host label")?;
         let members = || -> Result<BTreeSet<String>> {
@@ -67,7 +77,7 @@ impl Outbox {
         };
         // A machine that runs no member of a followed herd makes no outbox.
         if members()?.is_empty() && !self.dir.exists() {
-            return Ok(());
+            return Ok(QueuePass::default());
         }
         let _held = self.lock()?;
         let mut herds = members()?;
@@ -76,7 +86,7 @@ impl Outbox {
         let observer = herd_state::Observer::new(authority, home)?;
         let mut mailboxes = herd_state::MailboxCache::default();
         let mut ids = WriteIds::load(&self.dir.join("ids.json"), label)?;
-        for herd in &herds {
+        let mut queue_herd = |herd: &str| -> Result<()> {
             let queued = self.last_queued(herd);
             let observed = observer
                 .observe(herd, &mut mailboxes)
@@ -88,7 +98,8 @@ impl Outbox {
                 .filter_map(host_verb)
                 .collect();
             if !verbs.is_empty() {
-                let first = ids.reserve(verbs.len() as u64)?;
+                let reserved = ids.reserve(verbs.len() as u64);
+                let first = reserved.with_context(|| format!("queue {herd}'s writes"))?;
                 let lines: String = (first..)
                     .zip(verbs)
                     .map(|(n, body)| format!("{}\n", json!({"write_id": ids.id(n), "body": body})))
@@ -98,8 +109,16 @@ impl Outbox {
             if own != queued {
                 write_replacing(&self.queued_file(herd), &serde_json::to_string(&own)?)?;
             }
+            Ok(())
+        };
+        let mut pass = QueuePass::default();
+        for herd in herds {
+            match queue_herd(&herd) {
+                Ok(()) => drop(pass.in_step.insert(herd)),
+                Err(e) => pass.failed.push(e),
+            }
         }
-        Ok(())
+        Ok(pass)
     }
 
     /// Takes what `folds`, the authority's herds, hold of `label`'s members
@@ -898,6 +917,38 @@ mod tests {
         let outbox = Outbox::in_state(root);
         outbox.queue(&authority, root, None).unwrap();
         outbox
+    }
+
+    #[test]
+    fn a_herd_that_cant_be_read_is_named_and_queued_once_it_can_and_holds_up_no_other() {
+        let root = tempfile::tempdir().unwrap();
+        let mut authority = hosting(root.path());
+        authority.ledger_mut().record(member("pr-7")).unwrap();
+        let bobby = AgentRecord {
+            herd: Some("aardvark".into()),
+            ..member("bobby")
+        };
+        authority.ledger_mut().record(bobby).unwrap();
+        let mailbox = root.path().join("reports/bobby/mailbox.jsonl");
+        fs::create_dir_all(&mailbox).unwrap();
+        let outbox = Outbox::in_state(root.path());
+
+        let pass = outbox.queue(&authority, root.path(), None).unwrap();
+        assert_eq!(pass.in_step, BTreeSet::from(["alpha".to_string()]));
+        let [failed] = &pass.failed[..] else {
+            panic!("{:?}", pass.failed);
+        };
+        let failed = format!("{failed:#}");
+        assert!(failed.starts_with("read aardvark's stores: "), "{failed}");
+        assert_eq!(queued_verbs(root.path()).len(), 1);
+        let unread = root.path().join("authority/outbox/aardvark.jsonl");
+        assert!(!unread.exists());
+
+        fs::remove_dir(&mailbox).unwrap();
+        let pass = outbox.queue(&authority, root.path(), None).unwrap();
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        assert!(fs::read_to_string(unread).unwrap().contains("bobby"));
+        assert_eq!(queued_verbs(root.path()).len(), 1, "alpha queued again");
     }
 
     #[test]
