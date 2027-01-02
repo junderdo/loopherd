@@ -99,6 +99,12 @@ options, what goes up and what stays here are those of
 [Share a herd](#share-a-herd). `init` makes a private herd and prints this
 command.
 
+To make a herd private again here, delete its line under `[shared]` in
+`config.toml`. `serve` reads the list each time it is asked, so other machines
+and phones no longer get the herd from it, though one may keep what it already
+read. This holds only for the host's own `serve`: on a remote authority a herd
+taken off the list [stays as it was last published](#share-a-herd).
+
 The first `serve` writes to `config.toml` which herds it shares: `[shared]` lists
 them, and `shared_on = "serve"` says the list is this `serve`'s own. It lists
 each herd here that its own log already holds, as `true`, so a host set up
