@@ -6561,7 +6561,7 @@ max = 3
     fn the_detail_of_a_member_blocked_on_questions_gives_the_oldest_whom_it_waits_for_and_its_age()
     {
         let asked = humantime::format_rfc3339(SystemTime::now() - Duration::from_secs(42 * 60 + 5));
-        let (app, now) = led_worker(|mail| {
+        let (mut app, now) = led_worker(|mail| {
             post(mail, "w", question("answered since"));
             post(mail, "w", Body::Answered {});
             post_at(mail, "w", &asked.to_string(), question("main or next?"));
@@ -6570,7 +6570,7 @@ max = 3
         let asked = asked.to_string();
         let asked = format!("{} {}", &asked[..10], &asked[11..16]);
 
-        let terminal = render_at(&app, now, 160, 24);
+        let terminal = render_at(&app, now, 200, 24);
         let shown = pane_text(&terminal, "w");
         assert_eq!(
             shown[..4],
@@ -6583,7 +6583,6 @@ max = 3
             "{shown:#?}"
         );
         assert_eq!(at(&terminal, "question for").fg, ORANGE);
-        assert_eq!(at(&terminal, "⚠ w").fg, Color::Yellow);
 
         let narrow = pane_text(&render_at(&app, now, 40, 40), "w").join(" ");
         let whole = format!(
@@ -6591,6 +6590,11 @@ max = 3
         );
         let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(words(&narrow).contains(&whole), "{narrow}");
+
+        // The selected row's highlight covers the glyph's own colour.
+        app.press(KeyCode::Up, now);
+        let unselected = render_at(&app, now, 200, 24);
+        assert_eq!(at(&unselected, "⚠ w").fg, Color::Yellow);
     }
 
     #[test]
