@@ -605,13 +605,17 @@ its watches send no `[notify]` for that herd.
 The keeper can act from a machine that only follows the herd
 ([D514](decisions/D514.md)). Its shepherd's watch prints the herd's `out of
 work` and `merged` with no tag and sends its `[notify]` for `question` and
-`blocked`, in a led herd for the lead's own only. The machine that publishes the herd runs the checks behind those
+`blocked`. In a led herd it sends them for the lead and for its workers, but
+prints only the lead's: a worker's is the lead's to handle, so the watch says
+nothing of it and waits on. The machine that publishes the herd runs the checks behind those
 lines, so the keeper's needs neither the repo nor its logins. On every other
 machine that follows the herd, the lines end `(keeper: <name>)`, or `(on
 <device>)` when the herd names no keeper, or one who isn't on the authority. On
 the keeper's own machines they end
 `(on <device>)` too when another machine of theirs publishes the herd, as that
-one's shepherd acts. An authority too old to say
+one's shepherd acts. Where the publishing machine's shepherd acts and the herd's
+lead runs on another machine, no watch sends a `[notify]` for the lead's
+workers, only for the lead. An authority too old to say
 which herds a person publishes leaves every line tagged, and nothing is sent.
 A device paired before the authority had people belongs to no one, so it never
 acts as a keeper: `revoke` it and pair it again.
@@ -619,7 +623,7 @@ acts as a keeper: `revoke` it and pair it again.
 A shepherd's first watch of a followed herd prints the `out of work` and
 `merged` that already hold, and one that was tagged prints again, untagged,
 when this machine becomes the one that acts. When a `[notify]` command fails
-there, the shepherd's next watch prints `<shepherd> note` with why.
+there, the shepherd's watch, or its next one, prints `<shepherd> note` with why.
 
 A keeper who follows the herd from two machines and publishes it from neither
 sees the lines, and gets the notifications, on both. `loopherd authority
