@@ -3068,6 +3068,10 @@ fn c() {}
         ("main.rs", "run_view"),
         // The note of a shared herd's rename this host began and didn't finish.
         ("main.rs", "unlist_undefined"),
+        // The removals a host on `[authority] url` began, and the stores of the
+        // `Paths` it converts.
+        ("main.rs", "removals_begun"),
+        ("main.rs", "publish_removals"),
         // The log of this machine's own `serve`, which these ask whether it
         // runs or read while it doesn't, and the place it publishes from.
         ("main.rs", "share_on_own_serve"),
@@ -3634,6 +3638,7 @@ unsafe impl Portrait for Paths {
         "serve/phone.rs",
         "serve/phone/tests.rs",
         "host_loop/shared_answers.rs",
+        "conversion_tests.rs",
     ];
 
     #[test]

@@ -1,6 +1,7 @@
 //! The herds this machine shares: those of its own it publishes to the
 //! authority it joined, one by one, by `config.toml`'s `[shared]` (D508).
 
+pub mod begun;
 pub mod command;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +16,7 @@ use crate::authority::Herds;
 use crate::config::{AuthoritySetting, ServeList, Share};
 use crate::herd::FileHerds;
 use crate::herd_log::HerdLog;
-use crate::host_loop::requests::{self, Whose, Writer};
+use crate::host_loop::requests::{self, LastPublishers, Whose, Writer};
 use crate::joined::Place;
 use crate::lock::Lock;
 use crate::report::Marks;
@@ -195,12 +196,14 @@ impl Serving {
     fn published_to(&self, log: &dyn HerdLog) -> Result<(BTreeSet<String>, LeftPrivate)> {
         let listed = log.herds().map_err(|e| anyhow!(e))?;
         let (mut shared, mut private) = (BTreeSet::new(), BTreeMap::new());
+        let publishers = LastPublishers::default();
         for herd in self.definitions.names()? {
-            let whose = requests::whose(&Writer::Authority, log, &listed, &herd);
+            let whose = requests::whose(&Writer::Authority, log, &publishers, &listed, &herd);
             match whose.map_err(|e| anyhow!(e))? {
                 Whose::Own => drop(shared.insert(herd)),
                 Whose::Another(publisher) => drop(private.insert(herd, Some(publisher))),
                 Whose::Nobodys => drop(private.insert(herd, None)),
+                Whose::CantTell => return Err(requests::cant_tell(&herd)),
             }
         }
         Ok((shared, private))

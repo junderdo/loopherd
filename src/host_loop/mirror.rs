@@ -16,7 +16,9 @@ use crate::config::Share;
 use crate::herd_log::{HerdLog, LogError};
 use crate::herd_state::{self, MailboxCache, Observer};
 use crate::herdr::{Agent, AgentStatus, Herdr};
-use crate::host_loop::requests::{LastPublishers, Writer, may_not_have_landed, rate_limited_wait};
+use crate::host_loop::requests::{
+    LastPublishers, Writer, cant_tell, may_not_have_landed, rate_limited_wait,
+};
 use crate::host_loop::shepherd_work::ShepherdWork;
 use crate::ledger::{AgentRecord, Ledger};
 use crate::lock::Lock;
@@ -339,6 +341,11 @@ impl<'a> Mirror<'a> {
             pane_sessions: PaneSessions::default(),
             shepherds: None,
         }
+    }
+
+    /// Reads who publishes each herd on from where `publishers` did.
+    pub fn knowing(self, publishers: LastPublishers) -> Self {
+        Mirror { publishers, ..self }
     }
 
     /// Publishes what `shepherds` finds the herds' shepherds do.
@@ -752,6 +759,9 @@ impl<'a> Mirror<'a> {
                 // Read again next time, as it may have been handed over since.
                 self.publishers.forget(herd);
                 return Ok(true);
+            }
+            if self.publishers.may_have_moved(herd) {
+                return Err(cant_tell(herd));
             }
             self.append(herd, head, left)?;
             Ok(true)
