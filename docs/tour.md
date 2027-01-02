@@ -50,7 +50,7 @@ machine's own herds stay private until `herd share`. See
 | `spawn --name <name>` | Spawn a member without a herd file (`--repo`, `--worktree`, `--prompt`). |
 | `tell <name> "<text>"` | Message a live member, then confirm it went working (`--text-file`). |
 | `pause <herd>` / `resume <herd>` | Stop `feed` spawning for a herd (`--reason`, `--all`), and lift it. With herds of its own, a joined machine's `--all` leaves the followed ones alone and names them. |
-| `host` | On a joined machine, publish the herds it shares and run other machines' requests to them; while it shares none, send its members' writes and pane states to the authority. Runs until stopped. |
+| `host` | On a joined machine, publish the herds it shares and run other machines' requests to them, and send the writes and pane states of its members of followed herds to the authority. Runs until stopped. |
 | `gate <sha>` | From a lead, run the herd file's `[lead] gate` commands on a pushed commit, in its broker outside the sandbox (`--base`). |
 | `land <pr> <sha>` | From a lead, wait for the PR's checks on that head, gate it, then merge it when `[lead] merge` is on, else ask the human; a failure wakes the lead with a `land` report. |
 | `lock <path>` | From a member's pane, take one more Git LFS lock, failing at once with its holder when it is held elsewhere. |

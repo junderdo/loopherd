@@ -158,6 +158,15 @@ impl Laptop {
         fs::write(herds.join(format!("{herd}.toml")), definition).unwrap();
     }
 
+    /// Defines `herd` here and lists it in `[shared]`.
+    fn share(&self, herd: &str) {
+        self.define(herd, "");
+        let config = self.config().join("config.toml");
+        let joined = fs::read_to_string(&config).unwrap();
+        let shared = format!("{joined}[shared]\n{herd} = \"2026-12-27T10:00:00Z\"\n");
+        fs::write(config, shared).unwrap();
+    }
+
     fn config(&self) -> PathBuf {
         self.root.path().join("config")
     }
@@ -245,6 +254,11 @@ impl Laptop {
             path.starts_with(self.state()) && name.starts_with(member)
         };
         self.files().into_keys().filter(named).collect()
+    }
+
+    fn mailbox(&self, member: &str) -> String {
+        let mailbox = self.state().join("reports").join(member);
+        fs::read_to_string(mailbox.join("mailbox.jsonl")).unwrap_or_default()
     }
 
     fn outbox(&self) -> Vec<Value> {
@@ -1563,12 +1577,109 @@ fn with_all_three_kinds() -> Laptop {
     let laptop = with_a_private_herd(desktop_member("pr-1"))
         .synced()
         .published_by("desk", false);
-    laptop.define("zeta", "");
-    let config = laptop.config().join("config.toml");
-    let joined = fs::read_to_string(&config).unwrap();
-    let shared = format!("{joined}[shared]\nzeta = \"2026-12-27T10:00:00Z\"\n");
-    fs::write(config, shared).unwrap();
+    laptop.share("zeta");
     laptop
+}
+
+/// [`with_all_three_kinds`], with herd `alpha`'s lead defined and `alpha`
+/// published by `desk`, on an authority a machine serves when `self_hosted`.
+fn sharing_and_following(self_hosted: bool) -> Laptop {
+    let lead = "[lead]\nprompt = \"lead {herd}\"\nsandbox = \"prefer\"\n";
+    let laptop = Laptop::with_herd(json!({}), lead).published_by("desk", self_hosted);
+    laptop.share("zeta");
+    laptop
+}
+
+#[test]
+fn a_machine_that_shares_a_herd_adds_to_and_leads_one_it_follows() {
+    let laptop = sharing_and_following(false);
+
+    succeeded(&laptop.run(&["lead", "alpha", "--dry-run"], ""));
+    succeeded(&laptop.run(&["add", "alpha", "pr", "7"], ""));
+
+    assert_eq!(laptop.ledger()["pr-7"]["host"], "laptop");
+    assert!(verbs(&laptop.outbox()).contains(&("member_set", "pr-7")));
+}
+
+#[test]
+fn a_machine_that_shares_a_herd_still_runs_no_member_of_one_hosted_through_a_serve() {
+    let laptop = sharing_and_following(true);
+
+    for args in [&["add", "alpha", "pr", "7"][..], &["lead", "alpha"]] {
+        let (out, err, code) = said(&laptop.run(args, ""));
+        assert_eq!(code, Some(2), "{args:?}: {out}{err}");
+        assert_eq!(err, "alpha is hosted on desk; its members run there\n");
+    }
+    assert!(laptop.outbox().is_empty());
+}
+
+#[test]
+fn a_hook_in_a_private_a_shared_and_a_followed_member_finds_its_own_by_pane() {
+    let laptop = with_all_three_kinds();
+    let member = |name: &str, herd: &str, pane: &str| {
+        let mut member = laptop_lead(Value::Null);
+        for (key, value) in [
+            ("name", json!(name)),
+            ("role", Value::Null),
+            ("herd", json!(herd)),
+            ("session_id", json!(format!("s-{name}"))),
+            ("pane_id", json!(pane)),
+        ] {
+            member[key] = value;
+        }
+        member
+    };
+    let members = [
+        ("my-1", "mine", "w1:p7"),
+        ("z-1", "zeta", "w1:p8"),
+        ("pr-7", "alpha", "w1:p9"),
+    ];
+    let ledger: serde_json::Map<String, Value> = members
+        .iter()
+        .map(|(name, herd, pane)| (name.to_string(), member(name, herd, pane)))
+        .collect();
+    fs::create_dir_all(laptop.state()).unwrap();
+    fs::write(
+        laptop.state().join("ledger.json"),
+        json!(ledger).to_string(),
+    )
+    .unwrap();
+
+    for (name, _, pane) in members {
+        let in_pane = [("HERDR_PANE_ID", pane)];
+        let said = format!("from-{name}");
+        succeeded(&laptop.run_in(&in_pane, &["report", "--kind", "done", &said], ""));
+        // A turn that ended after another, unreported one.
+        let stop = json!({
+            "session_id": format!("s-{name}"), "hook_event_name": "Stop",
+            "stop_hook_active": false, "background_tasks": [], "session_crons": [],
+            "last_assistant_message": format!("ended-{name}"),
+        });
+        succeeded(&laptop.run_in(&in_pane, &["stop-hook"], &stop.to_string()));
+    }
+
+    for (name, _, _) in members {
+        let files = laptop.mailbox(name);
+        for (other, _, _) in members {
+            let held = files.contains(&format!("from-{other}"));
+            assert_eq!(held, other == name, "{other} in {name}'s: {files}");
+            let ended = files.contains(&format!("ended-{other}"));
+            assert!(!ended || other == name, "{other} in {name}'s: {files}");
+        }
+        assert!(files.lines().count() > 1, "the hook wrote nothing: {files}");
+    }
+    let queued = laptop.outbox();
+    assert!(!queued.is_empty());
+    assert!(
+        verbs(&queued).iter().all(|(_, member)| *member == "pr-7"),
+        "{queued:?}"
+    );
+    let outbox = files_under(laptop.state().join("authority/outbox"));
+    let names: Vec<_> = outbox.iter().filter_map(|p| p.file_name()).collect();
+    for herd in ["mine", "zeta"] {
+        let of = |name: &&&std::ffi::OsStr| name.to_string_lossy().starts_with(herd);
+        assert!(!names.iter().any(|name| of(&name)), "{names:?}");
+    }
 }
 
 /// The lines of `out` that start a herd, none of them indented.

@@ -691,10 +691,10 @@ enum Command {
     },
     /// On a machine joined to an authority: publish the herds `[shared]` in
     /// config.toml lists, which `loopherd herd share <herd>` adds to, and run
-    /// the requests other devices write there, once each. While it shares
-    /// none, send the writes and pane states of its members of followed herds
-    /// instead, and keep those herds' fold here. Reads `[shared]` again as it
-    /// runs. One runs at a time; it runs until stopped.
+    /// the requests other devices write there, once each. Beside that, send the
+    /// writes and pane states of its members of followed herds, run the
+    /// requests addressed to it there, and keep those herds' fold here. Reads
+    /// `[shared]` again as it runs. One runs at a time; it runs until stopped.
     Host,
     /// Serve herd logs over TLS to paired devices (docs/protocol.md).
     Authority {
@@ -1757,19 +1757,6 @@ fn own_or_followed(command: &mut Command, joined: Option<&JoinedUrl>) -> Result<
                 action: HerdAction::Remove { .. } | HerdAction::Rename { .. }
             }
         ) && place.lists(herd);
-        if !is_own(herd)
-            && place.lists_any()
-            && matches!(
-                command,
-                Command::Add(_) | Command::Lead(_) | Command::Feed { .. }
-            )
-        {
-            bail!(
-                "refused: {herd} is a herd this machine follows, and it can't yet run members of \
-                 one while it shares herds of its own, as [shared] in config.toml says; run them \
-                 on another machine"
-            );
-        }
         if unfinished || is_own(herd) {
             return whole(own);
         }
@@ -6191,8 +6178,14 @@ fn run_doctor(
             checks.extend(unfollowed_shepherds(&unfollowed, herd.as_deref()));
             // This machine's own herds' members send the authority nothing.
             let followed = setup.authority.followed_only(&place);
-            let running = host_loop::host_running(&setup.paths.state);
-            checks.extend(doctor::members_host_check(followed.ledger(), running));
+            let mut shared = place.own_herds();
+            shared.retain(|herd| place.shares(herd));
+            let running = share::running(&setup.paths.state);
+            checks.extend(doctor::joined_host_check(
+                followed.ledger(),
+                &shared,
+                running,
+            ));
             let outbox = host_loop::outbox::Outbox::following(place, &setup.paths.state);
             checks.extend(doctor::refused_writes_checks(outbox.refused()));
             let locks = setup.authority.watch_locks();
@@ -6772,14 +6765,26 @@ fn serve_log(
     let stop = Arc::new(AtomicBool::new(false));
     stop_signal::catch(stop.clone())?;
     let (label, people) = (Writer::Authority, People::Local);
-    run_host_loop(&*log, None, label, None, people, REQUEST_POLL, None, stop)
-        .context("run requests and publish the herds")?;
+    let watch = tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket()));
+    run_host_loop(
+        &*log,
+        None,
+        label,
+        None,
+        people,
+        REQUEST_POLL,
+        None,
+        watch,
+        stop,
+    )
+    .context("run requests and publish the herds")?;
     Ok(0)
 }
 
-/// Publishes the herds this machine shares to the authority it joined, and
-/// runs the requests written there; while it shares none, does what
-/// [`run_members_host`] does. Rereads which until stopped, under one lock.
+/// Publishes the herds this machine shares to the authority it joined and runs
+/// the requests written there, and beside that does what [`run_members_host`]
+/// does for the herds it follows, until stopped: one process, under one lock
+/// and one herdr subscription. Either job goes on while the other fails.
 fn run_host() -> Result<i32> {
     let paths = Paths::from_env()?;
     let config_dir = paths.config_dir();
@@ -6837,20 +6842,32 @@ fn run_host() -> Result<i32> {
         Some(told) => told.rewrite(&sharing)?,
         None => share::HostFile::write(&sharing)?,
     };
-    while !stop.load(Ordering::SeqCst) {
-        // One that can't be read publishes nothing, and says so as a loop that shares does.
-        let shares_none = sharing.now().is_ok_and(|shares| shares.is_empty());
-        if shares_none {
-            run_members_host(&paths, &pairing, &stop)?;
-            continue;
+    let herdr = tui::watcher::SharedWatch::new(SocketSubscriber::new(CliHerdr.socket()));
+    let publish = |stop: &Arc<AtomicBool>| {
+        if sharing.now()?.is_empty() {
+            return Ok(());
         }
         eprintln!("sharing herds of this machine's on {url} as {label}");
         // Its own, as the loop ends itself once nothing is shared.
         let over = Arc::new(AtomicBool::new(false));
-        run_until(&stop, &over, || {
-            run_publishing(&paths, &pairing, sharing.clone(), over.clone())
-        })?;
-    }
+        run_until(stop, &over, || {
+            let (sharing, watch) = (sharing.clone(), herdr.view());
+            run_publishing(&paths, &pairing, sharing, watch, over.clone())
+        })
+    };
+    let host_members =
+        |stop: &Arc<AtomicBool>| run_members_host(&paths, &pairing, herdr.view(), stop);
+    let jobs = [
+        host_loop::Job {
+            does: "publishing the herds this machine shares",
+            run: &publish,
+        },
+        host_loop::Job {
+            does: "hosting this machine's members of followed herds",
+            run: &host_members,
+        },
+    ];
+    host_loop::run_jobs(&jobs, HOST_POLL, JOB_RETRY, &stop);
     eprintln!("stopped hosting on {url}");
     Ok(0)
 }
@@ -6986,7 +7003,8 @@ fn convert_until_done(paths: &Paths, url: &str, stop: &AtomicBool) -> Result<()>
                 }
                 over.store(true, Ordering::SeqCst);
             });
-            let ran = run_publishing(paths, &pairing, sharing, over.clone());
+            let watch = tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket()));
+            let ran = run_publishing(paths, &pairing, sharing, watch, over.clone());
             over.store(true, Ordering::SeqCst);
             ran
         })?;
@@ -7223,6 +7241,7 @@ fn run_publishing(
     paths: &Paths,
     pairing: &serve::Joined,
     sharing: share::Sharing,
+    watch: tui::watcher::Watch,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     run_host_loop(
@@ -7233,6 +7252,7 @@ fn run_publishing(
         People::Remote,
         HOST_POLL,
         Some(sharing),
+        watch,
         stop,
     )
 }
@@ -7252,8 +7272,13 @@ fn host_places(paths: &Paths, key: &[u8; 32]) -> PathBuf {
 
 /// Runs the requests addressed to this joined machine and sends its own
 /// members' writes to the authority it joined, keeping the herds' fold
-/// here, until stopped or until it shares a herd.
-fn run_members_host(paths: &Paths, pairing: &serve::Joined, stop: &AtomicBool) -> Result<()> {
+/// here, until stopped.
+fn run_members_host(
+    paths: &Paths,
+    pairing: &serve::Joined,
+    watch: tui::watcher::Watch,
+    stop: &AtomicBool,
+) -> Result<()> {
     let config = paths.config_dir();
     let url = &pairing.url;
     let label = &pairing.device;
@@ -7292,7 +7317,7 @@ fn run_members_host(paths: &Paths, pairing: &serve::Joined, stop: &AtomicBool) -
             notify: notify_waiting,
         },
         places: Some(host_places(paths, &pairing.key)),
-        watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
+        watch,
         poll: HOST_POLL,
     };
     eprintln!("hosting this machine's members of {url}'s herds as {label}");
@@ -7304,6 +7329,8 @@ fn run_members_host(paths: &Paths, pairing: &serve::Joined, stop: &AtomicBool) -
 const REQUEST_POLL: Duration = Duration::from_millis(100);
 /// How often `host` does, each look a connection to the remote authority.
 const HOST_POLL: Duration = Duration::from_secs(1);
+/// How long after one of `host`'s jobs failed it is begun again.
+const JOB_RETRY: Duration = Duration::from_secs(5);
 
 /// Runs the host loop for `log` as `label`, on this machine's stores, herdr and
 /// credentials, for the herds of `sharing` or, on its own `serve`, every one,
@@ -7317,6 +7344,7 @@ fn run_host_loop(
     people: People,
     request_poll: Duration,
     sharing: Option<share::Sharing>,
+    watch: tui::watcher::Watch,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let authority = EmbeddedAuthority::from_env()?;
@@ -7341,7 +7369,7 @@ fn run_host_loop(
             people,
             notify: notify_waiting,
         },
-        watch: tui::watcher::watch(SocketSubscriber::new(CliHerdr.socket())),
+        watch,
         places,
         request_poll,
         sharing,

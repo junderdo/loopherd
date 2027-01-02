@@ -169,6 +169,10 @@ struct Told {
     /// Whether it records each name it grants here, which one before D510 doesn't say.
     #[serde(default)]
     records_grants: bool,
+    /// Whether it also hosts the members of followed herds while it shares
+    /// some, which one before D526 doesn't.
+    #[serde(default)]
+    hosts_members: bool,
 }
 
 impl HostFile {
@@ -179,6 +183,7 @@ impl HostFile {
             url: sharing.url.clone(),
             device: sharing.device.clone(),
             records_grants: true,
+            hosts_members: true,
         };
         crate::joined::write_replacing(&path, &serde_json::to_string(&told)?)?;
         Ok(HostFile(path))
@@ -217,6 +222,23 @@ pub fn records_grants(state: &Path) -> bool {
     told(state).is_some_and(|told| told.records_grants)
 }
 
+/// The `loopherd host` running here, as `doctor` sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Running {
+    No,
+    /// One that, while it publishes shared herds, leaves followed ones' members alone.
+    OneJob,
+    Yes,
+}
+
+pub fn running(state: &Path) -> Result<Running> {
+    Ok(match crate::host_loop::host_running(state)? {
+        false => Running::No,
+        true if told(state).is_some_and(|told| told.hosts_members) => Running::Yes,
+        true => Running::OneJob,
+    })
+}
+
 /// Fails, saying how to fix it, unless a `loopherd host` runs that publishes
 /// what `sharing` lists.
 pub fn refuse_without_host(sharing: &Sharing) -> Result<()> {
@@ -227,7 +249,10 @@ pub fn refuse_without_host(sharing: &Sharing) -> Result<()> {
         );
     }
     let shares = told(&sharing.state).is_some_and(|told| {
-        told.url == sharing.url && told.device == sharing.device && told.records_grants
+        told.url == sharing.url
+            && told.device == sharing.device
+            && told.records_grants
+            && told.hosts_members
     });
     if !shares {
         bail!(

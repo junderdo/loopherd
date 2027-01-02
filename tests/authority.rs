@@ -605,7 +605,6 @@ fn a_member_that_cant_read_the_token_of_a_machine_that_never_synced_is_told_so()
     }
 }
 
-#[cfg(unix)] // only tests of a hidden token use it
 fn check_named<'a>(checks: &'a Value, name: &str) -> &'a Value {
     let mut all = checks["checks"].as_array().unwrap().iter();
     all.find(|check| check["name"] == name)
@@ -4235,6 +4234,57 @@ fn with_herds_of_its_own(desktop: &Machine, url: &str, rest: &str, key: &str) ->
     let (out, err, code) = laptop.run_loopherd(&args, "");
     assert_eq!(code, Some(0), "{out}{err}");
     laptop
+}
+
+#[test]
+fn a_laptop_shares_a_herd_while_it_runs_a_member_of_a_followed_one_and_one_host_does_both() {
+    let desktop = desktop_with_a_herd();
+    let (_served, url) = serve(&desktop);
+    let laptop = with_herds_of_its_own(&desktop, &url, "", "");
+    let config = config_of(&laptop).replace("zeta = true\n", "");
+    std::fs::write(laptop.config().join("config.toml"), config).unwrap();
+    let path = laptop.state().join("ledger.json");
+    let mut ledger = read_json(&path);
+    let mut followed = ledger["my-1"].clone();
+    for (key, value) in [
+        ("name", "pr-7"),
+        ("herd", "alpha"),
+        ("host", "laptop"),
+        ("pane_id", "w1:p-pr-7"),
+        ("session_id", "s-pr-7"),
+    ] {
+        followed[key] = value.into();
+    }
+    ledger["pr-7"] = followed;
+    std::fs::write(&path, ledger.to_string()).unwrap();
+    herdr_with(&laptop, &["my-1", "z-1", "pr-7"], &[]);
+    let _hosting = start_hosting(&laptop);
+    desktop_record_once(&desktop, "pr-7", |r| r["host"] == "laptop");
+
+    let said = share(&laptop, "zeta");
+
+    assert!(said.contains(&format!("shared zeta on {url}")), "{said}");
+    let (out, err, _) = laptop.run_loopherd(&["feed", "alpha", "--dry-run"], "");
+    assert!(
+        logged(&desktop, "alpha").contains("\"verb\":\"feed\""),
+        "{out}{err}"
+    );
+    let (out, err, code) = laptop.run_loopherd(&["retire", "pr-7", "--force"], "");
+    assert_eq!(code, Some(0), "{out}{err}");
+    desktop_record_once(&desktop, "pr-7", |r| r["retired"] == true);
+    let other = Machine::new();
+    joined_as("tower", &desktop, &other, &url, true, &["pair"]);
+    once_connected(&other, &["pause", "zeta"]);
+    assert!(laptop.state().join("paused/zeta").exists());
+    assert!(!log_of(&desktop, "mine").exists());
+    assert!(!logged(&desktop, "zeta").contains("pr-7"));
+    assert!(!logged(&desktop, "alpha").contains("z-1"));
+    let (out, _, _) = laptop.run_loopherd(&["doctor", "--json"], "");
+    let doctor: Value = serde_json::from_str(&out).unwrap();
+    let host = check_named(&doctor, "host");
+    assert_eq!(host["status"], "ok", "{host}");
+    let detail = host["detail"].as_str().unwrap();
+    assert!(detail.contains("publishes zeta"), "{detail}");
 }
 
 /// `loopherd watch` with `args` in the pane of `machine`'s shepherd named `shepherd`.

@@ -503,6 +503,19 @@ impl Place {
         self.known && self.follow.as_ref().is_none_or(|only| !only.is_empty())
     }
 
+    /// Whether this machine shares herds and follows none; `None` while
+    /// `config.toml` can't be read.
+    pub fn only_shares(&self) -> Option<bool> {
+        self.follow_known
+            .then(|| self.lists_any() && !self.follows_any())
+    }
+
+    /// Whether what serves a log of `herd`'s is what publishes this machine's
+    /// shared herds: `[shared]` lists it, or can't be read to tell.
+    pub fn may_publish(&self, herd: &str) -> bool {
+        self.is_own(herd) && (self.lists(herd) || !self.follow_known)
+    }
+
     /// The herds of `listed`, an authority's, that this machine would follow
     /// but for a herd file here of the same name.
     pub fn clashes(&self, listed: &[String]) -> Vec<String> {

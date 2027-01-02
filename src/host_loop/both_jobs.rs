@@ -1,0 +1,533 @@
+//! One `loopherd host` on a machine that shares a herd and runs a member of a followed one (D508 item 12).
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::bail;
+use serde_json::{Value, json};
+
+use super::requests::{People, Requests, Writer};
+use super::{HostLoop, Job, MembersHost, run_jobs};
+use crate::authority::{Authority, EmbeddedAuthority};
+use crate::herd::Paths;
+use crate::herd_log::{Follow, Followed, HerdLog, InProcessLog, LogError};
+use crate::herdr::events::Subscription;
+use crate::herdr::fake::{FakeHerdr, FakeSubscriber};
+use crate::joined::{Dirs, Follows, Members};
+use crate::report::{Body, Entry, Kind};
+use crate::share::Sharing;
+use crate::subagent_view::screens::MAIN_VIEW;
+use crate::tui::watcher::SharedWatch;
+
+const URL: &str = "https://cloud.example:443";
+const KEY: [u8; 32] = [3; 32];
+const POLL: Duration = Duration::from_millis(10);
+
+/// The laptop's members: each one's herd and pane.
+const MEMBERS: [(&str, &str, &str); 3] = [
+    ("my-1", "mine", "w9:p1"),
+    ("z-1", "zeta", "w9:p2"),
+    ("pr-7", "alpha", "w9:p3"),
+];
+
+/// A laptop with herd `mine`, private, and `zeta`, shared, that follows
+/// `alpha`, which `desk` publishes, and runs a member of each.
+struct Laptop {
+    root: tempfile::TempDir,
+    log: Arc<InProcessLog>,
+    herdr: FakeHerdr,
+    subscriber: FakeSubscriber,
+    follows: Arc<Mutex<Opened>>,
+}
+
+/// The follows both jobs opened, each as its job and herd.
+#[derive(Default)]
+struct Opened {
+    ever: Vec<String>,
+    now: BTreeSet<String>,
+}
+
+/// A follow that hears nothing, open until dropped.
+struct Counted(String, Arc<Mutex<Opened>>);
+
+impl Follow for Counted {
+    fn next(&mut self) -> Result<Followed, LogError> {
+        std::thread::sleep(POLL);
+        Ok(Followed::CaughtUp(0))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().now.remove(&self.0);
+    }
+}
+
+impl Laptop {
+    fn new() -> Laptop {
+        let root = tempfile::tempdir().unwrap();
+        let config = format!("authority = \"{URL}\"\nhost = \"laptop\"\n[shared]\nzeta = true\n");
+        std::fs::write(root.path().join("config.toml"), config).unwrap();
+        let mut stores = EmbeddedAuthority::at(root.path());
+        for herd in ["mine", "zeta"] {
+            let herds = stores.herds();
+            herds
+                .create(herd, "repo = \"/r\"\n", &[], &|| Ok(()))
+                .unwrap();
+        }
+        let log = Arc::new(InProcessLog::new(crate::herd_state::fold));
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        log.append("alpha", "desk-adopt-1", defined).unwrap();
+        let mut herdr = FakeHerdr::new(&[("w9", "desk")]);
+        for (name, herd, pane) in MEMBERS {
+            let record = record(name, herd, pane, "laptop");
+            stores.ledger_mut().record(record).unwrap();
+            herdr = herdr.with_live_agent(Some(name), None, pane);
+            herdr.set_screen(pane, MAIN_VIEW);
+        }
+        let elsewhere = record("z-2", "zeta", "w1:p1", "tower");
+        stores.ledger_mut().record(elsewhere).unwrap();
+        Laptop {
+            root,
+            log,
+            herdr,
+            subscriber: FakeSubscriber::default(),
+            follows: Arc::default(),
+        }
+    }
+
+    /// Puts a folder where `member`'s mailbox is.
+    fn make_unreadable(&self, member: &str) {
+        let stores = EmbeddedAuthority::at(self.root.path());
+        let body = Body::report(Kind::Done, "to be unreadable");
+        let entry = Entry::new(SystemTime::now(), body);
+        stores.mailboxes().append(member, &entry).unwrap();
+        let mut dirs = vec![self.root.path().to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if std::fs::read_to_string(&path)
+                    .is_ok_and(|text| text.contains("to be unreadable"))
+                {
+                    std::fs::remove_file(&path).unwrap();
+                    return std::fs::create_dir(path).unwrap();
+                }
+            }
+        }
+        panic!("{member} has no mailbox file");
+    }
+
+    fn follows_of(&self, job: &'static str) -> Arc<Follows> {
+        let follows = self.follows.clone();
+        Arc::new(move |herd: &str, _: u64| {
+            let name = format!("{job} {herd}");
+            let mut opened = follows.lock().unwrap();
+            opened.ever.push(name.clone());
+            opened.now.insert(name.clone());
+            Box::new(Counted(name, follows.clone())) as Box<dyn Follow>
+        })
+    }
+
+    fn places(&self) -> std::path::PathBuf {
+        self.root.path().join("authority/host/here")
+    }
+
+    fn sharing(&self) -> Sharing {
+        Sharing {
+            config_dir: self.root.path().into(),
+            state: self.root.path().into(),
+            url: URL.into(),
+            key: KEY,
+            device: "laptop".into(),
+            hosted: None,
+        }
+    }
+
+    /// Runs both jobs as `loopherd host` does until `holds`, and some passes more.
+    fn host_until(&self, what: &str, holds: impl Fn() -> bool) {
+        let dir = self.root.path();
+        let dirs = Dirs {
+            state: dir,
+            config: dir,
+            home: dir,
+        };
+        let paths = Paths::under(dir);
+        let places = self.places();
+        let watch = SharedWatch::new(self.subscriber.clone());
+        let publish = |stop: &Arc<AtomicBool>| {
+            let host = HostLoop {
+                log: &*self.log,
+                hosting: Some(self.follows_of("publishing")),
+                label: Writer::Device("laptop".into()),
+                desk: crate::test_fakes::desk(
+                    EmbeddedAuthority::at(dir),
+                    &paths,
+                    &self.herdr,
+                    People::Remote,
+                ),
+                watch: watch.view(),
+                places: Some(places.clone()),
+                request_poll: POLL,
+                sharing: Some(self.sharing()),
+            };
+            host.run(stop.clone());
+            Ok(())
+        };
+        let passes = AtomicUsize::new(0);
+        let host_members = |stop: &Arc<AtomicBool>| {
+            let host = MembersHost {
+                log: self.log.clone(),
+                hosting: self.follows_of("members"),
+                key: KEY,
+                url: URL,
+                dirs,
+                desk: crate::test_fakes::desk(
+                    crate::joined::hosting(dirs, &KEY, URL, Members::Own)?,
+                    &paths,
+                    &self.herdr,
+                    People::Remote,
+                ),
+                places: Some(places.clone()),
+                watch: watch.view(),
+                poll: POLL,
+            };
+            host.run(stop);
+            Ok(())
+        };
+        let counting = |_: &Arc<AtomicBool>| {
+            passes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let jobs = [
+            Job {
+                does: "publishing",
+                run: &publish,
+            },
+            Job {
+                does: "hosting members",
+                run: &host_members,
+            },
+            Job {
+                does: "counting",
+                run: &counting,
+            },
+        ];
+        let stop = Arc::new(AtomicBool::new(false));
+        let held = std::thread::scope(|scope| {
+            let running = scope.spawn(|| run_jobs(&jobs, POLL, POLL, &stop));
+            let given_up = Instant::now() + Duration::from_secs(30);
+            let wait = |holds: &dyn Fn() -> bool| {
+                while !holds() && Instant::now() < given_up {
+                    std::thread::sleep(POLL);
+                }
+                holds()
+            };
+            let held = wait(&holds);
+            // So anything run or sent twice shows.
+            let seen = passes.load(Ordering::SeqCst);
+            wait(&|| passes.load(Ordering::SeqCst) > seen + 20);
+            stop.store(true, Ordering::SeqCst);
+            running.join().unwrap();
+            held
+        });
+        assert!(held, "timed out: {what}: {:#?}", self.logs());
+    }
+
+    fn bodies(&self, herd: &str) -> Vec<Value> {
+        let events = self.log.read_after(herd, 0).unwrap_or_default();
+        events.into_iter().map(|event| event.body).collect()
+    }
+
+    fn logs(&self) -> Vec<(String, Vec<Value>)> {
+        let herds = self.log.herds().unwrap().into_iter();
+        herds
+            .map(|herd| (herd.clone(), self.bodies(&herd)))
+            .collect()
+    }
+
+    /// How many of `herd`'s events are of `kind`, or requests of that verb, for `member`.
+    fn count(&self, herd: &str, kind: &str, member: &str) -> usize {
+        let of = |body: &&Value| {
+            (body["kind"] == kind || body["verb"] == kind && body["kind"] == "request")
+                && body["member"] == member
+        };
+        self.bodies(herd).iter().filter(of).count()
+    }
+
+    fn ask(&self, herd: &str, member: &str, text: &str, host: Option<&str>) -> u64 {
+        let mut body = json!({"kind": "request", "verb": "tell", "member": member, "text": text});
+        if let Some(host) = host {
+            body["host"] = json!(host);
+        }
+        let id = format!("phone-{text}");
+        match self.log.append(herd, &id, body).unwrap() {
+            crate::herd_log::Appended::New(seq) => seq,
+            appended => panic!("{appended:?}"),
+        }
+    }
+
+    /// The codes request `seq` in `herd`'s log was answered with.
+    fn answers(&self, herd: &str, seq: u64) -> Vec<i64> {
+        let done = |body: &Value| body["kind"] == "request.done" && body["request"] == seq;
+        let bodies = self.bodies(herd).into_iter().filter(done);
+        bodies.map(|body| body["code"].as_i64().unwrap()).collect()
+    }
+}
+
+fn record(name: &str, herd: &str, pane: &str, host: &str) -> crate::ledger::AgentRecord {
+    serde_json::from_value(json!({
+        "name": name, "pane_id": pane, "session_id": null, "repo": "/r",
+        "worktree": null, "workspace": "w9", "prompt": null, "prompt_sent": true,
+        "created": "2026-12-19T00:00:00Z", "herd": herd, "host": host,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn one_host_sends_each_kind_of_members_writes_where_they_go_and_runs_each_request_once() {
+    let laptop = Laptop::new();
+    laptop.host_until("the shared herd published and the member sent", || {
+        laptop.count("zeta", "ledger.member_set", "z-1") == 1
+            && laptop.count("zeta", "pane.state", "z-1") > 0
+            && laptop.count("alpha", "pane_state", "pr-7") > 0
+    });
+    let ours = [
+        ("zeta", laptop.ask("zeta", "z-1", "one", None)),
+        ("zeta", laptop.ask("zeta", "z-1", "two", Some("laptop"))),
+        (
+            "alpha",
+            laptop.ask("alpha", "pr-7", "three", Some("laptop")),
+        ),
+    ];
+    let others = [
+        ("zeta", laptop.ask("zeta", "z-2", "four", Some("tower"))),
+        ("alpha", laptop.ask("alpha", "pr-7", "five", None)),
+        ("alpha", laptop.ask("alpha", "a-1", "six", Some("tower"))),
+    ];
+
+    // A second host, which starts from the places the first kept.
+    laptop.host_until("each request here answered", || {
+        ours.iter()
+            .all(|(herd, seq)| !laptop.answers(herd, *seq).is_empty())
+    });
+    laptop.host_until("nothing more", || true);
+
+    for (herd, seq) in ours {
+        assert_eq!(laptop.answers(herd, seq), [0], "{herd} {seq}");
+    }
+    for (herd, seq) in others {
+        assert!(laptop.answers(herd, seq).is_empty(), "{herd} {seq}");
+    }
+    let mut prompts = laptop.herdr.prompts();
+    prompts.sort();
+    let told = [("pr-7", "three"), ("z-1", "one"), ("z-1", "two")];
+    assert_eq!(prompts, told.map(|(m, t)| (m.to_string(), t.to_string())));
+
+    assert_eq!(laptop.log.herds().unwrap(), ["alpha", "zeta"]);
+    assert_eq!(laptop.count("alpha", "member_set", "pr-7"), 1);
+    assert_eq!(laptop.count("zeta", "ledger.member_set", "z-1"), 1);
+    let has = |herd: &str, words: &[&str]| {
+        let text = json!(laptop.bodies(herd)).to_string();
+        words.iter().any(|word| text.contains(word))
+    };
+    assert!(!has("alpha", &["my-1", "mine", "z-1", "zeta"]));
+    assert!(!has("zeta", &["my-1", "mine", "pr-7", "alpha"]));
+}
+
+#[test]
+fn the_place_kept_for_a_followed_herd_outlives_the_publisher_beside_a_herd_file_of_its_name() {
+    let laptop = Laptop::new();
+    laptop.host_until("the followed herd's member sent", || {
+        laptop.count("alpha", "member_set", "pr-7") == 1
+    });
+    let dir = laptop.root.path();
+    let herds = EmbeddedAuthority::at(dir);
+    let herds = herds.herds();
+    herds
+        .create("alpha", "repo = \"/r\"\n", &[], &|| Ok(()))
+        .unwrap();
+    let asked = laptop.ask("alpha", "pr-7", "hi", Some("laptop"));
+    laptop.host_until("the request answered", || {
+        !laptop.answers("alpha", asked).is_empty()
+    });
+    let kept = || std::fs::read_to_string(laptop.places().join("alpha.json")).ok();
+    let before = kept();
+    assert!(before.is_some());
+
+    // Alone, as the members' runner would write a lost place again.
+    let mut publisher = Requests::new(Writer::Device("laptop".into()), Some(laptop.places()))
+        .sharing(Some(laptop.sharing()));
+    let paths = Paths::under(dir);
+    let desk = crate::test_fakes::desk(
+        EmbeddedAuthority::at(dir),
+        &paths,
+        &laptop.herdr,
+        People::Remote,
+    );
+    assert_eq!(publisher.pass(&*laptop.log, &desk), Vec::<String>::new());
+
+    assert_eq!(kept(), before);
+    laptop.host_until("nothing more", || true);
+    assert_eq!(laptop.answers("alpha", asked), [0]);
+    let told = [("pr-7".to_string(), "hi".to_string())];
+    assert_eq!(laptop.herdr.prompts(), told);
+}
+
+#[test]
+fn both_jobs_share_one_herdr_subscription() {
+    let laptop = Laptop::new();
+    let status = |pane: &str| Subscription::AgentStatusChanged(pane.to_string());
+
+    laptop.host_until("one status connection for both jobs' panes", || {
+        let open = laptop.subscriber.open();
+        open.len() == 2 && open[1] == [status("w9:p2"), status("w9:p3")]
+    });
+}
+
+#[test]
+fn a_herd_of_one_job_that_cant_be_read_leaves_the_other_job_going() {
+    for (unreadable, herd, kind, member) in [
+        ("z-1", "alpha", "member_set", "pr-7"),
+        ("pr-7", "zeta", "ledger.member_set", "z-1"),
+    ] {
+        let laptop = Laptop::new();
+        laptop.make_unreadable(unreadable);
+
+        laptop.host_until(&format!("{member} sent beside {unreadable}"), || {
+            laptop.count(herd, kind, member) == 1
+        });
+    }
+}
+
+#[test]
+fn a_shared_herds_new_member_cant_take_a_name_a_followed_herds_member_had_here() {
+    let laptop = Laptop::new();
+    laptop.host_until("published", || !laptop.bodies("zeta").is_empty());
+    let record = json!(record("pr-7", "zeta", "w1:p1", "tower"));
+    let ask = json!({
+        "kind": "request", "verb": "member_set", "member": "pr-7", "record": record,
+        "actor": {"person": "p-olive", "device": "tower", "role": "owner"},
+    });
+    laptop.log.append("zeta", "tower-1", ask).unwrap();
+
+    let refused = || {
+        let done = |body: &Value| body["kind"] == "request.done" && body["code"] == 2;
+        laptop.bodies("zeta").iter().any(done)
+    };
+    laptop.host_until("the name refused", refused);
+
+    let entries = EmbeddedAuthority::at(laptop.root.path());
+    let entries = entries.ledger().entries().unwrap();
+    assert_eq!(entries["pr-7"].herd.as_deref(), Some("alpha"));
+}
+
+#[test]
+fn a_job_that_fails_or_panics_is_begun_again_while_the_other_goes_on() {
+    let (failing, panicking) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let fails = |_: &Arc<AtomicBool>| {
+        failing.fetch_add(1, Ordering::SeqCst);
+        bail!("no authority")
+    };
+    let panics = |_: &Arc<AtomicBool>| {
+        panicking.fetch_add(1, Ordering::SeqCst);
+        panic!("a bug")
+    };
+    // Ends only once both others were begun again beside it.
+    let goes_on = |stop: &Arc<AtomicBool>| {
+        let given_up = Instant::now() + Duration::from_secs(20);
+        let begun = || {
+            failing
+                .load(Ordering::SeqCst)
+                .min(panicking.load(Ordering::SeqCst))
+        };
+        while begun() < 3 && Instant::now() < given_up {
+            std::thread::sleep(POLL);
+        }
+        stop.store(true, Ordering::SeqCst);
+        Ok(())
+    };
+    let jobs = [
+        Job {
+            does: "failing",
+            run: &fails,
+        },
+        Job {
+            does: "panicking",
+            run: &panics,
+        },
+        Job {
+            does: "going on",
+            run: &goes_on,
+        },
+    ];
+
+    run_jobs(&jobs, POLL, POLL, &stop);
+
+    assert!(failing.load(Ordering::SeqCst) >= 3);
+    assert!(panicking.load(Ordering::SeqCst) >= 3);
+}
+
+#[test]
+fn a_machine_that_shares_and_follows_no_herd_reads_none_of_the_others_herds() {
+    let laptop = Laptop::new();
+    let config = laptop.root.path().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("follow = []\n{text}")).unwrap();
+    let asked = laptop.ask("alpha", "pr-7", "hi", Some("laptop"));
+
+    laptop.host_until("published", || !laptop.bodies("zeta").is_empty());
+
+    assert_eq!(laptop.answers("alpha", asked), Vec::<i64>::new());
+    assert_eq!(laptop.count("alpha", "member_set", "pr-7"), 0);
+    assert!(laptop.herdr.prompts().is_empty());
+}
+
+#[test]
+fn an_unfollow_makes_the_members_job_let_go_of_the_herd_and_leaves_the_publishing_job_alone() {
+    // With a followed herd left, and with none.
+    for left in [&["beta"][..], &[]] {
+        let laptop = Laptop::new();
+        let defined =
+            json!({"kind": "herd.defined", "definition": "repo = \"/r\"\n", "prompts": {}});
+        laptop.log.append("beta", "desk-adopt-2", defined).unwrap();
+        let open = |followed: &[&str]| {
+            let members = followed.iter().map(|herd| format!("members {herd}"));
+            let wanted = members.chain(["publishing zeta".to_string()]).collect();
+            laptop.follows.lock().unwrap().now == wanted
+        };
+        // A runner that kept no place yet skips what was asked before it came.
+        let ready = || laptop.places().join("zeta.json").exists() && open(&["alpha", "beta"]);
+        let (unfollowed, asked) = (Cell::new(false), Cell::new(None));
+
+        laptop.host_until(&format!("alpha let go of beside {left:?}"), || {
+            if let Some(seq) = asked.get() {
+                return !laptop.answers("zeta", seq).is_empty();
+            }
+            if !unfollowed.get() && ready() {
+                let config = laptop.root.path().join("config.toml");
+                let left = left.iter().map(|herd| herd.to_string()).collect();
+                crate::config::set_follow(&config, &left).unwrap();
+                unfollowed.set(true);
+            }
+            if unfollowed.get() && open(left) {
+                laptop.ask("alpha", "pr-7", "late", Some("laptop"));
+                asked.set(Some(laptop.ask("zeta", "z-1", "still", None)));
+            }
+            false
+        });
+
+        assert_eq!(laptop.answers("zeta", asked.get().unwrap()), [0]);
+        let told = [("z-1".to_string(), "still".to_string())];
+        assert_eq!(laptop.herdr.prompts(), told);
+        let ever = laptop.follows.lock().unwrap().ever.clone();
+        let publishing = ever.iter().filter(|name| *name == "publishing zeta");
+        assert_eq!(publishing.count(), 1, "{ever:?}");
+    }
+}
