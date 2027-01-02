@@ -135,8 +135,14 @@ impl Outbox {
     /// Takes what `folds`, the authority's herds, hold of `label`'s members
     /// as what was last queued, so the next [`Outbox::queue`] queues what the
     /// authority lacks. A write in flight counts as held, and so does one the
-    /// authority refused, until `<herd>.refused` no longer lists it.
-    pub fn rebase(&self, folds: &BTreeMap<String, Synced>, label: &str) -> Result<()> {
+    /// authority refused, until `<herd>.refused` no longer lists it. Those
+    /// refused because the herd had no log are taken off it, as it has one now
+    /// (D557).
+    pub fn rebase<'a>(
+        &self,
+        folds: impl IntoIterator<Item = (&'a String, &'a Synced)>,
+        label: &str,
+    ) -> Result<()> {
         let _held = self.lock()?;
         let queued = self.herds_with(".queued").unwrap_or_default();
         for (herd, synced) in folds {
@@ -155,19 +161,45 @@ impl Outbox {
             if queued.contains(herd) || known != herd_state::empty() {
                 write_replacing(&self.queued_file(herd), &serde_json::to_string(&known)?)?;
             }
+            // Last, so a rebase that failed is tried again.
+            self.forget_refused_without_log(herd)?;
         }
         Ok(())
+    }
+
+    /// Whether `<herd>.refused` lists a write refused because the herd had no log.
+    pub fn refused_without_log(&self, herd: &str) -> bool {
+        let refused = self.refused_in(herd);
+        refused.iter().any(|refused| refused.code == NO_LOG)
+    }
+
+    fn forget_refused_without_log(&self, herd: &str) -> Result<()> {
+        if !self.refused_without_log(herd) {
+            return Ok(());
+        }
+        let path = self.refused_file(herd);
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let without_log = |line: &str| {
+            serde_json::from_str::<Refused>(line).is_ok_and(|refused| refused.code == NO_LOG)
+        };
+        let left: String = (text.split_inclusive('\n'))
+            .filter(|line| !without_log(line))
+            .collect();
+        match left.is_empty() {
+            true => fs::remove_file(&path).with_context(|| format!("remove {}", path.display())),
+            false => write_replacing(&path, &left),
+        }
     }
 
     /// Folds onto `fold` each write that would bring it to what was last
     /// queued and that the authority has refused: sent again, it would be
     /// refused again. One refused for its reused ID is left out, since a new
-    /// ID cures it.
+    /// ID cures it, and so is one refused because the herd had no log.
     fn fold_refused(&self, herd: &str, fold: &mut Value) {
         let refused: Vec<Value> = self
             .refused_in(herd)
             .into_iter()
-            .filter(|refused| refused.code != REUSED)
+            .filter(|refused| ![REUSED, NO_LOG].contains(&refused.code.as_str()))
             .map(|refused| refused.body)
             .collect();
         for body in herd_state::diff(fold, &self.last_queued(herd)) {
@@ -376,8 +408,8 @@ impl Outbox {
                 dropped_through = compacted;
                 log.read_after(herd, compacted)
             }
-            // Another history's: none of the writes awaited are in it.
-            Err(LogError::CursorAhead { .. }) => {
+            // Another history's, or none: the writes awaited went with theirs.
+            Err(LogError::CursorAhead { .. } | LogError::UnknownHerd(_)) => {
                 sent.awaiting.clear();
                 sent.answers_read = 0;
                 return Ok(vec![]);
@@ -590,6 +622,9 @@ struct Refused {
 
 /// The `code` of a write refused because its ID was already used for another.
 const REUSED: &str = "write_id_reused";
+
+/// The `code` of a write refused because its herd had no log, as once deleted.
+const NO_LOG: &str = "unknown_herd";
 
 impl Refused {
     fn new(
@@ -1173,6 +1208,52 @@ mod tests {
         assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 2);
         assert!(outbox.held().is_empty());
         assert!(outbox.refused().is_empty());
+    }
+
+    #[test]
+    fn a_request_to_a_herd_with_no_log_is_dropped_and_listed_and_the_next_is_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([LogError::UnknownHerd("alpha".into())]);
+
+        let said = outbox.send(&log, NOW);
+        let again = outbox.send(&log, NOW);
+
+        assert_eq!(log.tried_ids().len(), 2);
+        assert_eq!(log.inner.read_after("alpha", 0).unwrap().len(), 1);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("(member_set) with unknown_herd"),
+            "{said:?}"
+        );
+        assert!(again.is_empty(), "{again:?}");
+        assert_eq!(outbox.refused(), said);
+    }
+
+    #[test]
+    fn only_the_writes_refused_for_want_of_a_log_are_forgotten_once_the_herd_has_one() {
+        let root = tempfile::tempdir().unwrap();
+        let outbox = two_queued(root.path());
+        let log = crate::test_fakes::RefusingLog::new([]);
+        log.refuse_after(1, LogError::UnknownHerd("alpha".into()));
+        outbox.send(&log, NOW);
+        answer(&log, 1, 2);
+        outbox.send(&log, NOW);
+        assert_eq!(outbox.refused().len(), 2, "{:?}", outbox.refused());
+
+        restart(&outbox, root.path());
+        outbox.send(&log, NOW);
+
+        let refused = outbox.refused();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].contains("(member_set) with code 2"),
+            "{refused:?}"
+        );
+        let sent = log.inner.read_after("alpha", 0).unwrap();
+        let requests = sent.iter().filter(|e| e.body["kind"] == "request");
+        let verbs: Vec<&str> = requests.filter_map(|e| e.body["verb"].as_str()).collect();
+        assert_eq!(verbs, ["member_set", "mailbox_append"]);
     }
 
     fn done(request: u64, code: i64, device: &str) -> Value {
