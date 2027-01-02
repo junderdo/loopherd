@@ -7,9 +7,38 @@ use ratatui::text::{Line, Span};
 use super::gates::Gates;
 use super::mail::{Mail, Why};
 use super::theme::Theme;
-use crate::herd_view::{Member, Shepherd, Stray};
+use crate::herd_view::{Member, Question, Shepherd, Stray};
 use crate::herdr::AgentStatus;
 use crate::report::{Body, Kind, Stop};
+
+/// What a member's detail says it is blocked on, for telling when that changes.
+#[derive(Default, PartialEq, Eq)]
+pub struct Blocker {
+    dialog: bool,
+    reason: Option<String>,
+    /// When the question was asked, and its text.
+    question: Option<(String, String)>,
+}
+
+pub fn blocker(member: &Member, mail: &Mail) -> Blocker {
+    let why = mail.why_blocked(&member.key());
+    Blocker {
+        dialog: why.is_some(),
+        reason: match why {
+            Some(Why::Reason(reason)) => Some(reason.clone()),
+            // The pane's last lines change while the dialog stays the same.
+            Some(Why::Tail(_)) | None => None,
+        },
+        question: question(member).map(|q| (q.asked.clone(), q.text.clone())),
+    }
+}
+
+/// The question `member`'s detail shows, if any.
+fn question(member: &Member) -> Option<&Question> {
+    member
+        .question()
+        .filter(|_| member.status != AgentStatus::Working)
+}
 
 /// `time` is how long it has held its status, blank when unseen.
 pub fn member(
@@ -38,9 +67,7 @@ pub fn member(
         }
         None => {}
     }
-    let question = member
-        .question()
-        .filter(|_| member.status != AgentStatus::Working);
+    let question = question(member);
     if let Some((question, waiting)) = question.zip(member.waiting.as_ref()) {
         lines.push(Line::styled(
             format!(

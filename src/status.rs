@@ -656,8 +656,8 @@ fn mark_waits(view: &mut View, mailboxes: &Subagents) {
         for member in members.iter_mut().filter(|m| !m.gone) {
             let elsewhere = member.host.is_some() || !store.holds_marks();
             let wait = match elsewhere {
-                true => crate::awaiting::wait_elsewhere(store, &member.name),
-                false => crate::awaiting::wait(store, &member.name),
+                true => crate::awaiting::wait_elsewhere(store, &member.name, member.lead),
+                false => crate::awaiting::wait(store, &member.name, member.lead),
             };
             let wait = wait.filter(|w| member.lead || w.kind == Kind::Question);
             member.waiting = wait.map(|wait| {
@@ -3910,6 +3910,26 @@ gone: no live agent matches it; `loopherd revive` can bring it back
             let row = row_of(&herdr, m, "zpr-1");
             assert!(row.contains(&format!("  {}  ", status.as_str())), "{row}");
         }
+    }
+
+    #[test]
+    fn a_workers_question_from_before_its_answers_were_recorded_never_comes_back() {
+        let mailboxes = tempfile::tempdir().unwrap();
+        let m = mailboxes.path();
+        let old = crate::report::Entry {
+            at: "2026-11-25T08:00:00Z".into(),
+            answerable: false,
+            body: Body::Question {
+                text: "which OS?".into(),
+            },
+        };
+        FileMailboxes::at(m).append("zpr-1", &old).unwrap();
+        let done = Body::Done { text: "PR".into() };
+        post(m, "zpr-1", "2026-11-25T09:00:00Z", done);
+        ask(m, "zpr-1", "2026-11-25T11:18:00Z", "which DB?");
+
+        let row = row_of(&with_zpr_1(AgentStatus::Idle), m, "zpr-1");
+        assert!(row.contains("  blocked, question waiting 42m  "), "{row}");
     }
 
     #[test]

@@ -61,6 +61,10 @@ pub struct Reporter<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub at: String,
+    /// On a question, that the version which wrote it also records a worker's
+    /// answer; older ones recorded only a lead's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answerable: bool,
     #[serde(flatten)]
     pub body: Body,
 }
@@ -69,6 +73,7 @@ impl Entry {
     pub fn new(at: SystemTime, body: Body) -> Entry {
         Entry {
             at: humantime::format_rfc3339_nanos(at).to_string(),
+            answerable: matches!(body, Body::Question { .. }),
             body,
         }
     }

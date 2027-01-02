@@ -560,6 +560,7 @@ impl App {
                 self.reading = None;
                 self.polled = Some(now);
                 let (read, mail, outlines, gates) = *result?;
+                let blocker = self.selected_blocker();
                 self.since = self.since.observe(&read.view, now);
                 self.unwatched = self.unwatched.observe(&read.view, now);
                 let events: HashSet<_> = mail
@@ -581,6 +582,9 @@ impl App {
                 let opened = self.selected_key.is_none();
                 let first = opened.then(|| self.first_agent()).flatten();
                 self.select(kept.or(first).unwrap_or(self.selected));
+                if self.selected_blocker() != blocker {
+                    self.detail_scroll = 0;
+                }
             }
             Response::Focus(_, Ok(())) => {}
             Response::Focus(pane, Err(e)) => self.message = Some(format!("focus {pane}: {e:#}")),
@@ -1056,6 +1060,13 @@ impl App {
             self.detail_scroll = 0;
         }
         self.selected_key = key;
+    }
+
+    fn selected_blocker(&self) -> detail::Blocker {
+        match self.targets().get(self.selected) {
+            Some(Target::Member(member)) => detail::blocker(member, &self.mail),
+            _ => detail::Blocker::default(),
+        }
     }
 
     fn keys_in_order(&self) -> Vec<Key> {
@@ -6536,8 +6547,7 @@ max = 3
     }
 
     /// prs with a lead and the idle worker w, and the view on w.
-    fn led_worker(mail: impl Fn(&std::path::Path)) -> (App, Instant) {
-        let now = Instant::now();
+    fn led_worker_world() -> (FakeHerdr, MemLedger) {
         let mut ledger = MemLedger::default();
         let mut lead = entry("lead-prs", Some("prs"));
         lead.role = Some(crate::ledger::Role::Lead);
@@ -6550,6 +6560,12 @@ max = 3
                 AgentStatus::Working,
             ))
             .with_raw_agent(agent(Some("w"), "w1:pw", AgentStatus::Idle));
+        (herdr, ledger)
+    }
+
+    fn led_worker(mail: impl Fn(&std::path::Path)) -> (App, Instant) {
+        let now = Instant::now();
+        let (herdr, ledger) = led_worker_world();
         let dir = quiet_mail(&ledger);
         mail(dir.path());
         let mut app = app_with_mail(&herdr, &ledger, dir.path(), now);
@@ -6645,6 +6661,47 @@ max = 3
         app.press(KeyCode::Down, now);
         let again = lines(&render_at(&app, now, 120, 20)).join("\n");
         assert!(again.contains("question for lead-prs"), "{again}");
+    }
+
+    #[test]
+    fn a_new_question_opens_at_its_start_and_the_same_one_keeps_its_scroll() {
+        let long = |what: &str| {
+            let lines: Vec<String> = (0..60).map(|n| format!("{what} {n}.")).collect();
+            question(&lines.join("\n"))
+        };
+        let (herdr, ledger) = led_worker_world();
+        let (mail, now) = (quiet_mail(&ledger), Instant::now());
+        let mail = mail.path();
+        post(mail, "w", long("first"));
+        let mut app = app_with_mail(&herdr, &ledger, mail, now);
+        app.press(KeyCode::Down, now);
+        let shown = |app: &App| lines(&render_at(app, now, 120, 20)).join("\n");
+        assert!(shown(&app).contains("question for lead-prs"));
+        app.press(KeyCode::PageDown, now);
+        let scrolled = shown(&app);
+        assert!(!scrolled.contains("question for lead-prs"), "{scrolled}");
+
+        refresh_with_mail(&mut app, &herdr, &ledger, mail, now);
+        assert!(!shown(&app).contains("question for lead-prs"));
+
+        post(mail, "w", Body::Answered {});
+        refresh_with_mail(&mut app, &herdr, &ledger, mail, now);
+        shown(&app);
+        post(mail, "w", long("second"));
+        refresh_with_mail(&mut app, &herdr, &ledger, mail, now);
+
+        let second = shown(&app);
+        assert!(second.contains("question for lead-prs"), "{second}");
+        assert!(second.contains("second 0."), "{second}");
+
+        app.press(KeyCode::PageDown, now);
+        assert!(!shown(&app).contains("question for lead-prs"));
+        post(mail, "w", Body::Answered {});
+        post(mail, "w", long("third"));
+        refresh_with_mail(&mut app, &herdr, &ledger, mail, now);
+        let third = shown(&app);
+        assert!(third.contains("question for lead-prs"), "{third}");
+        assert!(third.contains("third 0."), "{third}");
     }
 
     #[test]

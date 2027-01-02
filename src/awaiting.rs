@@ -141,15 +141,16 @@ fn started_within(mailboxes: &dyn Mailboxes, lead: &str, budget: Duration) -> Op
 /// The member's oldest question after its last `answered` or `start`, else its
 /// oldest gate request, while a mark lets a prompt answer it: a wait nothing
 /// can end isn't shown.
-pub fn wait(mailboxes: &dyn Mailboxes, member: &str) -> Option<Wait> {
-    let wait = wait_elsewhere(mailboxes, member)?;
+pub fn wait(mailboxes: &dyn Mailboxes, member: &str, lead: bool) -> Option<Wait> {
+    let wait = wait_elsewhere(mailboxes, member, lead)?;
     let marked = !marked_panes(mailboxes, member).ok()?.is_empty();
     marked.then_some(wait)
 }
 
 /// [`wait`] of a member another machine runs, whose marks stay on that machine:
-/// its entries alone tell.
-pub fn wait_elsewhere(mailboxes: &dyn Mailboxes, member: &str) -> Option<Wait> {
+/// its entries alone tell. A worker's question from a version that never
+/// recorded its answer may be long settled, so it isn't one.
+pub fn wait_elsewhere(mailboxes: &dyn Mailboxes, member: &str, lead: bool) -> Option<Wait> {
     let (entries, _) = mailboxes.history(member).ok()?;
     // An entry lost to a copy may have been the answer.
     let ends = |e: &Entry| {
@@ -162,6 +163,7 @@ pub fn wait_elsewhere(mailboxes: &dyn Mailboxes, member: &str) -> Option<Wait> {
     let of = |kind| {
         let reports = entries[after..]
             .iter()
+            .filter(|e| lead || e.answerable)
             .filter_map(|e| Some((e, e.report()?)));
         let mut waiting = reports.filter(|(_, (k, _))| *k == kind);
         let (oldest, (_, text)) = waiting.next()?;
@@ -285,7 +287,7 @@ mod portable_tests {
     }
 
     fn waits(dir: &Path) -> bool {
-        wait(&FileMailboxes::at(dir), "lead-h").is_some()
+        wait(&FileMailboxes::at(dir), "lead-h", true).is_some()
     }
 
     fn answer(dir: &Path, pane: &str) {
@@ -472,7 +474,7 @@ mod tests {
         );
 
         assert_eq!(
-            wait(&FileMailboxes::at(dir.path()), "lead-h"),
+            wait(&FileMailboxes::at(dir.path()), "lead-h", true),
             Some(Wait {
                 kind: Kind::Gate,
                 at: "2026-11-24 23:22".into(),
@@ -484,7 +486,7 @@ mod tests {
 
         prompt(dir.path(), "gate #9 passed", "2026-11-24T23:40:00Z");
 
-        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h", true), None);
         let (entries, _) = FileMailboxes::at(dir.path()).history("lead-h").unwrap();
         assert_eq!(
             entries.last(),
@@ -513,7 +515,7 @@ mod tests {
         );
 
         assert_eq!(
-            wait(&FileMailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            wait(&FileMailboxes::at(dir.path()), "lead-h", true).map(|w| w.kind),
             Some(Kind::Gate)
         );
     }
@@ -531,11 +533,11 @@ mod tests {
         prompt(dir.path(), NOTIFICATION, "2026-11-24T23:40:00Z");
 
         assert_eq!(
-            wait(&FileMailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            wait(&FileMailboxes::at(dir.path()), "lead-h", true).map(|w| w.kind),
             Some(Kind::Gate)
         );
         prompt(dir.path(), "go on", "2026-11-24T23:41:00Z");
-        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h", true), None);
     }
 
     #[test]
@@ -556,7 +558,7 @@ mod tests {
 
         prompt(dir.path(), "postgres on 5432", "2026-11-24T10:30:00Z");
 
-        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h", true), None);
     }
 
     #[test]
@@ -576,7 +578,7 @@ mod tests {
         );
 
         assert_eq!(
-            wait(&FileMailboxes::at(dir.path()), "lead-h"),
+            wait(&FileMailboxes::at(dir.path()), "lead-h", true),
             Some(Wait {
                 kind: Kind::Question,
                 at: "2026-11-24 10:00".into(),
@@ -607,7 +609,7 @@ mod tests {
             .append("lead-h", &start)
             .unwrap();
 
-        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h", true), None);
     }
 
     #[test]
@@ -622,7 +624,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h", true), None);
 
         file(
             dir.path(),
@@ -641,7 +643,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            wait(&FileMailboxes::at(dir.path()), "lead-h").map(|w| w.since),
+            wait(&FileMailboxes::at(dir.path()), "lead-h", true).map(|w| w.since),
             Some(at("2026-11-24T10:00:00Z"))
         );
     }
@@ -675,7 +677,7 @@ mod tests {
         );
 
         assert_eq!(
-            wait(&FileMailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            wait(&FileMailboxes::at(dir.path()), "lead-h", true).map(|w| w.kind),
             Some(Kind::Gate)
         );
         let (entries, _) = FileMailboxes::at(dir.path()).history("lead-h").unwrap();
@@ -722,7 +724,7 @@ mod tests {
             prompt(dir.path(), text, "2026-12-24T17:43:34Z");
             let (entries, _) = FileMailboxes::at(dir.path()).history("lead-h").unwrap();
             let answered = entries.iter().any(|e| e.body == Body::Answered {});
-            let waits = wait(&FileMailboxes::at(dir.path()), "lead-h").is_some();
+            let waits = wait(&FileMailboxes::at(dir.path()), "lead-h", true).is_some();
             assert_ne!(answered, waits, "{text}");
             answered
         };
@@ -771,7 +773,7 @@ mod tests {
             at("2026-11-24T10:05:00Z"),
         )
         .unwrap();
-        assert!(wait(&FileMailboxes::at(dir.path()), "lead-h").is_some());
+        assert!(wait(&FileMailboxes::at(dir.path()), "lead-h", true).is_some());
         prompted(
             &ledger,
             &FileMailboxes::at(dir.path()),
@@ -782,7 +784,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h", true), None);
     }
 
     #[test]
@@ -815,11 +817,11 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h", true), None);
 
         mark(&FileMailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
         assert_eq!(
-            wait(&FileMailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            wait(&FileMailboxes::at(dir.path()), "lead-h", true).map(|w| w.kind),
             Some(Kind::Gate)
         );
     }
@@ -859,7 +861,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h"), None);
+        assert_eq!(wait(&FileMailboxes::at(dir.path()), "lead-h", true), None);
         assert_eq!(started(&FileMailboxes::at(dir.path()), "lead-h"), None);
         assert_eq!(std::fs::read_to_string(&staged).unwrap(), "lead-h");
     }
@@ -900,7 +902,7 @@ mod tests {
         );
 
         assert_eq!(
-            wait(&FileMailboxes::at(dir.path()), "lead-h").map(|w| w.kind),
+            wait(&FileMailboxes::at(dir.path()), "lead-h", true).map(|w| w.kind),
             Some(Kind::Gate)
         );
     }
@@ -933,7 +935,7 @@ mod tests {
         );
         let path = dir.path().to_path_buf();
 
-        let found = within_a_second(move || wait(&FileMailboxes::at(&path), "lead-h"));
+        let found = within_a_second(move || wait(&FileMailboxes::at(&path), "lead-h", true));
 
         assert_eq!(found.map(|w| w.kind), Some(Kind::Gate));
     }
@@ -948,7 +950,7 @@ mod tests {
             mark(&FileMailboxes::at(dir.path()), "p-lead", "lead-h").unwrap();
             let path = dir.path().to_path_buf();
 
-            let found = within_a_second(move || wait(&FileMailboxes::at(&path), "lead-h"));
+            let found = within_a_second(move || wait(&FileMailboxes::at(&path), "lead-h", true));
 
             assert_eq!(found, None, "{mailbox}");
         }

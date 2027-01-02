@@ -6263,11 +6263,23 @@ mod status_tests {
         let entry = |index: u64, entry: Value| json!({"kind": "mailbox.appended", "member": "lh-1", "index": index, "entry": entry});
         append(json!({"kind": "ledger.member_set", "member": "lh-1", "record": record("lh-1")}));
         append(json!({"kind": "pane.state", "member": "lh-1", "state": "idle"}));
-        let asked = json!({"at": "2026-12-17T10:00:00Z", "kind": "question", "text": "which DB?"});
-        append(entry(0, asked));
+        // From a version that never recorded its answer.
+        let old = json!({"at": "2026-12-17T08:00:00Z", "kind": "question", "text": "which OS?"});
+        append(entry(0, old));
         let state = TempDir::new().unwrap();
-        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
         let text = Format::Text { color: false };
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
+        let out = status(&mut joined, Options::default(), text).unwrap();
+        assert!(out.stdout.contains("lh-1  idle  "), "{out:?}");
+
+        let asked = crate::report::Entry::new(
+            humantime::parse_rfc3339("2026-12-17T10:00:00Z").unwrap(),
+            Body::Question {
+                text: "which DB?".into(),
+            },
+        );
+        append(entry(1, serde_json::to_value(asked).unwrap()));
+        let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
 
         let out = status(&mut joined, Options::default(), text).unwrap();
         assert!(
@@ -6276,7 +6288,7 @@ mod status_tests {
         );
 
         append(entry(
-            1,
+            2,
             json!({"at": "2026-12-17T10:05:00Z", "kind": "answered"}),
         ));
         let mut joined = JoinedAuthority::new(log.clone(), state.path(), &[1; 32]);
